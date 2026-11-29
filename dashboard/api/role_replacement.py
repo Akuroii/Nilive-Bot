@@ -19,8 +19,9 @@ from dashboard.permissions import (
 )
 from dashboard.utils.async_utils import run_async
 from utils.role_replacement import (
-    RoleReplacementError, _normalize_role_list, delete_rule, list_rules,
-    normalize_role_id, save_rule, set_rule_enabled,
+    RoleReplacementError, _normalize_role_list, delete_rule,
+    get_reconcile_state, list_rules, normalize_role_id, save_rule,
+    set_rule_enabled,
 )
 
 PAGE = "role_replacement"
@@ -91,7 +92,12 @@ def _parse(payload: dict, *, current: dict | None):
 def get_role_replacement_rules():
     guild_id = get_session_guild_id()
     rules = run_async(list_rules(guild_id))
-    return jsonify({"success": True, "rules": [_rule_payload(r) for r in rules]})
+    state = run_async(get_reconcile_state(guild_id))
+    return jsonify({
+        "success": True,
+        "rules": [_rule_payload(r) for r in rules],
+        "reconcile_state": state,
+    })
 
 
 @api_bp.route("/role-replacement/rule", methods=["POST"])

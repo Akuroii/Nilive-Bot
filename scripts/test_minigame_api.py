@@ -32,6 +32,7 @@ import json
 import time
 import sqlite3
 import tempfile
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -384,13 +385,32 @@ NEW_REWARDS = [
     {"reward_type": "xp", "reward_value": "300", "weight": 3},
     {"reward_type": "temp_role", "reward_value": "123456789012345678", "weight": 1, "duration_hours": 24},
 ]
-r = api(A, "PATCH", f"/api/minigames/templates/{T1}", {
-    "name": "Math A v2", "game_type": "math",
-    "config": {"answers": ["56", "58", "63"], "correct": 0, "seconds": 60},
-    "embed": {"title": "Math Rush v2", "description": "What is 7 × 8?"},
-    "rewards": NEW_REWARDS, "enabled": False, "auto_spawn": True,
-    "channel_id": None,
-}).get_json()
+_MOCK_ROLES_MG = [
+    {"id": str(GUILD_A), "name": "@everyone", "position": 0, "managed": False, "permissions": "0"},
+    {"id": "123456789012345678", "name": "MG Temp Role", "position": 2, "managed": False, "permissions": "0"},
+    {"id": "888000000000000001", "name": "Above Bot Role", "position": 20, "managed": False, "permissions": "0"},
+    {"id": "999999999999999999", "name": "Nero", "position": 10, "managed": True, "permissions": str(0x10000000)},
+]
+_MOCK_BOT_MG = {
+    "user": {"id": "777777777777777777"},
+    "roles": ["999999999999999999"],
+    "permissions": str(0x10000000),
+}
+with patch("dashboard.utils.role_validation.fetch_guild_roles_and_bot_member",
+           return_value=(_MOCK_ROLES_MG, _MOCK_BOT_MG, None)):
+    r_above = api(A, "PATCH", f"/api/minigames/templates/{T1}", {
+        "rewards": [{"reward_type": "role", "reward_value": "888000000000000001", "weight": 1}],
+    }).get_json()
+    check(r_above["success"] is False and "above" in r_above.get("error", ""),
+          "PATCH rejects role above bot top role")
+
+    r = api(A, "PATCH", f"/api/minigames/templates/{T1}", {
+        "name": "Math A v2", "game_type": "math",
+        "config": {"answers": ["56", "58", "63"], "correct": 0, "seconds": 60},
+        "embed": {"title": "Math Rush v2", "description": "What is 7 × 8?"},
+        "rewards": NEW_REWARDS, "enabled": False, "auto_spawn": True,
+        "channel_id": None,
+    }).get_json()
 check(r["success"] is True, "PATCH full update ok")
 t = get(A, f"/api/minigames/templates/{T1}").get_json()["template"]
 check(t["name"] == "Math A v2" and t["enabled"] == 0 and t["auto_spawn"] == 1

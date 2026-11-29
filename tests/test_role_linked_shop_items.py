@@ -122,7 +122,25 @@ class RoleLinkedShopItemTests(unittest.IsolatedAsyncioTestCase):
             sess["csrf_token"] = "test-csrf"
         self.headers = {"X-CSRF-Token": "test-csrf"}
 
+        mock_roles = [
+            {"id": str(GUILD), "name": "@everyone", "position": 0, "managed": False, "permissions": "0"},
+            {"id": str(SNOWFLAKE_ROLE), "name": "Knight Crest", "position": 4, "managed": False, "permissions": "0"},
+            {"id": str(ALT_ROLE), "name": "Shadow Crest", "position": 5, "managed": False, "permissions": "0"},
+            {"id": "999999999999999999", "name": "Nero", "position": 20, "managed": True, "permissions": str(0x10000000)},
+        ]
+        mock_bot_m = {
+            "user": {"id": "888888888888888888"},
+            "roles": ["999999999999999999"],
+            "permissions": str(0x10000000),
+        }
+        self._role_val_patcher = patch(
+            "dashboard.utils.role_validation.fetch_guild_roles_and_bot_member",
+            return_value=(mock_roles, mock_bot_m, None),
+        )
+        self._role_val_patcher.start()
+
     async def asyncTearDown(self):
+        self._role_val_patcher.stop()
         for k, v in (
             ("DATABASE_PATH", self._prev_db_env),
             ("PRODUCTION_DATABASE_PATH", self._prev_prod_db_env),

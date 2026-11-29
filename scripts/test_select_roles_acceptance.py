@@ -915,46 +915,199 @@ class TestSelectRoleMenus(unittest.IsolatedAsyncioTestCase):
             c.execute("SELECT count(*) FROM reaction_role_panels WHERE message_id = ?", (int(msg_id_val),))
             self.assertEqual(c.fetchone()[0], 0, "DB records must be rolled back on Discord component PATCH failure")
 
+    async def test_19_confirm_view_hierarchy_shared_ownership_and_expiry(self):
+        """ConfirmView.confirm enforces hierarchy, preserves Shop-owned roles, and writes/clears expiry."""
+        from cogs.reactionroles import ConfirmView
+        from datetime import datetime, timezone
 
-if __name__ == "__main__":
-    unittest.main()
+        guild = MagicMock(id=self.guild_id)
+        role = MagicMock(id=95001)
+        role.name = "Confirmed VIP"
+        guild.get_role.return_value = role
 
-    def test_18_component_patch_mismatch_rollback(self):
-        """Verify that if Discord rejects component PATCH (400 Bad Request), DB records are rolled back and error 502 is returned."""
-        msg_id_val = "888777666555"
-        mock_post_resp = MagicMock()
-        mock_post_resp.status_code = 200
-        mock_post_resp.json.return_value = {"id": msg_id_val}
+        member = MagicMock(id=self.user_id, roles=[], guild=guild, premium_since=None)
+        member.add_roles = AsyncMock()
+        member.remove_roles = AsyncMock()
 
-        # Discord PATCH returns 400 Bad Request (component schema invalid on Discord side)
-        mock_patch_fail = MagicMock()
-        mock_patch_fail.status_code = 400
+        # 1. Confirm add with expiry_days=7 computes a fresh future timestamp (not creation-time sentinel)
+        view_add = ConfirmView(role, action="add", message_id=777111, expiry_days=7)
+        inter_add = MagicMock(guild=guild, user=member, response=MagicMock(edit_message=AsyncMock()))
+        with patch("cogs.reactionroles.check_bot_role_position", return_value=(True, "")):
+            await view_add.confirm.callback(inter_add)
+        member.add_roles.assert_called_once_with(role)
+        with sqlite3.connect(DB_PATH) as conn:
+            row = conn.execute(
+                "SELECT expires_at FROM reaction_role_expiry WHERE guild_id=? AND user_id=? AND role_id=? AND message_id=777111",
+                (self.guild_id, self.user_id, 95001),
+            ).fetchone()
+        self.assertIsNotNone(row)
+        parsed_exp = datetime.fromisoformat(row[0])
+        delta_days = (parsed_exp - datetime.now(timezone.utc)).total_seconds() / 86400.0
+        self.assertGreater(delta_days, 6.9)
+        self.assertLess(delta_days, 7.1)
 
-        payload = {
-            "channel_id": "111222333",
-            "payload_json": json.dumps({
-                "content": "Panel with failing patch",
-                "select_menus": [{"placeholder": "Select", "options": [{"label": "Opt1", "role_id": "90001"}]}]
-            })
-        }
+        # 2. Confirm remove when Shop also owns the role -> role preserved, expiry cleared!
+        member.roles = [role]
+        execute(
+            "INSERT INTO inventory_items (guild_id, user_id, item_name, item_type, quantity, metadata, source) "
+            "VALUES (?, ?, 'Shop VIP', 'role', 1, ?, 'shop')",
+            (self.guild_id, self.user_id, json.dumps({"role_id": 95001})),
+        )
+        view_rem = ConfirmView(role, action="remove", message_id=777111)
+        inter_rem = MagicMock(guild=guild, user=member, response=MagicMock(edit_message=AsyncMock()))
+        with patch("cogs.reactionroles.check_bot_role_position", return_value=(True, "")):
+            await view_rem.confirm.callback(inter_rem)
+        member.remove_roles.assert_not_called()
+        edited_msg = inter_rem.response.edit_message.call_args.kwargs.get("content", "")
+        self.assertIn("kept the role", edited_msg)
+        with sqlite3.connect(DB_PATH) as conn:
+            row_after = conn.execute(
+                "SELECT count(*) FROM reaction_role_expiry WHERE guild_id=? AND user_id=? AND role_id=?",
+                (self.guild_id, self.user_id, 95001),
+            ).fetchone()[0]
+        self.assertEqual(row_after, 0)
 
-        with patch("dashboard.utils.role_validation.validate_assignable_role", return_value=(True, "")), \
-             patch("dashboard.api.embedbuilder._req.post", return_value=mock_post_resp), \
-             patch("dashboard.api.embedbuilder._req.patch", return_value=mock_patch_fail), \
-             patch("dashboard.api.embedbuilder._req.delete") as mock_delete, \
-             patch.dict(os.environ, {"DISCORD_TOKEN": "mock-token-xyz"}):
+        # 3. Requester binding + eligibility re-check on confirm:
+        #    - Another user clicking Confirm is rejected.
+        #    - Requester who lost required_role or boost before clicking Confirm is rejected.
+        req_role = MagicMock(id=95002)
+        req_role.name = "Gate95002"
+        guild.get_role.side_effect = lambda rid: req_role if int(rid) == 95002 else role
 
-            res = self.client.post("/api/embedbuilder/send", data=payload, headers={"X-CSRF-Token": "studio-csrf"})
-            self.assertEqual(res.status_code, 502)
-            data = res.get_json()
-            self.assertFalse(data.get("success"))
-            self.assertIn("Failed to configure interactive components on Discord", data.get("error", ""))
+        view_bound = ConfirmView(
+            role, action="add", message_id=777112,
+            requester_id=self.user_id, booster_only=True, required_role_id=95002,
+        )
+        stranger = MagicMock(id=999000111, roles=[req_role], guild=guild, premium_since="2026-01-01T00:00:00+00:00")
+        inter_stranger = MagicMock(
+            guild=guild, user=stranger,
+            response=MagicMock(send_message=AsyncMock(), edit_message=AsyncMock()),
+        )
+        member.add_roles.reset_mock()
+        await view_bound.confirm.callback(inter_stranger)
+        member.add_roles.assert_not_called()
+        inter_stranger.response.send_message.assert_called_once()
 
-        # Verify DB records were rolled back / deleted
+        # Requester lost boost before confirming -> refused cleanly
+        member.roles = [req_role]
+        member.premium_since = None
+        inter_unboosted = MagicMock(guild=guild, user=member, response=MagicMock(edit_message=AsyncMock()))
+        await view_bound.confirm.callback(inter_unboosted)
+        member.add_roles.assert_not_called()
+        self.assertIn("boosters only", inter_unboosted.response.edit_message.call_args.kwargs.get("content", ""))
+
+        # Requester is boosting now, but lost required_role before confirming -> refused cleanly
+        view_bound2 = ConfirmView(
+            role, action="add", message_id=777112,
+            requester_id=self.user_id, booster_only=True, required_role_id=95002,
+        )
+        member.premium_since = "2026-01-01T00:00:00+00:00"
+        member.roles = []
+        inter_missing_req = MagicMock(guild=guild, user=member, response=MagicMock(edit_message=AsyncMock()))
+        await view_bound2.confirm.callback(inter_missing_req)
+        member.add_roles.assert_not_called()
+        self.assertIn("Gate95002", inter_missing_req.response.edit_message.call_args.kwargs.get("content", ""))
+
+    async def test_20_select_required_role_cascade_and_unboost_retirement(self):
+        """Select-menu required_role_id cascades on loss and booster_only=1 retires on unboost (unless Shop-owned)."""
+        from cogs.boost import Boost
+
         with sqlite3.connect(DB_PATH) as conn:
             c = conn.cursor()
-            c.execute("SELECT count(*) FROM reaction_role_panels WHERE message_id = ?", (int(msg_id_val),))
-            self.assertEqual(c.fetchone()[0], 0, "DB records must be rolled back on Discord component PATCH failure")
+            c.execute(
+                "INSERT INTO reaction_role_selects (custom_id, message_id, channel_id, guild_id, row_index) "
+                "VALUES ('rr_sel_555000_0', 555000, 111222, ?, 0)",
+                (self.guild_id,),
+            )
+            sel_id = c.lastrowid
+            # Option 1: requires role 80001 -> grants 80002
+            c.execute(
+                "INSERT INTO reaction_role_select_options (select_id, message_id, role_id, label, required_role_id, booster_only) "
+                "VALUES (?, 555000, 80002, 'Dependent Select Role', 80001, 0)",
+                (sel_id,),
+            )
+            # Option 2: booster_only=1 -> grants 80003
+            c.execute(
+                "INSERT INTO reaction_role_select_options (select_id, message_id, role_id, label, required_role_id, booster_only) "
+                "VALUES (?, 555000, 80003, 'Booster Select Role', NULL, 1)",
+                (sel_id,),
+            )
+            c.execute(
+                "INSERT OR REPLACE INTO boost_config (guild_id, enabled, auto_remove_on_unboost) VALUES (?, 1, 1)",
+                (self.guild_id,),
+            )
+            conn.commit()
+
+        role_req = MagicMock(id=80001)
+        role_req.name = "GateRole"
+        role_dep = MagicMock(id=80002)
+        role_dep.name = "DepRole"
+        role_bst = MagicMock(id=80003)
+        role_bst.name = "BstSelectRole"
+        role_map = {80001: role_req, 80002: role_dep, 80003: role_bst}
+
+        guild = MagicMock(id=self.guild_id)
+        guild.get_role.side_effect = lambda rid: role_map.get(int(rid))
+
+        bot = MagicMock()
+        rr_cog = ReactionRoles(bot)
+        rr_cog.expiry_check.cancel()
+
+        before = MagicMock(id=self.user_id, guild=guild, roles=[role_req, role_dep])
+        after = MagicMock(id=self.user_id, guild=guild, roles=[role_dep])
+        after.remove_roles = AsyncMock()
+
+        with patch("cogs.reactionroles.check_bot_role_position", return_value=(True, "")):
+            await rr_cog.on_member_update(before, after)
+        after.remove_roles.assert_called_once_with(role_dep)
+
+        # Unboost retirement of select-menu booster_only=1 role 80003:
+        boost_cog = Boost(bot)
+        booster_before = MagicMock(id=self.user_id, guild=guild, premium_since="2026-01-01T00:00:00+00:00", roles=[role_bst])
+        booster_after = MagicMock(id=self.user_id, guild=guild, premium_since=None, roles=[role_bst])
+        booster_after.remove_roles = AsyncMock()
+        guild.get_member.return_value = booster_after
+
+        await boost_cog.on_member_update(booster_before, booster_after)
+        booster_after.remove_roles.assert_called_once_with(role_bst, reason="Boost ended")
+
+    async def test_21_expiry_check_preserves_shop_owned_role(self):
+        """expiry_check clears the expired reaction_role_expiry row without stripping a Shop-owned role."""
+        role_exp = MagicMock(id=81001)
+        role_exp.name = "SharedTimedRR"
+        guild = MagicMock(id=self.guild_id)
+        guild.get_role.return_value = role_exp
+
+        member = MagicMock(id=self.user_id, guild=guild, roles=[role_exp], premium_since=None)
+        member.remove_roles = AsyncMock()
+        guild.get_member.return_value = member
+
+        bot = MagicMock()
+        bot.get_guild.return_value = guild
+        rr_cog = ReactionRoles(bot)
+        rr_cog.expiry_check.cancel()
+
+        execute(
+            "INSERT INTO reaction_role_expiry (guild_id, user_id, role_id, message_id, expires_at) "
+            "VALUES (?, ?, 81001, 900123, '2020-01-01T00:00:00+00:00')",
+            (self.guild_id, self.user_id),
+        )
+        execute(
+            "INSERT INTO inventory_items (guild_id, user_id, item_name, item_type, quantity, metadata, source) "
+            "VALUES (?, ?, 'Shop Shared', 'role', 1, ?, 'shop')",
+            (self.guild_id, self.user_id, json.dumps({"role_id": 81001})),
+        )
+
+        with patch("cogs.reactionroles.check_bot_role_position", return_value=(True, "")):
+            await rr_cog.expiry_check.coro(rr_cog)
+
+        member.remove_roles.assert_not_called()
+        with sqlite3.connect(DB_PATH) as conn:
+            rem = conn.execute(
+                "SELECT count(*) FROM reaction_role_expiry WHERE guild_id=? AND user_id=? AND role_id=81001",
+                (self.guild_id, self.user_id),
+            ).fetchone()[0]
+        self.assertEqual(rem, 0)
 
 
 if __name__ == "__main__":

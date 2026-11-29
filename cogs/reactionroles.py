@@ -7,6 +7,161 @@ from datetime import datetime, timezone, timedelta
 import re
 from discord.ext import tasks
 from utils.permissions import check_bot_role_position
+from utils.task_lifecycle import ensure_started, wait_until_client_ready
+
+
+async def _resolve_member_expiry_iso(
+    guild_id: int, message_id: int, role_id: int, expiry_days: int = 0
+) -> str | None:
+    """Compute per-claimant expiry ISO timestamp from expiry_days or sentinel row."""
+    if expiry_days and int(expiry_days) > 0:
+        return (datetime.now(timezone.utc) + timedelta(days=int(expiry_days))).isoformat()
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute("""
+            SELECT o.expiry_days
+            FROM reaction_role_select_options o
+            JOIN reaction_role_selects s ON s.id = o.select_id
+            WHERE s.guild_id = ? AND o.message_id = ? AND o.role_id = ?
+            LIMIT 1
+        """, (guild_id, message_id, role_id))
+        opt_row = await cursor.fetchone()
+        if opt_row and opt_row[0] and int(opt_row[0]) > 0:
+            return (datetime.now(timezone.utc) + timedelta(days=int(opt_row[0]))).isoformat()
+
+        cursor = await db.execute("""
+            SELECT expires_at FROM reaction_role_expiry
+            WHERE guild_id=? AND user_id=0 AND role_id=? AND message_id=?
+        """, (guild_id, role_id, message_id))
+        expiry = await cursor.fetchone()
+        if expiry and expiry[0]:
+            return expiry[0]
+    return None
+
+
+async def _clear_member_expiry(
+    guild_id: int, user_id: int, role_id: int, message_id: int | None = None
+) -> None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        if message_id is not None:
+            await db.execute("""
+                DELETE FROM reaction_role_expiry
+                WHERE guild_id=? AND user_id=? AND role_id=? AND message_id=?
+            """, (guild_id, user_id, role_id, message_id))
+        else:
+            await db.execute("""
+                DELETE FROM reaction_role_expiry
+                WHERE guild_id=? AND user_id=? AND role_id=?
+            """, (guild_id, user_id, role_id))
+        await db.commit()
+
+
+async def _apply_reaction_role_remove(
+    guild: discord.Guild, member: discord.Member, role: discord.Role,
+    message_id: int | None = None, *, reason: str = "Reaction role removed"
+) -> tuple[str, str | None]:
+    """Safely remove a reaction role under slot_lock & shared-ownership checks.
+
+    Returns ``("removed" | "preserved" | "blocked" | "error", detail)``.
+    """
+    can, warn = check_bot_role_position(guild, role)
+    if not can:
+        return "blocked", warn
+
+    from utils.equip_engine import slot_lock
+    from utils.timed_ownership import role_removal_blocked
+
+    async with slot_lock(guild.id, member.id):
+        if role not in (getattr(member, "roles", None) or []):
+            await _clear_member_expiry(guild.id, member.id, role.id, message_id)
+            return "removed", None
+        kept = await role_removal_blocked(
+            guild.id, member.id, role.id,
+            retiring="reaction_role", member=member
+        )
+        if kept:
+            await _clear_member_expiry(guild.id, member.id, role.id, message_id)
+            return "preserved", kept
+        try:
+            await member.remove_roles(role)
+        except discord.Forbidden:
+            return "error", "⚠️ Nero lacks permission to remove this role. Please notify an administrator."
+        except Exception:
+            return "error", "⚠️ An error occurred while removing the role."
+        await _clear_member_expiry(guild.id, member.id, role.id, message_id)
+    return "removed", None
+
+
+async def _apply_reaction_role_add(
+    guild: discord.Guild,
+    member: discord.Member,
+    role: discord.Role,
+    message_id: int,
+    *,
+    exclusive: bool = False,
+    current_panel_roles: list | None = None,
+    expiry_days: int = 0,
+) -> tuple[bool, str]:
+    """Add a reaction role (and retire exclusive panel siblings after success)."""
+    can, warn = check_bot_role_position(guild, role)
+    if not can:
+        return False, warn
+
+    from utils.equip_engine import slot_lock
+    from utils.timed_ownership import role_removal_blocked
+
+    removed_names: list[str] = []
+    preserved_names: list[str] = []
+    panel_siblings = [
+        r for r in (current_panel_roles or [])
+        if r is not None and getattr(r, "id", None) != role.id
+    ]
+
+    async with slot_lock(guild.id, member.id):
+        try:
+            await member.add_roles(role)
+        except discord.Forbidden:
+            return False, "⚠️ Nero lacks permission to assign this role. Please notify an administrator."
+        except Exception:
+            return False, "⚠️ An error occurred while assigning the role."
+
+        if exclusive and panel_siblings:
+            for r in panel_siblings:
+                can_rem, _ = check_bot_role_position(guild, r)
+                if not can_rem:
+                    continue
+                kept = await role_removal_blocked(
+                    guild.id, member.id, r.id,
+                    retiring="reaction_role", member=member
+                )
+                if kept:
+                    await _clear_member_expiry(guild.id, member.id, r.id, message_id)
+                    preserved_names.append(r.name)
+                    continue
+                try:
+                    await member.remove_roles(r)
+                    await _clear_member_expiry(guild.id, member.id, r.id, message_id)
+                    removed_names.append(r.name)
+                except Exception:
+                    pass
+
+        expires_iso = await _resolve_member_expiry_iso(
+            guild.id, message_id, role.id, expiry_days=expiry_days
+        )
+        if expires_iso:
+            async with aiosqlite.connect(DB_PATH) as db:
+                await db.execute("""
+                    INSERT OR REPLACE INTO reaction_role_expiry
+                    (guild_id, user_id, role_id, message_id, expires_at)
+                    VALUES (?, ?, ?, ?, ?)
+                """, (guild.id, member.id, role.id, message_id, expires_iso))
+                await db.commit()
+
+    msg = f"Gave you **{role.name}**."
+    if removed_names:
+        msg += f"\nRemoved: {', '.join(removed_names)}"
+    elif preserved_names:
+        msg += f"\nKept {', '.join(preserved_names)} (still owned from another system)."
+    return True, msg
 
 
 async def handle_role_toggle(
@@ -17,7 +172,8 @@ async def handle_role_toggle(
     required_role_id: int | None = None,
     exclusive: bool = False,
     max_roles: int = 0,
-    require_confirmation: bool = False
+    require_confirmation: bool = False,
+    expiry_days: int = 0,
 ):
     member = interaction.user
     guild = interaction.guild
@@ -58,11 +214,23 @@ async def handle_role_toggle(
 
     if role in member.roles:
         if require_confirmation:
-            view = ConfirmView(role, action="remove")
+            view = ConfirmView(
+                role, action="remove", message_id=message_id,
+                expiry_days=expiry_days, requester_id=member.id)
             await interaction.response.send_message(
                 f"Remove **{role.name}**?", view=view, ephemeral=True)
             return
-        await member.remove_roles(role)
+        status, detail = await _apply_reaction_role_remove(
+            guild, member, role, message_id)
+        if status in ("blocked", "error"):
+            await interaction.response.send_message(detail, ephemeral=True)
+            return
+        if status == "preserved":
+            await interaction.response.send_message(
+                f"Cleared your panel selection for **{role.name}**, "
+                f"but kept the role because it is still {detail}.",
+                ephemeral=True)
+            return
         await interaction.response.send_message(
             f"Removed **{role.name}**.", ephemeral=True)
         return
@@ -77,60 +245,31 @@ async def handle_role_toggle(
         view = ConfirmView(
             role, action="add",
             exclusive=exclusive,
-            current_roles=current_panel_roles if exclusive else [])
+            current_roles=current_panel_roles if exclusive else [],
+            message_id=message_id,
+            expiry_days=expiry_days,
+            requester_id=member.id,
+            booster_only=booster_only,
+            required_role_id=required_role_id,
+            max_roles=max_roles,
+        )
         await interaction.response.send_message(
             f"Get **{role.name}**?", view=view, ephemeral=True)
         return
 
-    if exclusive:
-        for r in current_panel_roles:
-            try:
-                await member.remove_roles(r)
-            except Exception:
-                pass
-
-    can, warn = check_bot_role_position(guild, role)
-    if not can:
-        await interaction.response.send_message(warn, ephemeral=True)
-        return
-
-    try:
-        await member.add_roles(role)
-    except discord.Forbidden:
-        await interaction.response.send_message(
-            "⚠️ Nero lacks permission to assign this role. Please notify an administrator.",
-            ephemeral=True)
-        return
-    except Exception as e:
-        await interaction.response.send_message(
-            "⚠️ An error occurred while assigning the role.", ephemeral=True)
-        return
-
-    async with aiosqlite.connect(DB_PATH) as db:
-        cursor = await db.execute("""
-            SELECT expires_at FROM reaction_role_expiry
-            WHERE guild_id=? AND user_id=0 AND role_id=? AND message_id=?
-        """, (guild.id, role_id, message_id))
-        expiry = await cursor.fetchone()
-        if expiry:
-            await db.execute("""
-                INSERT OR REPLACE INTO reaction_role_expiry
-                (guild_id, user_id, role_id, message_id, expires_at)
-                VALUES (?, ?, ?, ?, ?)
-            """, (guild.id, member.id, role_id, message_id, expiry[0]))
-            await db.commit()
-
-    msg = f"Gave you **{role.name}**."
-    if exclusive and current_panel_roles:
-        removed = ", ".join(r.name for r in current_panel_roles)
-        msg += f"\nRemoved: {removed}"
+    ok, msg = await _apply_reaction_role_add(
+        guild, member, role, message_id,
+        exclusive=exclusive,
+        current_panel_roles=current_panel_roles,
+        expiry_days=expiry_days,
+    )
     await interaction.response.send_message(msg, ephemeral=True)
 
 
 class ReactionRoles(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
-        self.expiry_check.start()
+        ensure_started(self.expiry_check)
 
     def cog_unload(self):
         self.expiry_check.cancel()
@@ -293,6 +432,7 @@ class ReactionRoles(commands.Cog):
             require_confirmation = panel_row[2] if panel_row else 0
             booster_only = opt_row[0]
             required_role_id = opt_row[1]
+            expiry_days = int(opt_row[2] or 0)
 
             await handle_role_toggle(
                 interaction=interaction,
@@ -302,7 +442,8 @@ class ReactionRoles(commands.Cog):
                 required_role_id=required_role_id,
                 exclusive=bool(exclusive),
                 max_roles=max_roles,
-                require_confirmation=bool(require_confirmation)
+                require_confirmation=bool(require_confirmation),
+                expiry_days=expiry_days,
             )
             return
 
@@ -384,33 +525,67 @@ class ReactionRoles(commands.Cog):
 
     @commands.Cog.listener()
     async def on_member_update(self, before: discord.Member, after: discord.Member):
+        if getattr(after, "guild", None) is None:
+            return
         removed_roles = set(r.id for r in before.roles) - set(r.id for r in after.roles)
         if not removed_roles:
             return
+        guild = after.guild
         async with aiosqlite.connect(DB_PATH) as db:
             cursor = await db.execute("""
                 SELECT DISTINCT required_role_id FROM reaction_roles
-                WHERE required_role_id IS NOT NULL
-            """)
-            required_role_ids = {row[0] for row in await cursor.fetchall()}
+                WHERE guild_id = ? AND required_role_id IS NOT NULL
+                UNION
+                SELECT DISTINCT o.required_role_id
+                FROM reaction_role_select_options o
+                JOIN reaction_role_selects s ON s.id = o.select_id
+                WHERE s.guild_id = ? AND o.required_role_id IS NOT NULL
+            """, (guild.id, guild.id))
+            required_role_ids = {row[0] for row in await cursor.fetchall() if row[0] is not None}
         triggered_required = removed_roles & required_role_ids
         if not triggered_required:
             return
+
+        placeholders = ",".join("?" for _ in triggered_required)
+        req_params = tuple(triggered_required)
         async with aiosqlite.connect(DB_PATH) as db:
-            for req_role_id in triggered_required:
-                cursor = await db.execute("""
-                    SELECT role_id FROM reaction_roles
-                    WHERE required_role_id=?
-                """, (req_role_id,))
-                dependent_roles = await cursor.fetchall()
-                for (role_id,) in dependent_roles:
-                    role = after.guild.get_role(role_id)
-                    if role and role in after.roles:
-                        try:
-                            await after.remove_roles(role)
-                            print(f"Removed {role.name} from {after} — required role lost")
-                        except Exception as e:
-                            print(f"Could not remove {role.name}: {e}")
+            cursor = await db.execute(f"""
+                SELECT DISTINCT role_id FROM reaction_roles
+                WHERE guild_id = ? AND required_role_id IN ({placeholders})
+                UNION
+                SELECT DISTINCT o.role_id
+                FROM reaction_role_select_options o
+                JOIN reaction_role_selects s ON s.id = o.select_id
+                WHERE s.guild_id = ? AND o.required_role_id IN ({placeholders})
+            """, (guild.id, *req_params, guild.id, *req_params))
+            dependent_role_ids = [int(row[0]) for row in await cursor.fetchall() if row[0] is not None]
+
+        from utils.equip_engine import slot_lock
+        from utils.timed_ownership import role_removal_blocked
+
+        for role_id in dependent_role_ids:
+            role = guild.get_role(role_id)
+            if not role or role not in after.roles:
+                continue
+            can, _ = check_bot_role_position(guild, role)
+            if not can:
+                continue
+            async with slot_lock(guild.id, after.id):
+                if role not in after.roles:
+                    continue
+                kept = await role_removal_blocked(
+                    guild.id, after.id, role_id,
+                    retiring="reaction_role", bot=self.bot, member=after
+                )
+                if kept:
+                    await _clear_member_expiry(guild.id, after.id, role_id)
+                    continue
+                try:
+                    await after.remove_roles(role)
+                    await _clear_member_expiry(guild.id, after.id, role_id)
+                    print(f"Removed {role.name} from {after} — required role lost")
+                except Exception as e:
+                    print(f"Could not remove {role.name}: {e}")
 
     @commands.Cog.listener()
     async def on_member_remove(self, member: discord.Member):
@@ -597,13 +772,33 @@ class ReactionRoles(commands.Cog):
                     member = guild.get_member(user_id)
                     role = guild.get_role(role_id)
                     if member and role and role in member.roles:
-                        try:
-                            await member.remove_roles(role)
-                        except Exception as e:
-                            print(f"[RR] Failed to remove expired role "
-                                  f"{role_id} from {user_id} in "
-                                  f"{guild_id}: {e}")
+                        can, warn = check_bot_role_position(guild, role)
+                        if not can:
+                            print(f"[RR] Cannot remove expired role {role_id} "
+                                  f"in {guild_id}: {warn}")
                             removal_ok = False
+                        else:
+                            from utils.equip_engine import slot_lock
+                            from utils.timed_ownership import role_removal_blocked
+                            async with slot_lock(guild_id, user_id):
+                                if role in member.roles:
+                                    kept = await role_removal_blocked(
+                                        guild_id, user_id, role_id,
+                                        retiring="reaction_role",
+                                        bot=self.bot, member=member
+                                    )
+                                    if kept:
+                                        print(f"[RR] Keeping expired reaction role "
+                                              f"{role_id} for {user_id} in "
+                                              f"{guild_id}: still {kept}")
+                                    else:
+                                        try:
+                                            await member.remove_roles(role)
+                                        except Exception as e:
+                                            print(f"[RR] Failed to remove expired role "
+                                                  f"{role_id} from {user_id} in "
+                                                  f"{guild_id}: {e}")
+                                            removal_ok = False
                 else:
                     # Bot isn't in this guild right now — keep the
                     # row so it's retried once it rejoins.
@@ -619,6 +814,10 @@ class ReactionRoles(commands.Cog):
             except Exception as e:
                 print(f"[RR] expiry_check error for {user_id}/{role_id} "
                       f"in {guild_id}: {e}")
+
+    @expiry_check.before_loop
+    async def before_expiry_check(self):
+        await wait_until_client_ready(self.bot)
 
     @app_commands.command(name="reactionrole_create", description="Create a reaction role message with buttons")
     @app_commands.checks.has_permissions(administrator=True)
@@ -765,10 +964,14 @@ class ReactionRoles(commands.Cog):
     async def reactionrole_list(self, interaction: discord.Interaction):
         async with aiosqlite.connect(DB_PATH) as db:
             cursor = await db.execute("""
-                SELECT DISTINCT r.message_id, r.channel_id, p.exclusive, p.max_roles
-                FROM reaction_roles r
-                LEFT JOIN reaction_role_panels p ON r.message_id = p.message_id
-                WHERE r.guild_id=?
+                SELECT DISTINCT src.message_id, src.channel_id, p.exclusive, p.max_roles
+                FROM (
+                    SELECT message_id, channel_id, guild_id FROM reaction_roles
+                    UNION
+                    SELECT message_id, channel_id, guild_id FROM reaction_role_selects
+                ) src
+                LEFT JOIN reaction_role_panels p ON src.message_id = p.message_id
+                WHERE src.guild_id=?
             """, (interaction.guild.id,))
             rows = await cursor.fetchall()
         if not rows:
@@ -854,53 +1057,129 @@ class RoleSelect(discord.ui.Select):
             required_role_id=meta.get("required_role_id"),
             exclusive=self.exclusive,
             max_roles=self.max_roles,
-            require_confirmation=self.require_confirmation
+            require_confirmation=self.require_confirmation,
+            expiry_days=int(meta.get("expiry_days") or 0),
         )
 
 
 class ConfirmView(discord.ui.View):
-    def __init__(self, role, action, exclusive=False, current_roles=None):
+    def __init__(self, role, action, exclusive=False, current_roles=None,
+                 message_id: int = 0, expiry_days: int = 0,
+                 requester_id: int | None = None,
+                 booster_only: bool = False,
+                 required_role_id: int | None = None,
+                 max_roles: int = 0):
         super().__init__(timeout=30)
         self.role = role
         self.action = action
         self.exclusive = exclusive
         self.current_roles = current_roles or []
+        self.message_id = int(message_id or 0)
+        self.expiry_days = int(expiry_days or 0)
+        self.requester_id = int(requester_id) if requester_id is not None else None
+        self.booster_only = bool(booster_only)
+        self.required_role_id = int(required_role_id) if required_role_id is not None else None
+        self.max_roles = int(max_roles or 0)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if self.requester_id is not None and getattr(interaction.user, "id", None) != self.requester_id:
+            try:
+                await interaction.response.send_message(
+                    "Only the member who requested this confirmation can use these buttons.",
+                    ephemeral=True,
+                )
+            except discord.HTTPException:
+                pass
+            return False
+        return True
+
+    @staticmethod
+    async def _safe_edit(interaction: discord.Interaction, content: str):
+        try:
+            await interaction.response.edit_message(content=content, view=None)
+        except discord.HTTPException:
+            pass
 
     @discord.ui.button(label="Confirm", style=discord.ButtonStyle.success)
     async def confirm(self, interaction: discord.Interaction,
                       button: discord.ui.Button):
+        if self.requester_id is not None and getattr(interaction.user, "id", None) != self.requester_id:
+            await self.interaction_check(interaction)
+            return
         member = interaction.user
+        guild = interaction.guild
         if self.action == "remove":
-            await member.remove_roles(self.role)
-            await interaction.response.edit_message(
-                content=f"Removed **{self.role.name}**.", view=None)
+            status, detail = await _apply_reaction_role_remove(
+                guild, member, self.role,
+                self.message_id if self.message_id else None)
+            if status in ("blocked", "error"):
+                await self._safe_edit(interaction, detail)
+            elif status == "preserved":
+                await self._safe_edit(
+                    interaction,
+                    f"Cleared your panel selection for **{self.role.name}**, "
+                    f"but kept the role because it is still {detail}.",
+                )
+            else:
+                await self._safe_edit(interaction, f"Removed **{self.role.name}**.")
         else:
-            can, warn = check_bot_role_position(interaction.guild, self.role)
-            if not can:
-                await interaction.response.edit_message(content=warn, view=None)
+            if self.booster_only and not getattr(member, "premium_since", None):
+                await self._safe_edit(
+                    interaction,
+                    "This role is for boosters only! Boost the server to unlock it.",
+                )
                 return
-            if self.exclusive:
-                for r in self.current_roles:
-                    try:
-                        await member.remove_roles(r)
-                    except Exception:
-                        pass
-            try:
-                await member.add_roles(self.role)
-                await interaction.response.edit_message(
-                    content=f"Gave you **{self.role.name}**.", view=None)
-            except discord.Forbidden:
-                await interaction.response.edit_message(
-                    content="⚠️ Nero lacks permission to assign this role. Please notify an administrator.", view=None)
-            except Exception:
-                await interaction.response.edit_message(
-                    content="⚠️ An error occurred while assigning the role.", view=None)
+            if self.required_role_id and guild:
+                required = guild.get_role(self.required_role_id)
+                if required and required not in (getattr(member, "roles", None) or []):
+                    await self._safe_edit(
+                        interaction,
+                        f"You need the **{required.name}** role to get this.",
+                    )
+                    return
+
+            live_panel_roles = list(self.current_roles)
+            if self.message_id and guild and (self.exclusive or self.max_roles > 0):
+                async with aiosqlite.connect(DB_PATH) as db:
+                    c_btn = await db.execute(
+                        "SELECT role_id FROM reaction_roles WHERE message_id=?",
+                        (self.message_id,))
+                    p_ids = [r[0] for r in await c_btn.fetchall()]
+                    c_sel = await db.execute(
+                        "SELECT role_id FROM reaction_role_select_options WHERE message_id=?",
+                        (self.message_id,))
+                    p_ids.extend([r[0] for r in await c_sel.fetchall()])
+                if p_ids:
+                    live_panel_roles = [
+                        guild.get_role(rid) for rid in set(p_ids)
+                        if guild.get_role(rid)
+                        and guild.get_role(rid) in (getattr(member, "roles", None) or [])
+                    ]
+                if self.max_roles > 0 and self.role not in (getattr(member, "roles", None) or []):
+                    if len(live_panel_roles) >= self.max_roles:
+                        await self._safe_edit(
+                            interaction,
+                            f"You can only have **{self.max_roles}** role(s) from this panel.",
+                        )
+                        return
+
+            ok, msg = await _apply_reaction_role_add(
+                guild, member, self.role, self.message_id,
+                exclusive=self.exclusive,
+                current_panel_roles=live_panel_roles if self.exclusive else [],
+                expiry_days=self.expiry_days,
+            )
+            await self._safe_edit(interaction, msg)
+        self.stop()
 
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.danger)
     async def cancel(self, interaction: discord.Interaction,
                      button: discord.ui.Button):
-        await interaction.response.edit_message(
-            content="Cancelled.", view=None)
+        if self.requester_id is not None and getattr(interaction.user, "id", None) != self.requester_id:
+            await self.interaction_check(interaction)
+            return
+        await self._safe_edit(interaction, "Cancelled.")
+        self.stop()
 
 
 async def setup(bot):

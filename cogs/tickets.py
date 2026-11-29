@@ -5,6 +5,7 @@ import aiosqlite
 import json
 from database import DB_PATH
 from datetime import datetime, timezone
+from utils.permissions import check_bot_role_position
 
 class TicketCategory(discord.ui.Select):
     def __init__(self, categories):
@@ -153,14 +154,18 @@ class ClosedTicketView(discord.ui.View):
                 (interaction.guild.id,))
             settings_row = await settings_cur.fetchone()
 
+            viewer_role_ids = []
             closer_role_ids = []
             if category:
                 cat_cur = await db.execute(
-                    "SELECT closer_roles FROM ticket_categories WHERE guild_id=? AND name=?",
+                    "SELECT viewer_roles, closer_roles FROM ticket_categories WHERE guild_id=? AND name=?",
                     (interaction.guild.id, category))
                 cat_row = await cat_cur.fetchone()
-                if cat_row and cat_row[0]:
-                    closer_role_ids = json.loads(cat_row[0])
+                if cat_row:
+                    if cat_row[0]:
+                        viewer_role_ids = json.loads(cat_row[0])
+                    if cat_row[1]:
+                        closer_role_ids = json.loads(cat_row[1])
 
         support_role_id = settings_row[0] if settings_row else staff_role_id
 
@@ -176,15 +181,26 @@ class ClosedTicketView(discord.ui.View):
             return
 
         member = interaction.guild.get_member(user_id)
-        staff_role = interaction.guild.get_role(staff_role_id) if staff_role_id else None
         overwrites = {
             interaction.guild.default_role: discord.PermissionOverwrite(view_channel=False),
-            interaction.guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True),
+            interaction.guild.me: discord.PermissionOverwrite(
+                view_channel=True, send_messages=True, manage_channels=True),
         }
         if member:
-            overwrites[member] = discord.PermissionOverwrite(view_channel=True, send_messages=True)
-        if staff_role:
-            overwrites[staff_role] = discord.PermissionOverwrite(view_channel=True, send_messages=True)
+            overwrites[member] = discord.PermissionOverwrite(
+                view_channel=True, send_messages=True, read_message_history=True)
+
+        all_viewer_ids = (
+            {int(r) for r in viewer_role_ids}
+            | {int(r) for r in closer_role_ids}
+            | ({int(support_role_id)} if support_role_id else set())
+            | ({int(staff_role_id)} if staff_role_id else set())
+        )
+        for rid in all_viewer_ids:
+            role = interaction.guild.get_role(rid)
+            if role:
+                overwrites[role] = discord.PermissionOverwrite(
+                    view_channel=True, send_messages=True, read_message_history=True)
         await interaction.channel.edit(overwrites=overwrites)
         async with aiosqlite.connect(DB_PATH) as db:
             await db.execute("UPDATE tickets SET status='open' WHERE channel_id=?", (interaction.channel.id,))
@@ -299,10 +315,14 @@ async def create_ticket(interaction: discord.Interaction, category: str):
     for rid in auto_assign_ids:
         role = guild.get_role(int(rid))
         if role:
+            can_assign, warn = check_bot_role_position(guild, role)
+            if not can_assign:
+                print(f"[TICKETS ROLE WARNING] guild={guild.id}: {warn}")
+                continue
             try:
                 await interaction.user.add_roles(role, reason="Ticket opened")
-            except Exception:
-                pass
+            except Exception as exc:
+                print(f"[TICKETS] Failed to auto-assign role {rid} in guild={guild.id}: {exc}")
 
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("""

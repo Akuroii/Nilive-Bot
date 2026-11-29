@@ -1067,7 +1067,17 @@ async def booster_role_entitlements(guild_id: int, user_id: int, *,
         except (TypeError, ValueError):
             continue
     try:
+        from utils.boost_ledger import get_session_boost_count
         async with aiosqlite.connect(DB_PATH) as db:
+            if not boost_count_known:
+                ledger_lvl, ledger_confirmed = await get_session_boost_count(
+                    int(guild_id), int(user_id),
+                    getattr(member, "premium_since", None), db=db,
+                )
+                if ledger_lvl > boost_level:
+                    boost_level = ledger_lvl
+                if ledger_confirmed:
+                    boost_count_known = True
             boost_enabled = True
             cursor = await db.execute(
                 "SELECT enabled, boost1_role_id, boost2_role_id "
@@ -1649,11 +1659,13 @@ GRANT_TOKENS = frozenset({
 FAMILY_TOKENS = frozenset({"level", "prestige", "booster"})
 
 #: Sources whose retiring grant is already invisible by the time the removal
-#: runs: the Twitch poller writes `is_live = 0` before `_go_offline`, and the MVP
-#: rollover writes the new winner's `mvp_history` row first. Excluding them would
-#: hide a SECOND live configuration of the same source that still grants the
-#: role, so they exclude nothing.
-PASS_THROUGH_TOKENS = frozenset({"twitch", "mvp"})
+#: runs: the Twitch poller writes `is_live = 0` before `_go_offline`, the MVP
+#: rollover writes the new winner's `mvp_history` row first, and ReactionRoles
+#: or CustomCommands removals ask whether Shop, Level, Prestige, Booster,
+#: Twitch or MVP still justifies the role. Excluding them would hide a SECOND
+#: live configuration of the same source that still grants the role, so they
+#: exclude nothing.
+PASS_THROUGH_TOKENS = frozenset({"twitch", "mvp", "reaction_role", "custom_command"})
 
 
 def _retiring_tokens(retiring) -> frozenset[str]:

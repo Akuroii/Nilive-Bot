@@ -139,6 +139,44 @@ def _validate_rewards(rows, label="rewards") -> str | None:
     return None
 
 
+def _role_ids_in_rewards(rows) -> set[str]:
+    out: set[str] = set()
+    if not isinstance(rows, list):
+        return out
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        rtype = str(row.get("reward_type") or row.get("type") or "").strip()
+        if rtype in ("role", "temp_role"):
+            val = str(row.get("reward_value", row.get("value")) or "").strip()
+            if val and val != "0":
+                out.add(val)
+    return out
+
+
+def _validate_reward_roles(
+    guild_id: int, rows, existing_rows=None, label: str = "rewards"
+) -> str | None:
+    if not isinstance(rows, list):
+        return None
+    existing_ids = _role_ids_in_rewards(existing_rows)
+    from dashboard.utils.role_validation import validate_assignable_role
+    for i, row in enumerate(rows):
+        if not isinstance(row, dict):
+            continue
+        rtype = str(row.get("reward_type") or row.get("type") or "").strip()
+        if rtype not in ("role", "temp_role"):
+            continue
+        val = str(row.get("reward_value", row.get("value")) or "").strip()
+        if not val.isdigit() or int(val) <= 0:
+            return f"{label}[{i + 1}] role reward_value must be a numeric Discord role ID"
+        existing_match = val if val in existing_ids else None
+        valid, err = validate_assignable_role(guild_id, val, existing_match)
+        if not valid:
+            return err
+    return None
+
+
 def _num(value, lo, hi, label) -> str | None:
     """Finite number within [lo, hi]; returns error or None."""
     try:
@@ -291,6 +329,20 @@ def save_minigames_config_api():
                             "global_default_rewards")
     if err:
         return jsonify({"success": False, "error": err})
+    if "global_default_rewards" in fields:
+        async def _get_existing_cfg_rewards():
+            from utils import minigame_store as store
+            await store.ensure_tables()
+            cfg_now = await store.get_config(guild_id)
+            return cfg_now.get("global_default_rewards") or []
+        role_err = _validate_reward_roles(
+            guild_id,
+            fields.get("global_default_rewards"),
+            run_async(_get_existing_cfg_rewards()),
+            "global_default_rewards",
+        )
+        if role_err:
+            return jsonify({"success": False, "error": role_err})
     min_ev = fields.get("min_events_per_week")
     max_ev = fields.get("max_events_per_week")
     if min_ev is not None and min_ev < 1:
@@ -340,6 +392,15 @@ def create_minigame_category_api():
     if parent_id in ("", "null", "none"):
         parent_id = None
 
+    err = _validate_rewards(data.get("default_rewards"), "default_rewards")
+    if err:
+        return jsonify({"success": False, "error": err})
+    role_err = _validate_reward_roles(
+        guild_id, data.get("default_rewards"), None, "default_rewards"
+    )
+    if role_err:
+        return jsonify({"success": False, "error": role_err})
+
     async def create():
         from utils import minigame_store as store
         await store.ensure_tables()
@@ -375,6 +436,20 @@ def update_minigame_category_api(category_id: int):
     err = _validate_rewards(fields.get("default_rewards"), "default_rewards")
     if err:
         return jsonify({"success": False, "error": err})
+    if "default_rewards" in fields:
+        async def _get_existing_cat_rewards():
+            from utils import minigame_store as store
+            await store.ensure_tables()
+            existing_cat = await store.get_category(guild_id, category_id)
+            return existing_cat.get("default_rewards") if existing_cat else []
+        role_err = _validate_reward_roles(
+            guild_id,
+            fields.get("default_rewards"),
+            run_async(_get_existing_cat_rewards()),
+            "default_rewards",
+        )
+        if role_err:
+            return jsonify({"success": False, "error": role_err})
 
     async def update():
         from utils import minigame_store as store
@@ -516,6 +591,10 @@ def create_minigame_template_api():
         return jsonify({"success": False, "error": "give the template a name"})
     if "game_type" not in fields:
         return jsonify({"success": False, "error": "pick a game type"})
+    if "rewards" in fields:
+        role_err = _validate_reward_roles(guild_id, fields.get("rewards"))
+        if role_err:
+            return jsonify({"success": False, "error": role_err})
 
     # Prefill chain (plan §7): omitted rewards → the category's default
     # preset → the global preset. An EXPLICIT empty list means "no
@@ -605,14 +684,34 @@ def update_minigame_template_api(template_id: int):
             err = _validate_game_config(effective_type, effective_config)
             if err:
                 return None, err, None
-        return await store.update_template(guild_id, template_id, fields), None, existing
+        return fields, None, existing
 
     try:
-        tpl, err, _existing = run_async(run())
+        fields_to_save, err, existing_tpl = run_async(run())
     except ValueError as exc:
         return jsonify({"success": False, "error": str(exc)})
     if err:
         return jsonify({"success": False, "error": err})
+    if fields_to_save is None:
+        return jsonify({"success": False, "error": "template not found"})
+    if "rewards" in fields_to_save:
+        role_err = _validate_reward_roles(
+            guild_id,
+            fields_to_save.get("rewards"),
+            (existing_tpl or {}).get("rewards") or [],
+        )
+        if role_err:
+            return jsonify({"success": False, "error": role_err})
+
+    async def commit_update():
+        from utils import minigame_store as store
+        await store.ensure_tables()
+        return await store.update_template(guild_id, template_id, fields_to_save)
+
+    try:
+        tpl = run_async(commit_update())
+    except ValueError as exc:
+        return jsonify({"success": False, "error": str(exc)})
     if tpl is None:
         return jsonify({"success": False, "error": "template not found"})
     log_action(guild_id, f"Updated minigame template '{tpl['name']}'",

@@ -1280,19 +1280,23 @@ def reaction_roles():
 
 
 # ── Role Replacement ───────────────────────────────────────────────────────────
-# Configuration only: this page reads and writes rules. It never scans members,
-# so loading or saving it cannot retroactively strip a role from anyone.
+# Configuration + status surface: this page reads and writes rules and shows
+# pending retries / bot-owned reconciliation state. The dashboard never scans
+# members directly; the bot process reconciles existing members in bounded batches.
 
 @app.route("/role-replacement")
 @require_page("role_replacement")
 def role_replacement():
-    from utils.role_replacement import list_rules, pending_removals
+    from utils.role_replacement import (
+        get_reconcile_state, list_rules, pending_removals,
+    )
     guild_id = get_session_guild_id()
     rules = run_async(list_rules(guild_id))
     pending = run_async(pending_removals(guild_id=guild_id, limit=50))
+    reconcile_state = run_async(get_reconcile_state(guild_id))
     ctx = get_current_user_context()
     return render("manage/role_replacement.html", rules=rules,
-                  pending=pending, **ctx)
+                  pending=pending, reconcile_state=reconcile_state, **ctx)
 
 
 # ── Triggers ───────────────────────────────────────────────────────────────────
@@ -2057,10 +2061,14 @@ def config_boost():
         log_action(guild_id, "Updated boost config", "config_boost")
         return redirect(url_for("config_boost") + "?saved=1")
 
-    config = run_async(get_config())
-    ctx    = get_current_user_context()
+    from utils.boost_ledger import get_scan_state, inspect_dashboard_boost_health
+    config     = run_async(get_config())
+    scan_state = run_async(get_scan_state(guild_id))
+    boost_health = inspect_dashboard_boost_health(guild_id, scan_state=scan_state)
+    ctx        = get_current_user_context()
     return render("config/boost.html",
-                  config=config, saved=request.args.get("saved"), **ctx)
+                  config=config, boost_health=boost_health,
+                  saved=request.args.get("saved"), **ctx)
 
 
 # ── Config: Bot Profile (per-server nickname + branding icon) ──────────────────
@@ -3390,7 +3398,22 @@ def api_delete_trigger(trigger_id: int):
 @require_page("customcommands")
 def api_save_custom_command():
     guild_id = get_session_guild_id()
-    data     = request.json
+    data     = request.json or {}
+
+    raw_actions = data.get("actions", [])
+    if not isinstance(raw_actions, list):
+        return jsonify({"success": False, "error": "actions must be a list."}), 400
+
+    from dashboard.utils.role_validation import validate_assignable_role
+    for act in raw_actions:
+        act_str = str(act or "").strip()
+        if act_str.startswith(("add_role:", "remove_role:")):
+            role_part = act_str.split(":", 1)[1].strip()
+            if not role_part.isdigit() or int(role_part) <= 0:
+                return jsonify({"success": False, "error": f"Invalid role ID in action '{act_str}'."}), 400
+            valid, err = validate_assignable_role(guild_id, role_part)
+            if not valid:
+                return jsonify({"success": False, "error": err}), 400
 
     # ADVISORY ONLY, same reasoning as /api/save-trigger: the router decides
     # who answers, the dashboard explains. `enabled` is written here too, since

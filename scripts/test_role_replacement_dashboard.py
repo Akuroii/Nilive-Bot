@@ -362,13 +362,33 @@ def main():
               rows("SELECT enabled FROM role_replacement_rules WHERE id=?",
                    (toggle_target,)) == [(0,)])
 
-    # ── Configuration only ──────────────────────────────────────────────
-    check("no retroactive cleanup: no pending removal rows after all saves",
+    # ── Bot-owned reconciliation boundary & UI markup checks ────────────
+    check("dashboard never scans members directly: no pending removal rows written by API",
           rows("SELECT COUNT(*) FROM role_replacement_pending") == [(0,)])
-    check("no retroactive cleanup: no member role rows were written",
-          rows("SELECT COUNT(*) FROM equipped_roles") == [(0,)])
-    check("no retroactive cleanup: no level claims were touched",
-          rows("SELECT COUNT(*) FROM level_reward_claims") == [(0,)])
+    check("dashboard never mutates member role tables",
+          rows("SELECT COUNT(*) FROM equipped_roles") == [(0,)]
+          and rows("SELECT COUNT(*) FROM level_reward_claims") == [(0,)])
+
+    rec_state = asyncio.run(RR.get_reconcile_state(GUILD))
+    check("dashboard save marks bot-owned reconcile_state pending at cursor 0",
+          rec_state is not None and rec_state["status"] == "pending"
+          and rec_state["next_after_user_id"] == 0
+          and bool(rec_state["rules_token"]), str(rec_state))
+
+    rules_get = client.get("/api/role-replacement/rules").get_json() or {}
+    check("GET /api/role-replacement/rules exposes reconcile_state",
+          isinstance(rules_get.get("reconcile_state"), dict)
+          and rules_get["reconcile_state"]["status"] == "pending",
+          str(rules_get))
+
+    rendered = client.get("/role-replacement").get_data(as_text=True)
+    check("template renders role-name resolution chips (rr-role-chip)",
+          'class="rr-role-chip"' in rendered and f'data-role-id="{KEEP}"' in rendered)
+    check("template copy accurately describes bounded bot-side reconciliation",
+          "reconciliation pass across" in rendered
+          and "saving or editing a rule never touches" not in rendered)
+    check("template JS preserves unassignable stored roles on edit",
+          "rrTempEnabled" in rendered and "applyRoleReplacementNames" in rendered)
 
     # Runtime visibility from the dashboard's point of view: the row written by
     # the API is what the bot's loader reads on its next event.

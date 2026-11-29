@@ -380,7 +380,46 @@ async def main():
           and AR_RETRY + "0." in sent_text
           and sent.get("ephemeral") is True, sent_text)
 
-    # ── 8. Migration: idempotent, legacy rows default to Everyone ──
+    # ── 8. Cog listener on_member_update: unboost strips & reboost restores ──
+    cog_instance = leveling_cog.Leveling.__new__(leveling_cog.Leveling)
+    cog_instance.bot = bot
+    # USER currently holds 600 (Member + Booster), 601 (Booster-only), and 700 (Member L5)
+    check("precondition: booster holds 600, 601, and 700 before unboost",
+          booster.held() == [600, 601, 700], str(booster.held()))
+    before_snap = FakeMember(guild, USER, boosting=True)
+    before_snap.roles = list(booster.roles)
+    booster.premium_since = None
+    await cog_instance.on_member_update(before_snap, booster)
+    check("on_member_update unboost strips Booster-only role 601 and keeps Member roles 600/700",
+          booster.held() == [600, 700], str(booster.held()))
+
+    # Re-boost: Leveling.on_member_update restores 601 from fulfilled booster claim!
+    unboosted_snap = FakeMember(guild, USER, boosting=False)
+    unboosted_snap.roles = list(booster.roles)
+    booster.premium_since = BOOSTING
+    await cog_instance.on_member_update(unboosted_snap, booster)
+    check("on_member_update re-boost restores fulfilled Booster-only role 601",
+          booster.held() == [600, 601, 700], str(booster.held()))
+
+    # Interaction with Shop / equip: if Booster-only role 601 is ALSO owned via Shop,
+    # unboosting must NOT strip 601!
+    import json as _json
+    execute("INSERT INTO inventory_items (guild_id,user_id,item_name,item_type,"
+            "quantity,metadata,source) VALUES (?,?,?,?,1,?,?)",
+            (GUILD, USER, "BoosterCrest", "role", _json.dumps({"role_id": 601}), "shop"))
+    execute("INSERT INTO equipped_roles (guild_id,user_id,item_name,role_id,entry_key) "
+            "VALUES (?,?,?,?,NULL)", (GUILD, USER, "BoosterCrest", 601))
+    before_snap2 = FakeMember(guild, USER, boosting=True)
+    before_snap2.roles = list(booster.roles)
+    booster.premium_since = None
+    await cog_instance.on_member_update(before_snap2, booster)
+    check("on_member_update unboost preserves role 601 when independently Shop-owned",
+          booster.held() == [600, 601, 700], str(booster.held()))
+    execute("DELETE FROM equipped_roles WHERE guild_id=? AND user_id=?", (GUILD, USER))
+    execute("DELETE FROM inventory_items WHERE guild_id=? AND user_id=? AND item_name='BoosterCrest'",
+            (GUILD, USER))
+
+    # ── 9. Migration: idempotent, legacy rows default to Everyone ──
     from database import init_db
     with closing(sqlite3.connect(DB_PATH)) as db:
         for table in ("leveling_rewards", "leveling_currency_rewards",

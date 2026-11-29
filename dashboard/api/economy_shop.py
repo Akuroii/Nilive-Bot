@@ -461,6 +461,12 @@ def add_shop_item():
     except ShopValidationError as exc:
         return jsonify({"success": False, "error": str(exc)}), 400
 
+    if data.get("role_id") and data.get("type") in ("color", "role", "temp_role", "custom"):
+        from dashboard.utils.role_validation import validate_assignable_role
+        valid, err = validate_assignable_role(guild_id, data["role_id"])
+        if not valid:
+            return jsonify({"success": False, "error": err}), 400
+
     option_parent_id = data["option_of_id"]
     if option_parent_id is not None:
         async def validate_option_parent():
@@ -760,6 +766,14 @@ def update_shop_item(item_id: int):
         data = shop_input(merged)
     except ShopValidationError as exc:
         return jsonify({"success": False, "error": str(exc)}), 400
+
+    if data.get("role_id") and existing["type"] in ("color", "role", "temp_role", "custom"):
+        from dashboard.utils.role_validation import validate_assignable_role
+        valid, err = validate_assignable_role(
+            guild_id, data["role_id"], existing.get("role_id")
+        )
+        if not valid:
+            return jsonify({"success": False, "error": err}), 400
 
     # Stock reconciliation. `current_stock` is ALWAYS preserved: editing product
     # data never restocks or drains, and a `current_stock` key in the body is

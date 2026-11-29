@@ -2013,6 +2013,52 @@ class Leveling(commands.Cog):
             print(f"[LEVEL ROLE REJOIN] reconciliation failed "
                   f"guild={member.guild.id} user={member.id}: {exc}")
 
+    @commands.Cog.listener()
+    async def on_member_update(self, before: discord.Member,
+                               after: discord.Member):
+        """Synchronize Booster-only Level reward roles when boost status changes.
+
+        - Boost lost (``before.premium_since`` set -> ``after.premium_since`` None):
+          calls ``strip_booster_roles`` to remove Booster-only Level roles while
+          preserving Member-audience Level roles, Shop/equipped/timed roles, and
+          any role granted outside the Level system.
+        - Boost started / regained (``before.premium_since`` None ->
+          ``after.premium_since`` set): calls ``reconcile_role_progression`` with
+          ``boosters_only=True`` and ``exclude_role_ids=member_reward_role_ids(...)``
+          so previously fulfilled Booster-only Level role claims are restored
+          automatically without touching Member-audience roles or creating new
+          entitlements.
+        """
+        if getattr(after, "bot", False) or after.guild is None:
+            return
+        if before.premium_since == after.premium_since:
+            return
+        guild = after.guild
+        current = guild.get_member(after.id) or after
+        try:
+            from utils.level_claims import (
+                member_is_booster,
+                member_reward_role_ids,
+                reconcile_role_progression,
+                strip_booster_roles,
+            )
+            if not member_is_booster(current):
+                result = await strip_booster_roles(current, guild.id, after.id)
+                if result.get("failed"):
+                    print(f"[LEVEL BOOSTER STRIP] guild={guild.id} "
+                          f"user={after.id}: {result['failed']}")
+            else:
+                excluded = await member_reward_role_ids(guild.id, after.id)
+                result = await reconcile_role_progression(
+                    current, guild.id, after.id,
+                    boosters_only=True, exclude_role_ids=excluded)
+                if result.get("failed"):
+                    print(f"[LEVEL BOOSTER RESTORE] guild={guild.id} "
+                          f"user={after.id}: {result['failed']}")
+        except Exception as exc:
+            print(f"[LEVEL BOOSTER UPDATE] failed guild={guild.id} "
+                  f"user={after.id}: {exc}")
+
     # ─── INCIDENT-BASED SPAM DETECTION ────────────────────
     # Track independently of the XP cooldown. Normal message counts are
     # evaluated over the separately configured 20s window; clear bursts and

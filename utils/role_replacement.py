@@ -3,18 +3,21 @@
 Why this module exists
 ----------------------
 An administrator declares one *keep* role ``A`` and one or more *conflicting*
-roles ``B``/``C``. Whenever a member ends up holding both sides, the keep role
-wins and the conflicting roles come off:
+roles ``B``/``C``. Whenever a member holds both sides of an enabled rule, the
+keep role wins and the conflicting roles come off:
 
   * ``A`` granted while ``B`` is worn  -> remove only ``B``,
   * ``B`` granted while ``A`` is worn  -> remove only ``B`` (the newly
     conflicting role),
-  * ``A`` and ``B`` granted in the same update -> ``A`` wins, ``B`` is removed.
+  * ``A`` and ``B`` granted in the same update -> ``A`` wins, ``B`` is removed,
+  * a member joins (or already exists when a rule is created, edited, or
+    enabled) holding both ``A`` and ``B`` -> bounded bot-side reconciliation
+    removes only ``B``.
 
-Rules are evaluated ONLY from the roles that were ADDED by the update. A
-removal therefore can never re-enter the engine, which is what keeps the
-feature from cascading. Saving a rule writes configuration only — it never
-walks the guild, so it cannot retroactively strip roles from members.
+Live updates evaluate ONLY the roles that were ADDED by the update, so a
+removal never re-enters the engine or cascades. Saving a rule from the
+dashboard writes configuration + reconciliation state only; the bot process
+owns the bounded, resumable member reconciliation scan.
 
 Ownership
 ---------
@@ -25,8 +28,8 @@ feature itself can cause trouble for:
 
   * a live ``reaction_role_expiry`` obligation (a timed reaction role still
     owed to the member), and
-  * a role another *reaction-role panel* requires (removing it would trigger
-    that panel's own dependent-role cascade).
+  * a role another *reaction-role panel* (button or select menu) requires
+    (removing it would trigger that panel's own dependent-role cascade).
 
 If any of them still justifies the role, the role stays and the decision is
 logged. That is why ``remove_old_reward_role`` (the Level-only exclusive
@@ -42,6 +45,9 @@ role is proven gone. Nothing is assumed.
 """
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import json
 from datetime import datetime, timezone
 
 import aiosqlite
@@ -93,6 +99,15 @@ SCHEMA_STATEMENTS = (
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
         UNIQUE (guild_id, user_id, role_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS role_replacement_reconcile_state (
+        guild_id           INTEGER PRIMARY KEY,
+        rules_token        TEXT NOT NULL,
+        next_after_user_id INTEGER NOT NULL DEFAULT 0,
+        status             TEXT NOT NULL,
+        updated_at         TEXT NOT NULL
     )
     """,
 )
@@ -199,34 +214,63 @@ async def _reaction_owned_role_ids(db, guild_id: int, role_ids,
     """Conflicting roles that a reaction-role panel MANAGES in this guild.
 
     ``cogs/reactionroles.py`` writes a ``reaction_role_expiry`` row only when a
-    button configured a duration, so an **untimed** reaction role leaves no
-    ownership record at all - the grant exists only as the Discord role on the
-    member. Such a grant can never be proven replacable, so a role a panel
-    manages is refused as a conflict target at validation time rather than
-    being half-honoured (and removed from a member who claimed it).
+    panel option configured a duration, so an **untimed** reaction role leaves
+    no ownership record at all - the grant exists only as the Discord role on
+    the member. Such a grant can never be proven replaceable, so a role any
+    reaction-role button or select-menu option manages is refused as a conflict
+    target at validation time rather than being half-honoured (and removed from
+    a member who claimed it).
 
-    ``all_panels=True`` widens the question from "is role X a button" to "does
-    anything in this guild's reaction-role configuration reference role X",
-    including ``required_role_id`` gates. Those must be refused too: removing a
-    gate role triggers that panel's cascade, which would strip the member's
-    dependent roles - an effect of another system caused by us.
+    ``all_panels=True`` widens the question from "is role X granted by a panel"
+    to "does anything in this guild's reaction-role configuration reference
+    role X", including ``required_role_id`` gates on buttons and select-menu
+    options. Those must be refused too: removing a gate role triggers that
+    panel's cascade, which would strip the member's dependent roles - an effect
+    of another system caused by us.
     """
     wanted = {int(r) for r in role_ids or ()}
     if not wanted:
         return set()
     placeholders = ",".join("?" for _ in wanted)
     ordered = sorted(wanted)
-    cursor = await db.execute(
-        f"SELECT DISTINCT role_id FROM reaction_roles "
-        f"WHERE guild_id=? AND role_id IN ({placeholders})",
-        (int(guild_id), *ordered))
-    found = {int(r[0]) for r in await cursor.fetchall() if r[0] is not None}
-    if all_panels:
+    found: set[int] = set()
+    try:
         cursor = await db.execute(
-            f"SELECT DISTINCT required_role_id FROM reaction_roles "
-            f"WHERE guild_id=? AND required_role_id IN ({placeholders})",
+            f"SELECT DISTINCT role_id FROM reaction_roles "
+            f"WHERE guild_id=? AND role_id IN ({placeholders})",
             (int(guild_id), *ordered))
-        found |= {int(r[0]) for r in await cursor.fetchall() if r[0] is not None}
+        found |= {int(r[0]) for r in await cursor.fetchall()
+                  if r[0] is not None}
+        if all_panels:
+            cursor = await db.execute(
+                f"SELECT DISTINCT required_role_id FROM reaction_roles "
+                f"WHERE guild_id=? AND required_role_id IN ({placeholders})",
+                (int(guild_id), *ordered))
+            found |= {int(r[0]) for r in await cursor.fetchall()
+                      if r[0] is not None}
+    except aiosqlite.OperationalError as exc:
+        if "no such table" not in str(exc).lower():
+            raise
+
+    try:
+        cursor = await db.execute(
+            f"SELECT DISTINCT o.role_id FROM reaction_role_select_options o "
+            f"JOIN reaction_role_selects s ON s.id = o.select_id "
+            f"WHERE s.guild_id=? AND o.role_id IN ({placeholders})",
+            (int(guild_id), *ordered))
+        found |= {int(r[0]) for r in await cursor.fetchall()
+                  if r[0] is not None}
+        if all_panels:
+            cursor = await db.execute(
+                f"SELECT DISTINCT o.required_role_id FROM reaction_role_select_options o "
+                f"JOIN reaction_role_selects s ON s.id = o.select_id "
+                f"WHERE s.guild_id=? AND o.required_role_id IN ({placeholders})",
+                (int(guild_id), *ordered))
+            found |= {int(r[0]) for r in await cursor.fetchall()
+                      if r[0] is not None}
+    except aiosqlite.OperationalError as exc:
+        if "no such table" not in str(exc).lower():
+            raise
     return found
 
 
@@ -294,28 +338,130 @@ async def validate_rule(guild_id: int, keep_role_id, conflict_role_ids,
     return keep, conflicts
 
 
+# ── Reconciliation state & rules token ───────────────────────────────────
+
+RECONCILE_BATCH_SIZE = 25
+
+
+def compute_rules_token(rules: list[dict]) -> str:
+    """Deterministic fingerprint of the currently enabled rule configuration.
+
+    Changing any enabled rule's ``id``, ``keep_role_id``, or conflict role set —
+    or enabling/disabling/creating/deleting a rule — produces a distinct token
+    so any in-progress reconciliation cursor is invalidated and restarts safely
+    from ``next_after_user_id = 0``. Returns ``""`` when no rules are enabled.
+    """
+    canonical = sorted(
+        (
+            int(r["id"]),
+            int(r["keep_role_id"]),
+            sorted({int(cid) for cid in (r.get("conflict_role_ids") or ())}),
+        )
+        for r in (rules or ())
+        if r.get("enabled")
+    )
+    if not canonical:
+        return ""
+    payload = json.dumps(canonical, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:32]
+
+
+async def _fetch_guild_rules_in_tx(db, guild_id: int) -> list[dict]:
+    cursor = await db.execute(
+        "SELECT id, keep_role_id, enabled FROM role_replacement_rules "
+        "WHERE guild_id=? ORDER BY id ASC", (int(guild_id),))
+    rule_rows = await cursor.fetchall()
+    if not rule_rows:
+        return []
+    conflict_rows: dict[int, list[int]] = {}
+    cursor = await db.execute(
+        "SELECT rule_id, role_id FROM role_replacement_conflicts "
+        "WHERE guild_id=? ORDER BY id ASC", (int(guild_id),))
+    for rid, role in await cursor.fetchall():
+        conflict_rows.setdefault(int(rid), []).append(int(role))
+    return [{
+        "id": int(r[0]),
+        "keep_role_id": int(r[1]),
+        "enabled": bool(r[2]),
+        "conflict_role_ids": conflict_rows.get(int(r[0]), []),
+    } for r in rule_rows]
+
+
+async def _sync_reconcile_state_in_tx(db, guild_id: int, now: str) -> str:
+    """Ensure ``role_replacement_reconcile_state`` matches current enabled rules.
+
+    Must be called inside an open write transaction on ``db``.
+    - If no enabled rules remain: marks status ``idle``, ``rules_token=''``,
+      ``next_after_user_id=0``.
+    - If ``rules_token`` changed relative to the stored state: resets
+      ``next_after_user_id=0`` and sets ``status='pending'``.
+    - If ``rules_token`` is unchanged: leaves existing cursor/status intact.
+    """
+    gid = int(guild_id)
+    rules = await _fetch_guild_rules_in_tx(db, gid)
+    token = compute_rules_token(rules)
+    cursor = await db.execute(
+        "SELECT rules_token, next_after_user_id, status "
+        "FROM role_replacement_reconcile_state WHERE guild_id=?",
+        (gid,))
+    existing = await cursor.fetchone()
+
+    if not token:
+        await db.execute(
+            """
+            INSERT INTO role_replacement_reconcile_state
+                (guild_id, rules_token, next_after_user_id, status, updated_at)
+            VALUES (?, '', 0, 'idle', ?)
+            ON CONFLICT(guild_id) DO UPDATE SET
+                rules_token        = '',
+                next_after_user_id = 0,
+                status             = 'idle',
+                updated_at         = excluded.updated_at
+            """,
+            (gid, now))
+        return ""
+
+    if existing is None or str(existing[0]) != token:
+        await db.execute(
+            """
+            INSERT INTO role_replacement_reconcile_state
+                (guild_id, rules_token, next_after_user_id, status, updated_at)
+            VALUES (?, ?, 0, 'pending', ?)
+            ON CONFLICT(guild_id) DO UPDATE SET
+                rules_token        = excluded.rules_token,
+                next_after_user_id = 0,
+                status             = 'pending',
+                updated_at         = excluded.updated_at
+            """,
+            (gid, token, now))
+    return token
+
+
+async def get_reconcile_state(guild_id: int) -> dict | None:
+    """Return the persisted reconciliation state for ``guild_id``, or None."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute(
+            "SELECT guild_id, rules_token, next_after_user_id, status, updated_at "
+            "FROM role_replacement_reconcile_state WHERE guild_id=?",
+            (int(guild_id),))
+        row = await cursor.fetchone()
+    if not row:
+        return None
+    return {
+        "guild_id": int(row[0]),
+        "rules_token": str(row[1]),
+        "next_after_user_id": int(row[2]),
+        "status": str(row[3]),
+        "updated_at": str(row[4]),
+    }
+
+
 # ── Persistence ──────────────────────────────────────────────────────────
 
 async def list_rules(guild_id: int) -> list[dict]:
     """Every rule for one guild, oldest first, with its conflicting role IDs."""
     async with aiosqlite.connect(DB_PATH) as db:
-        cursor = await db.execute(
-            "SELECT id, keep_role_id, enabled FROM role_replacement_rules "
-            "WHERE guild_id=? ORDER BY id ASC", (int(guild_id),))
-        rows = await cursor.fetchall()
-        if not rows:
-            return []
-        rules = [{"id": int(r[0]), "keep_role_id": int(r[1]),
-                  "enabled": bool(r[2]), "conflict_role_ids": []} for r in rows]
-        by_id = {rule["id"]: rule for rule in rules}
-        cursor = await db.execute(
-            "SELECT rule_id, role_id FROM role_replacement_conflicts "
-            "WHERE guild_id=? ORDER BY id ASC", (int(guild_id),))
-        for rule_id, role_id in await cursor.fetchall():
-            rule = by_id.get(int(rule_id))
-            if rule is not None:
-                rule["conflict_role_ids"].append(int(role_id))
-    return rules
+        return await _fetch_guild_rules_in_tx(db, int(guild_id))
 
 
 async def get_rule(guild_id: int, rule_id: int) -> dict | None:
@@ -327,32 +473,18 @@ async def get_rule(guild_id: int, rule_id: int) -> dict | None:
 
 async def save_rule(guild_id: int, keep_role_id, conflict_role_ids, *,
                     rule_id: int | None = None, enabled: int | bool = 1) -> dict:
-    """Create or replace one rule. Configuration only — never touches members.
+    """Create or replace one rule and mark bot reconciliation state.
 
     Runs in a single ``BEGIN IMMEDIATE`` transaction so two dashboard saves
-    cannot interleave into an invalid (cyclic) pair, and so replacing the
-    conflicting set is all-or-nothing.
+    cannot interleave into an invalid (cyclic) pair, replacing the conflicting
+    set and updating ``role_replacement_reconcile_state`` atomically. The
+    dashboard never scans members directly; the bot process owns reconciliation.
     """
     gid = int(guild_id)
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("BEGIN IMMEDIATE")
         try:
-            cursor = await db.execute(
-                "SELECT id, keep_role_id, enabled FROM role_replacement_rules "
-                "WHERE guild_id=?", (gid,))
-            rule_rows = await cursor.fetchall()
-            conflict_rows: dict[int, list[int]] = {}
-            if rule_rows:
-                cursor = await db.execute(
-                    "SELECT rule_id, role_id FROM role_replacement_conflicts "
-                    "WHERE guild_id=?", (gid,))
-                for rid, role in await cursor.fetchall():
-                    conflict_rows.setdefault(int(rid), []).append(int(role))
-            existing = [{
-                "id": int(r[0]), "keep_role_id": int(r[1]),
-                "enabled": bool(r[2]),
-                "conflict_role_ids": conflict_rows.get(int(r[0]), []),
-            } for r in rule_rows]
+            existing = await _fetch_guild_rules_in_tx(db, gid)
 
             keep, conflicts = await validate_rule(
                 gid, keep_role_id, conflict_role_ids, existing, db,
@@ -384,6 +516,7 @@ async def save_rule(guild_id: int, keep_role_id, conflict_role_ids, *,
                 "INSERT INTO role_replacement_conflicts "
                 "(guild_id, rule_id, role_id, created_at) VALUES (?,?,?,?)",
                 [(gid, new_id, role_id, now) for role_id in conflicts])
+            await _sync_reconcile_state_in_tx(db, gid, now)
             await db.commit()
         except BaseException:
             try:
@@ -396,30 +529,47 @@ async def save_rule(guild_id: int, keep_role_id, conflict_role_ids, *,
 
 
 async def set_rule_enabled(guild_id: int, rule_id: int, enabled: bool) -> bool:
-    """Toggle a rule. True when the row existed for this guild."""
-    async with aiosqlite.connect(DB_PATH) as db:
-        cursor = await db.execute(
-            "UPDATE role_replacement_rules SET enabled=?, updated_at=? "
-            "WHERE id=? AND guild_id=?",
-            (int(bool(enabled)), _iso(), int(rule_id), int(guild_id)))
-        await db.commit()
-        return bool(cursor.rowcount)
-
-
-async def delete_rule(guild_id: int, rule_id: int) -> bool:
-    """Delete one rule and its conflicts. True when it existed in this guild."""
+    """Toggle a rule and sync reconciliation state. True when the row existed."""
+    gid = int(guild_id)
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("BEGIN IMMEDIATE")
         try:
+            now = _iso()
+            cursor = await db.execute(
+                "UPDATE role_replacement_rules SET enabled=?, updated_at=? "
+                "WHERE id=? AND guild_id=?",
+                (int(bool(enabled)), now, int(rule_id), gid))
+            if not cursor.rowcount:
+                await db.execute("ROLLBACK")
+                return False
+            await _sync_reconcile_state_in_tx(db, gid, now)
+            await db.commit()
+            return True
+        except BaseException:
+            try:
+                await db.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
+
+
+async def delete_rule(guild_id: int, rule_id: int) -> bool:
+    """Delete one rule and its conflicts, syncing reconciliation state."""
+    gid = int(guild_id)
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            now = _iso()
             cursor = await db.execute(
                 "DELETE FROM role_replacement_rules WHERE id=? AND guild_id=?",
-                (int(rule_id), int(guild_id)))
+                (int(rule_id), gid))
             if not cursor.rowcount:
                 await db.execute("ROLLBACK")
                 return False
             await db.execute(
                 "DELETE FROM role_replacement_conflicts "
-                "WHERE guild_id=? AND rule_id=?", (int(guild_id), int(rule_id)))
+                "WHERE guild_id=? AND rule_id=?", (gid, int(rule_id)))
+            await _sync_reconcile_state_in_tx(db, gid, now)
             await db.commit()
         except BaseException:
             try:
@@ -520,18 +670,29 @@ async def _reaction_requirement_hold(guild_id: int, role_id: int,
     held = _role_ids(getattr(member, "roles", ()))
     if not held:
         return None
-    try:
-        async with aiosqlite.connect(DB_PATH) as db:
+    dependent: set[int] = set()
+    async with aiosqlite.connect(DB_PATH) as db:
+        try:
             cursor = await db.execute(
                 "SELECT DISTINCT role_id FROM reaction_roles "
                 "WHERE guild_id=? AND required_role_id=?",
                 (int(guild_id), int(role_id)))
-            dependent = {int(r[0]) for r in await cursor.fetchall()
-                         if r and r[0] is not None}
-    except aiosqlite.OperationalError as exc:
-        if "no such table" in str(exc).lower():
-            return None
-        raise
+            dependent |= {int(r[0]) for r in await cursor.fetchall()
+                          if r and r[0] is not None}
+        except aiosqlite.OperationalError as exc:
+            if "no such table" not in str(exc).lower():
+                raise
+        try:
+            cursor = await db.execute(
+                "SELECT DISTINCT o.role_id FROM reaction_role_select_options o "
+                "JOIN reaction_role_selects s ON s.id = o.select_id "
+                "WHERE s.guild_id=? AND o.required_role_id=?",
+                (int(guild_id), int(role_id)))
+            dependent |= {int(r[0]) for r in await cursor.fetchall()
+                          if r and r[0] is not None}
+        except aiosqlite.OperationalError as exc:
+            if "no such table" not in str(exc).lower():
+                raise
     remaining = dependent & held
     if remaining:
         return ("a reaction-role panel requires it for role(s) "
@@ -571,12 +732,12 @@ async def role_removal_verdict(guild_id: int, user_id: int, role_id: int,
     if reason:
         return reason
 
-    for check in (
-        _reaction_expiry_hold(int(guild_id), int(user_id), int(role_id)),
-        _reaction_requirement_hold(int(guild_id), int(role_id), member),
+    for check_fn in (
+        lambda: _reaction_expiry_hold(int(guild_id), int(user_id), int(role_id)),
+        lambda: _reaction_requirement_hold(int(guild_id), int(role_id), member),
     ):
         try:
-            reason = await check
+            reason = await check_fn()
         except Exception as exc:
             raise OwnershipUnavailable(f"ownership could not be verified ({exc})")
         if reason:
@@ -891,7 +1052,387 @@ def describe(result: dict) -> list[str]:
     return lines
 
 
-# ── Retry sweep ──────────────────────────────────────────────────────────
+def _compute_static_targets(held_ids: set[int], rules: dict[str, dict]) -> dict[int, dict]:
+    """Resolve full standing rule displacement for ``held_ids`` on DAG ``rules``.
+
+    Used for existing-member reconciliation and ``on_member_join`` (where there
+    is no single ``added`` delta). Rules are guaranteed acyclic by
+    :func:`validate_rule`. Processing keep roles in topological priority order
+    ensures that in a chain ``A > B > D``:
+      - if a member holds ``{A, B, D}``, ``A`` displaces ``B``, so ``B`` loses
+        its keep-role status and ``D`` is NOT displaced;
+      - if a member holds ``{B, D}`` (without ``A``), ``B`` survives and
+        displaces ``D``.
+    """
+    keep_map = rules.get("keep") or {}
+    if not keep_map or not held_ids:
+        return {}
+
+    held_keeps = {rid for rid in held_ids if rid in keep_map}
+    if not held_keeps:
+        return {}
+
+    # Compute topological order among held keep roles: edge K1 -> K2 if K2 is in
+    # K1's conflict_role_ids.
+    in_degree = {k: 0 for k in held_keeps}
+    outgoing: dict[int, list[int]] = {k: [] for k in held_keeps}
+    for k in held_keeps:
+        for cid in keep_map[k]["conflict_role_ids"]:
+            if cid in held_keeps:
+                outgoing[k].append(cid)
+                in_degree[cid] += 1
+
+    ready = sorted(k for k, deg in in_degree.items() if deg == 0)
+    topo_order: list[int] = []
+    while ready:
+        node = ready.pop(0)
+        topo_order.append(node)
+        for child in sorted(outgoing[node]):
+            in_degree[child] -= 1
+            if in_degree[child] == 0:
+                ready.append(child)
+                ready.sort()
+
+    # Fallback if manually tampered DB had any residual nodes: deterministic sort
+    for leftover in sorted(held_keeps - set(topo_order)):
+        topo_order.append(leftover)
+
+    targets: dict[int, dict] = {}
+    for k in topo_order:
+        if k in targets:
+            # Displaced by a higher-priority keep role; loses keep-role licence.
+            continue
+        rule = keep_map[k]
+        for cid in rule["conflict_role_ids"]:
+            if cid in held_ids and cid not in targets:
+                targets[cid] = rule
+    return targets
+
+
+async def reconcile_member(bot, member, *, rules: dict[str, dict] | None = None) -> dict:
+    """Reconcile a single member (e.g. ``on_member_join`` or batch scan item)
+    against all currently enabled rules for their guild.
+    """
+    result: dict = {"evaluated": False, "removed": [], "kept": [],
+                    "blocked": [], "failed": [], "unconfirmed": [],
+                    "events": []}
+    guild = getattr(member, "guild", None)
+    if guild is None or getattr(member, "bot", False):
+        return result
+
+    if rules is None:
+        rules = await load_enabled_rules(int(guild.id))
+    if not rules["keep"] and not rules["conflict"]:
+        return result
+
+    held_ids = _role_ids(getattr(member, "roles", ()))
+    targets = _compute_static_targets(held_ids, rules)
+    result["evaluated"] = True
+    if not targets:
+        return result
+
+    for role_id in sorted(targets):
+        rule = targets[role_id]
+        outcome = await _remove_role_verified(
+            bot, guild, int(member.id), role_id, rule_id=rule.get("id"),
+            keep_role_id=rule.get("keep_role_id"))
+        result["events"].append(outcome)
+        status = outcome["status"]
+        if status == "removed":
+            result["removed"].append(role_id)
+        elif status == "kept":
+            result["kept"].append(outcome)
+        elif status == "blocked":
+            result["blocked"].append(outcome)
+        elif status in ("failed", "unverified", "unconfirmed"):
+            result["failed"].append(outcome)
+    return result
+
+
+# ── Bounded, resumable guild reconciliation (bot-owned) ──────────────────
+
+_GUILD_RECONCILE_LOCKS: dict[int, asyncio.Lock] = {}
+
+
+def _guild_reconcile_lock(guild_id: int) -> asyncio.Lock:
+    gid = int(guild_id)
+    lock = _GUILD_RECONCILE_LOCKS.get(gid)
+    if lock is None:
+        lock = asyncio.Lock()
+        _GUILD_RECONCILE_LOCKS[gid] = lock
+    return lock
+
+
+def _compile_rules_view(rules_list: list[dict]) -> dict[str, dict]:
+    keep: dict[int, dict] = {}
+    conflict: dict[int, list[dict]] = {}
+    for rule in rules_list:
+        if not rule.get("enabled"):
+            continue
+        view = {
+            "id": int(rule["id"]),
+            "keep_role_id": int(rule["keep_role_id"]),
+            "conflict_role_ids": tuple(int(c) for c in rule["conflict_role_ids"]),
+        }
+        keep[view["keep_role_id"]] = view
+        for role_id in view["conflict_role_ids"]:
+            conflict.setdefault(role_id, []).append(view)
+    return {"keep": keep, "conflict": conflict}
+
+
+async def _fetch_member_batch(guild, after_user_id: int, batch_size: int) -> tuple[list, bool] | None:
+    """Fetch up to ``batch_size`` guild members strictly after ``after_user_id``
+    in ascending snowflake order.
+
+    Prefers ``guild.fetch_members(limit=batch_size, after=discord.Object(id=...))``
+    when supported by the guild object so uncached members in large servers are
+    covered without loading the entire guild at once; falls back cleanly to
+    sorted ``guild.members`` (e.g. unit-test doubles or cache-backed guilds).
+    Returns ``(batch_members, exhausted)`` or ``None`` if member enumeration
+    failed transiently (in which case the cursor MUST NOT advance).
+    """
+    limit = max(1, int(batch_size))
+    after_id = int(after_user_id)
+
+    fetch_members = getattr(guild, "fetch_members", None)
+    if callable(fetch_members):
+        after_arg = discord.Object(id=after_id) if after_id > 0 else None
+        try:
+            iterator = fetch_members(limit=limit, after=after_arg)
+            batch = []
+            async for m in iterator:
+                batch.append(m)
+            batch.sort(key=lambda m: int(m.id))
+            exhausted = len(batch) < limit
+            return batch, exhausted
+        except Exception as exc:
+            print(f"[ROLE REPLACEMENT] fetch_members failed in guild "
+                  f"{getattr(guild, 'id', '?')} after={after_id}: {exc}")
+            return None
+
+    raw_members = getattr(guild, "members", None)
+    if raw_members is None:
+        return None
+    items = list(raw_members.values()) if isinstance(raw_members, dict) else list(raw_members)
+    eligible = sorted(
+        (m for m in items if int(getattr(m, "id", 0)) > after_id),
+        key=lambda m: int(m.id),
+    )
+    batch = eligible[:limit]
+    exhausted = len(eligible) <= limit
+    return batch, exhausted
+
+
+async def reconcile_guild_batch(bot, guild, *,
+                                batch_size: int = RECONCILE_BATCH_SIZE) -> dict:
+    """Process at most one bounded batch of existing members for ``guild``.
+
+    Invariants:
+    - Guarded by per-guild ``asyncio.Lock`` so two workers in the bot process
+      can never scan the same guild concurrently.
+    - Reads current enabled rules and computes ``rules_token``; if no enabled
+      rules exist, marks state ``idle`` and exits.
+    - If ``role_replacement_reconcile_state`` is missing or has an older
+      ``rules_token``, resets ``next_after_user_id = 0`` and ``status = 'running'``
+      before scanning.
+    - If already ``completed`` for the current ``rules_token``, does nothing.
+    - Processes up to ``batch_size`` members; every failed/unconfirmed removal
+      is durably recorded in ``role_replacement_pending`` inside
+      ``_remove_role_verified`` BEFORE the cursor advances.
+    - Before persisting cursor progress, re-verifies in ``BEGIN IMMEDIATE``
+      that ``rules_token`` did NOT change while the batch was running. If an
+      admin edited/toggled/deleted rules mid-batch, the stale batch's cursor is
+      discarded and reset to ``0`` for the new token.
+    """
+    gid = int(guild.id)
+    summary: dict = {
+        "guild_id": gid,
+        "ran": False,
+        "status": "skipped",
+        "scanned": 0,
+        "removed": 0,
+        "kept": 0,
+        "failed": 0,
+        "next_after_user_id": 0,
+    }
+    lock = _guild_reconcile_lock(gid)
+    if lock.locked():
+        summary["status"] = "busy"
+        return summary
+
+    async with lock:
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute("BEGIN IMMEDIATE")
+            try:
+                rules_list = await _fetch_guild_rules_in_tx(db, gid)
+                token = compute_rules_token(rules_list)
+                now = _iso()
+                cur = await db.execute(
+                    "SELECT rules_token, next_after_user_id, status "
+                    "FROM role_replacement_reconcile_state WHERE guild_id=?",
+                    (gid,))
+                state_row = await cur.fetchone()
+
+                if not token:
+                    if state_row is not None and (state_row[0] != "" or state_row[2] != "idle"):
+                        await db.execute(
+                            "UPDATE role_replacement_reconcile_state "
+                            "SET rules_token='', next_after_user_id=0, status='idle', updated_at=? "
+                            "WHERE guild_id=?",
+                            (now, gid))
+                    await db.commit()
+                    summary["status"] = "idle"
+                    return summary
+
+                if state_row is None or str(state_row[0]) != token:
+                    after_user_id = 0
+                    await db.execute(
+                        """
+                        INSERT INTO role_replacement_reconcile_state
+                            (guild_id, rules_token, next_after_user_id, status, updated_at)
+                        VALUES (?, ?, 0, 'running', ?)
+                        ON CONFLICT(guild_id) DO UPDATE SET
+                            rules_token        = excluded.rules_token,
+                            next_after_user_id = 0,
+                            status             = 'running',
+                            updated_at         = excluded.updated_at
+                        """,
+                        (gid, token, now))
+                    await db.commit()
+                else:
+                    after_user_id = int(state_row[1])
+                    current_status = str(state_row[2])
+                    if current_status == "completed":
+                        await db.commit()
+                        summary["status"] = "completed"
+                        summary["next_after_user_id"] = after_user_id
+                        return summary
+                    if current_status != "running":
+                        await db.execute(
+                            "UPDATE role_replacement_reconcile_state "
+                            "SET status='running', updated_at=? WHERE guild_id=?",
+                            (now, gid))
+                    await db.commit()
+            except BaseException:
+                try:
+                    await db.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
+
+        fetched = await _fetch_member_batch(guild, after_user_id, batch_size)
+        if fetched is None:
+            summary["status"] = "fetch_failed"
+            summary["next_after_user_id"] = after_user_id
+            return summary
+
+        batch, exhausted = fetched
+        rules_view = _compile_rules_view(rules_list)
+        summary["ran"] = True
+        last_uid = after_user_id
+
+        for member in batch:
+            uid = int(getattr(member, "id", 0))
+            if uid > last_uid:
+                last_uid = uid
+            if getattr(member, "bot", False):
+                continue
+            summary["scanned"] += 1
+            res = await reconcile_member(bot, member, rules=rules_view)
+            summary["removed"] += len(res["removed"])
+            summary["kept"] += len(res["kept"])
+            summary["failed"] += len(res["blocked"]) + len(res["failed"])
+
+        new_status = "completed" if exhausted else "running"
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute("BEGIN IMMEDIATE")
+            try:
+                latest_rules = await _fetch_guild_rules_in_tx(db, gid)
+                latest_token = compute_rules_token(latest_rules)
+                now = _iso()
+                if not latest_token:
+                    await db.execute(
+                        """
+                        INSERT INTO role_replacement_reconcile_state
+                            (guild_id, rules_token, next_after_user_id, status, updated_at)
+                        VALUES (?, '', 0, 'idle', ?)
+                        ON CONFLICT(guild_id) DO UPDATE SET
+                            rules_token='', next_after_user_id=0,
+                            status='idle', updated_at=excluded.updated_at
+                        """,
+                        (gid, now))
+                    await db.commit()
+                    summary["status"] = "invalidated_idle"
+                    summary["next_after_user_id"] = 0
+                    return summary
+                if latest_token != token:
+                    # Rules changed mid-batch: invalidate cursor and restart from 0
+                    # on the next tick under the new rules_token.
+                    await db.execute(
+                        """
+                        INSERT INTO role_replacement_reconcile_state
+                            (guild_id, rules_token, next_after_user_id, status, updated_at)
+                        VALUES (?, ?, 0, 'pending', ?)
+                        ON CONFLICT(guild_id) DO UPDATE SET
+                            rules_token=excluded.rules_token,
+                            next_after_user_id=0,
+                            status='pending',
+                            updated_at=excluded.updated_at
+                        """,
+                        (gid, latest_token, now))
+                    await db.commit()
+                    summary["status"] = "invalidated_restarted"
+                    summary["next_after_user_id"] = 0
+                    return summary
+
+                await db.execute(
+                    """
+                    UPDATE role_replacement_reconcile_state
+                    SET next_after_user_id=?, status=?, updated_at=?
+                    WHERE guild_id=? AND rules_token=?
+                    """,
+                    (last_uid, new_status, now, gid, token))
+                await db.commit()
+            except BaseException:
+                try:
+                    await db.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
+
+        summary["status"] = new_status
+        summary["next_after_user_id"] = last_uid
+        return summary
+
+
+async def reconcile_pending_guilds(bot, *,
+                                   batch_size: int = RECONCILE_BATCH_SIZE) -> dict:
+    """Advance bounded reconciliation by one batch for every installed guild
+    that has enabled rules not yet ``completed`` for their current ``rules_token``.
+    """
+    totals = {"guilds_checked": 0, "batches_ran": 0, "removed": 0, "failed": 0}
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            """
+            SELECT DISTINCT guild_id FROM role_replacement_rules WHERE enabled=1
+            UNION
+            SELECT guild_id FROM role_replacement_reconcile_state
+            WHERE status IN ('pending', 'running')
+            """)
+        guild_ids = sorted({int(r[0]) for r in await cur.fetchall() if r and r[0] is not None})
+
+    for gid in guild_ids:
+        guild = bot.get_guild(gid) if hasattr(bot, "get_guild") else None
+        if guild is None:
+            continue
+        totals["guilds_checked"] += 1
+        res = await reconcile_guild_batch(bot, guild, batch_size=batch_size)
+        if res.get("ran"):
+            totals["batches_ran"] += 1
+            totals["removed"] += int(res.get("removed", 0))
+            totals["failed"] += int(res.get("failed", 0))
+    return totals
+
 
 async def _retry_justification(guild_id: int, row: dict) -> tuple[str, int | None]:
     """Is the pending removal still what the CURRENT configuration asks for?
