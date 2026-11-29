@@ -82,6 +82,7 @@ from dashboard.api import core           # noqa: E402,F401
 from dashboard.api import creator        # noqa: E402,F401
 from dashboard.api import economy_shop   # noqa: E402,F401
 from dashboard.api import embedbuilder   # noqa: E402,F401
+from dashboard.api import guild_removal  # noqa: E402,F401
 from dashboard.api import leveling       # noqa: E402,F401
 from dashboard.api import minigames      # noqa: E402,F401
 from dashboard.api import missions       # noqa: E402,F401

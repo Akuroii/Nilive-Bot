@@ -24,7 +24,7 @@ from database import (
     DEV_DISCORD_IDS, TRUSTED_DISCORD_IDS, VISIBLE_OWNER_IDS,
 )
 from utils.guild_lifecycle import GuildLifecycleCoordinator
-from utils import guild_allowlist
+from utils import guild_allowlist, guild_blocklist
 
 print("Starting Nero bot...")
 
@@ -278,6 +278,7 @@ async def on_ready():
 
     await bot.gateway_coordinator.reconcile_guilds()
     await guild_allowlist.run_sweep(bot)
+    await guild_blocklist.run_sweep(bot)
     await backfill_guild_owners()
     # Idempotent start: safe on the first READY and on every reconnect READY.
     if not rotate_status.is_running():
@@ -356,6 +357,10 @@ async def on_app_command_error(interaction: discord.Interaction,
 @bot.event
 async def on_guild_join(guild: discord.Guild):
     print(f"Joined new guild: {guild.name} ({guild.id})")
+    # Persistent blocklist (utils/guild_blocklist.py): checked BEFORE any guild
+    # initialization or setup. False means the bot just left a blocked server.
+    if not await guild_blocklist.handle_join(guild):
+        return
     # Optional allowlist (utils/guild_allowlist.py): off unless ALLOWED_GUILD_IDS is set.
     # False means the bot just left an unapproved server, so nothing is recorded for it.
     if not await guild_allowlist.handle_join(guild):
@@ -411,7 +416,14 @@ async def backfill_guild_owners():
     Guild synchronization to bot_guilds is handled authoritatively by
     bot.gateway_coordinator.reconcile_guilds().
     """
+    try:
+        blocked_ids = {row["guild_id"] for row in await guild_blocklist.list_blocked_guilds()}
+    except Exception as exc:
+        print(f"[BLOCKLIST] could not read blocked_guilds for owner backfill: {exc!r}")
+        blocked_ids = set()
     for guild in bot.guilds:
+        if guild.id in blocked_ids:
+            continue  # blocked server: no access rows for it
         if guild_allowlist.decide(guild_allowlist.get_config(), guild.id) == guild_allowlist.LEAVE:
             continue  # unapproved server in enforce mode: no access rows for it
         if guild.owner_id:

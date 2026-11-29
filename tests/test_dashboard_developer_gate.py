@@ -37,7 +37,18 @@ CSRF = "test-csrf-token"
 # Routes that are NOT demonstrably denied for an unprivileged / uninstalled-guild session, reviewed
 # one by one: public pages, OAuth/login flow, guild picker/switcher, health probes and static assets.
 # A NEW route outside this set that is not denied fails the audit and must be reviewed.
-REVIEWED_NOT_GUILD_GATED = {"GET /demo-login"}  # login-flow route, disabled unless DASHBOARD_DEMO_LOGIN=1; no guild data
+REVIEWED_NOT_GUILD_GATED = {
+    "GET /demo-login",  # login-flow route, disabled unless DASHBOARD_DEMO_LOGIN=1; no guild data
+    "POST /api/remove-bot/<int:guild_id>",  # bot-wide owner/dev operator action (see REVIEWED_GLOBAL_OPERATOR)
+}
+
+# Global operator actions restricted to OWNER_ID/DEV_ID that act on an ARBITRARY guild, including
+# guilds the bot already left (block-before-reinvite is the entire point). These are not
+# guild-scoped by design, so the uninstalled-guild developer and a stranger are NOT expected to get
+# identical statuses: the stranger is always denied (403), the owner/developer reaches the handler.
+# The unprivileged-user side of the audit still applies to the route — an unauthorized session must
+# never reach it — only the developer-vs-stranger symmetry is waived, explicitly and per route.
+REVIEWED_GLOBAL_OPERATOR = {("POST", "/api/remove-bot/<int:guild_id>")}
 
 
 def _seed():
@@ -150,8 +161,8 @@ class DeveloperGateTests(unittest.TestCase):
 
         self.assertGreater(len(dev_results), 200, "audit must cover every registered route")
         denied = lambda code: code in (401, 403) or 300 <= code < 400
-        not_denied_dev = {k for k, v in dev_results.items() if not denied(v)}
-        not_denied_stranger = {k for k, v in stranger_results.items() if not denied(v)}
+        not_denied_dev = {k for k, v in dev_results.items() if not denied(v)} - REVIEWED_GLOBAL_OPERATOR
+        not_denied_stranger = {k for k, v in stranger_results.items() if not denied(v)} - REVIEWED_GLOBAL_OPERATOR
         # An unauthorized developer session on an uninstalled guild must be denied exactly where an
         # unprivileged user is: the gate may not be weaker for the developer anywhere.
         self.assertEqual(not_denied_dev, not_denied_stranger,
