@@ -29,6 +29,7 @@ Run:  python -m pytest test_shop_product_management.py
 import asyncio
 import time
 import unittest
+from unittest.mock import patch
 
 import aiosqlite
 
@@ -73,6 +74,25 @@ class ProductManagementTests(unittest.TestCase):
             session.update(user={"id": USER, "username": "PM", "avatar": None},
                            guild_id=GUILD, expires_at=time.time() + 7200,
                            csrf_token=CSRF)
+        mock_roles = [
+            {"id": str(GUILD), "name": "@everyone", "position": 0, "managed": False, "permissions": "0"},
+            {"id": "99", "name": "VIP", "position": 2, "managed": False, "permissions": "0"},
+            {"id": "123", "name": "Roll", "position": 3, "managed": False, "permissions": "0"},
+            {"id": "4242", "name": "Red Name", "position": 4, "managed": False, "permissions": "0"},
+            {"id": "9999", "name": "Above Bot", "position": 50, "managed": False, "permissions": "0"},
+            {"id": "999999999999999999", "name": "Nero", "position": 20, "managed": True, "permissions": str(0x10000000)},
+        ]
+        mock_bot_m = {
+            "user": {"id": "888888888888888888"},
+            "roles": ["999999999999999999"],
+            "permissions": str(0x10000000),
+        }
+        self._rv_patcher = patch(
+            "dashboard.utils.role_validation.fetch_guild_roles_and_bot_member",
+            return_value=(mock_roles, mock_bot_m, None),
+        )
+        self._rv_patcher.start()
+        self.addCleanup(self._rv_patcher.stop)
 
     # ── request helpers ──────────────────────────────────────────────────
     def post(self, payload, csrf=True):

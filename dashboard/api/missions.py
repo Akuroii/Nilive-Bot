@@ -44,6 +44,15 @@ def add_mission_definition_api():
     guild_id = get_session_guild_id()
     data     = request.json or {}
 
+    rtype = str(data.get("reward_type") or "").strip().lower()
+    if rtype in ("role", "temp_role"):
+        raw_role = str(data.get("reward_value") or "").strip()
+        if raw_role.isdigit() and int(raw_role) > 0:
+            from dashboard.utils.role_validation import validate_assignable_role
+            valid, err = validate_assignable_role(guild_id, raw_role)
+            if not valid:
+                return jsonify({"success": False, "error": err}), 400
+
     async def save():
         from utils.mission_engine import ensure_tables, create_definition
         await ensure_tables()

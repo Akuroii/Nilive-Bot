@@ -170,13 +170,36 @@ class CustomCommands(commands.Cog):
                     await target_member.timeout(
                         timedelta(minutes=minutes), reason=reason)
                 elif action == "remove_all_roles" and target_member:
-                    roles_to_remove = [
-                        r for r in target_member.roles
-                        if r != message.guild.default_role
-                        and r.is_assignable()
-                    ]
-                    if roles_to_remove:
-                        await target_member.remove_roles(*roles_to_remove)
+                    from utils.equip_engine import slot_lock
+                    from utils.timed_ownership import role_removal_blocked
+
+                    async with slot_lock(message.guild.id, target_member.id):
+                        roles_to_remove = []
+                        for r in list(target_member.roles):
+                            if r == message.guild.default_role:
+                                continue
+                            actor_ok = (
+                                message.author.id == message.guild.owner_id
+                                or message.author.top_role.position > r.position
+                            )
+                            if not actor_ok:
+                                continue
+                            can_rem, _ = check_bot_role_position(message.guild, r)
+                            if not can_rem:
+                                continue
+                            kept = await role_removal_blocked(
+                                message.guild.id, target_member.id, r.id,
+                                retiring="custom_command",
+                                bot=self.bot, member=target_member
+                            )
+                            if kept:
+                                continue
+                            roles_to_remove.append(r)
+                        if roles_to_remove:
+                            await target_member.remove_roles(
+                                *roles_to_remove,
+                                reason=f"Custom command !{trigger}: {reason}"[:512]
+                            )
                 elif action.startswith("add_role:") and target_member:
                     role_id = int(action.split(":")[1])
                     role    = message.guild.get_role(role_id)
@@ -216,6 +239,8 @@ class CustomCommands(commands.Cog):
                         # for removal — previously any actor with access to
                         # the trigger could strip a role off anyone,
                         # including roles above the actor's own rank.
+                        can_rem, warn = check_bot_role_position(
+                            message.guild, role)
                         actor_ok = (
                             message.author.id == message.guild.owner_id
                             or message.author.top_role.position > role.position
@@ -225,8 +250,26 @@ class CustomCommands(commands.Cog):
                                 f"You don't have permission to remove "
                                 f"@{role.name} (it's at or above your "
                                 f"highest role).")
+                        elif not can_rem:
+                            action_errors.append(warn)
                         else:
-                            await target_member.remove_roles(role)
+                            from utils.equip_engine import slot_lock
+                            from utils.timed_ownership import role_removal_blocked
+                            async with slot_lock(message.guild.id, target_member.id):
+                                if role in target_member.roles:
+                                    kept = await role_removal_blocked(
+                                        message.guild.id, target_member.id, role.id,
+                                        retiring="custom_command",
+                                        bot=self.bot, member=target_member
+                                    )
+                                    if kept:
+                                        action_errors.append(
+                                            f"Kept @{role.name} because it is still {kept}.")
+                                    else:
+                                        await target_member.remove_roles(
+                                            role,
+                                            reason=f"Custom command !{trigger}: {reason}"[:512]
+                                        )
                 elif action == "delete_message":
                     try:
                         await message.delete()

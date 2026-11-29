@@ -3300,25 +3300,28 @@ async def blacklist_member(guild_id: int, user_id: int, *,
     kept_roles: list[dict] = []
 
     if member is not None and guild is not None:
-        roles_to_remove, kept_roles = await _level_roles_to_withhold(guild_id, user_id, member)
+        from utils.equip_engine import slot_lock
+        async with slot_lock(guild_id, user_id):
+            roles_to_remove, kept_roles = await _level_roles_to_withhold(
+                guild_id, user_id, member)
 
-        for role in roles_to_remove:
-            if getattr(guild, "me", None) and getattr(guild.me, "top_role", None):
-                if role >= guild.me.top_role:
+            for role in roles_to_remove:
+                if getattr(guild, "me", None) and getattr(guild.me, "top_role", None):
+                    if role >= guild.me.top_role:
+                        failed_removals.append({
+                            "role_id": role.id,
+                            "error": "Role is higher than or equal to bot's top role in hierarchy"
+                        })
+                        continue
+                try:
+                    audit_reason = f"[Leveling Blacklist] Member blacklisted: {reason or 'No reason provided'}"
+                    await member.remove_roles(role, reason=audit_reason[:512])
+                    removed_roles.append(role.id)
+                except Exception as exc:
                     failed_removals.append({
                         "role_id": role.id,
-                        "error": "Role is higher than or equal to bot's top role in hierarchy"
+                        "error": str(exc)
                     })
-                    continue
-            try:
-                audit_reason = f"[Leveling Blacklist] Member blacklisted: {reason or 'No reason provided'}"
-                await member.remove_roles(role, reason=audit_reason[:512])
-                removed_roles.append(role.id)
-            except Exception as exc:
-                failed_removals.append({
-                    "role_id": role.id,
-                    "error": str(exc)
-                })
 
     return {
         "success": True,
@@ -3420,27 +3423,30 @@ async def retry_blacklist_role_removal(guild_id: int, user_id: int, *,
     if member is None:
         return {"success": False, "error": "Member not found in guild cache"}
 
-    roles_to_remove, kept_roles = await _level_roles_to_withhold(guild_id, user_id, member)
-
     removed_roles: list[int] = []
     failed_removals: list[dict] = []
 
-    for role in roles_to_remove:
-        if getattr(guild, "me", None) and getattr(guild.me, "top_role", None):
-            if role >= guild.me.top_role:
+    from utils.equip_engine import slot_lock
+    async with slot_lock(guild_id, user_id):
+        roles_to_remove, kept_roles = await _level_roles_to_withhold(
+            guild_id, user_id, member)
+
+        for role in roles_to_remove:
+            if getattr(guild, "me", None) and getattr(guild.me, "top_role", None):
+                if role >= guild.me.top_role:
+                    failed_removals.append({
+                        "role_id": role.id,
+                        "error": "Role is higher than or equal to bot's top role in hierarchy"
+                    })
+                    continue
+            try:
+                await member.remove_roles(role, reason="[Leveling Blacklist] Retry role cleanup")
+                removed_roles.append(role.id)
+            except Exception as exc:
                 failed_removals.append({
                     "role_id": role.id,
-                    "error": "Role is higher than or equal to bot's top role in hierarchy"
+                    "error": str(exc)
                 })
-                continue
-        try:
-            await member.remove_roles(role, reason="[Leveling Blacklist] Retry role cleanup")
-            removed_roles.append(role.id)
-        except Exception as exc:
-            failed_removals.append({
-                "role_id": role.id,
-                "error": str(exc)
-            })
 
     return {
         "success": True,

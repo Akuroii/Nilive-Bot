@@ -33,7 +33,8 @@ os.environ.update({
 COGS = [
     "cogs.activity_engine", "cogs.mvp", "cogs.moderation", "cogs.leveling",
     "cogs.economy", "cogs.wallet", "cogs.trade", "cogs.missions", "cogs.boost",
-    "cogs.botprofile", "cogs.reactionroles", "cogs.tickets", "cogs.embedbuilder",
+    "cogs.botprofile", "cogs.reactionroles", "cogs.rolereplacement",
+    "cogs.tickets", "cogs.embedbuilder",
     "cogs.sticky", "cogs.youtube", "cogs.triggers", "cogs.customcommands",
     "cogs.welcome", "cogs.shop", "cogs.auditlog", "cogs.twitch", "cogs.events",
     "cogs.minigames", "cogs.report", "cogs.health", "cogs.backup",
@@ -65,13 +66,16 @@ PREVIOUSLY_DEAD = {
     "YouTube.check_videos",
 }
 
-# The 4 loops that were already healthy at baseline (they never awaited
-# wait_until_ready() in before_loop, or had no blocking precondition).
+# The loops that never awaited wait_until_ready() in before_loop (including
+# RoleReplacement's retry_loop and reconcile_loop, and Boost's boost_ledger_scan_loop).
 PREVIOUSLY_HEALTHY = {
     "ActivityEngine.voice_tick_task",
+    "Boost.boost_ledger_scan_loop",
     "Health.heartbeat",
     "Minigames.spawn_request_loop",
     "ReactionRoles.expiry_check",
+    "RoleReplacement.reconcile_loop",
+    "RoleReplacement.retry_loop",
 }
 
 results: list[tuple[str, bool, str]] = []
@@ -139,7 +143,7 @@ async def main() -> int:
 
     check("no loop died at startup", not snapshot["dead"],
           str([d["loop"] for d in snapshot["dead"]]))
-    check("loop count is stable (17 expected)", len(loops) == 17, f"{len(loops)} loops")
+    check("loop count is stable (20 expected)", len(loops) == 20, f"{len(loops)} loops")
     check("dead+healthy inventory accounts for every discovered loop",
           set(loops) == (PREVIOUSLY_DEAD | PREVIOUSLY_HEALTHY),
           f"missing={sorted(set(loops) - (PREVIOUSLY_DEAD | PREVIOUSLY_HEALTHY))} "
@@ -147,8 +151,8 @@ async def main() -> int:
     check("previously-dead and previously-healthy sets are disjoint",
           not (PREVIOUSLY_DEAD & PREVIOUSLY_HEALTHY),
           str(PREVIOUSLY_DEAD & PREVIOUSLY_HEALTHY))
-    check("baseline inventory is 13 dead + 4 healthy = 17",
-          len(PREVIOUSLY_DEAD) == 13 and len(PREVIOUSLY_HEALTHY) == 4,
+    check("baseline inventory is 13 dead + 7 healthy = 20",
+          len(PREVIOUSLY_DEAD) == 13 and len(PREVIOUSLY_HEALTHY) == 7,
           f"dead={len(PREVIOUSLY_DEAD)} healthy={len(PREVIOUSLY_HEALTHY)}")
 
     for label in sorted(PREVIOUSLY_DEAD):

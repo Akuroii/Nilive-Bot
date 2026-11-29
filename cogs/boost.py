@@ -1,5 +1,5 @@
 import discord
-from discord.ext import commands
+from discord.ext import commands, tasks
 from discord import app_commands
 import aiosqlite
 from database import DB_PATH
@@ -7,6 +7,18 @@ from datetime import datetime, timezone
 from utils.permissions import check_bot_role_position
 from utils.formatters import now_iso
 from utils.emoji import CHECK_EMOJI
+from utils.task_lifecycle import ensure_started, wait_until_client_ready
+from utils.boost_ledger import (
+    advance_scan_cursor_on_live_message,
+    clear_member_boost_session,
+    evaluate_bot_guild_boost_collection_health,
+    is_boost_system_message,
+    normalize_premium_since,
+    record_boost_system_message,
+    resolve_effective_booster_level,
+    scan_guild_boost_history,
+    summarize_guild_boosters_verification,
+)
 
 
 async def get_boost_config(guild_id: int) -> dict:
@@ -63,6 +75,57 @@ async def get_boost_color_roles(guild_id: int) -> list[dict]:
 class Boost(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
+        if callable(getattr(bot, "is_ready", None)):
+            ensure_started(self.boost_ledger_scan_loop)
+
+    def cog_unload(self):
+        self.boost_ledger_scan_loop.cancel()
+
+    @tasks.loop(seconds=45)
+    async def boost_ledger_scan_loop(self):
+        """Resumable bounded scan of Discord boost system messages per guild."""
+        for guild in list(getattr(self.bot, "guilds", None) or ()):
+            try:
+                await self.reconcile_guild_boost_ledger(guild)
+            except Exception as exc:
+                print(f"[BOOST] Ledger scan failed for guild={getattr(guild, 'id', '?')}: {exc}")
+
+    @boost_ledger_scan_loop.before_loop
+    async def _before_boost_ledger_scan_loop(self):
+        if not callable(getattr(self.bot, "is_ready", None)):
+            return
+        await wait_until_client_ready(self.bot)
+
+    async def reconcile_guild_boost_ledger(self, guild) -> dict:
+        """Run one bounded history scan batch for `guild` and grant configured
+        booster reward roles where positive current-session evidence exists.
+        """
+        scan_result = await scan_guild_boost_history(guild)
+        config = await get_boost_config(guild.id)
+        if not config or not config.get("enabled", 1):
+            return scan_result
+
+        boost1_id = config.get("boost1_role_id")
+        boost2_id = config.get("boost2_role_id")
+
+        # Ensure any active booster whose history confirmed >=2 boosts in their
+        # current continuous boost session receives boost1 + boost2 (and any
+        # active booster missing boost1 receives boost1).
+        for member in list(getattr(guild, "members", None) or ()):
+            if not getattr(member, "premium_since", None):
+                continue
+            if boost1_id:
+                await self._give_role(guild, member, boost1_id)
+            if boost2_id:
+                eff_level, confirmed = await resolve_effective_booster_level(
+                    guild.id, member.id, member=member
+                )
+                if confirmed and eff_level >= 2:
+                    await self._give_role(guild, member, boost2_id)
+
+        summary = await summarize_guild_boosters_verification(guild)
+        scan_result["booster_summary"] = summary
+        return scan_result
 
     async def _reconcile_prestige(self, member):
         from utils.prestige import sync_prestige_roles, get_effective_prestige
@@ -72,6 +135,8 @@ class Boost(commands.Cog):
 
     @commands.Cog.listener()
     async def on_ready(self):
+        if callable(getattr(self.bot, "is_ready", None)):
+            ensure_started(self.boost_ledger_scan_loop)
         from utils.prestige import _resolve_member, expire_vi_activation
         async with aiosqlite.connect(DB_PATH) as db:
             pairs = set(await (await db.execute(
@@ -97,6 +162,74 @@ class Boost(commands.Cog):
             except Exception as exc:
                 print(f"[BOOST] VI reconnect reconciliation failed: {exc}")
 
+        for guild in list(getattr(self.bot, "guilds", None) or ()):
+            try:
+                res = await self.reconcile_guild_boost_ledger(guild)
+                b_sum = res.get("booster_summary") or {}
+                if b_sum.get("unknown_history_user_ids"):
+                    print(
+                        f"[BOOST] guild={guild.id}: {len(b_sum['unknown_history_user_ids'])} "
+                        f"active booster(s) have no verifiable boost system message in "
+                        f"accessible history (count marked unknown; Level 2 not guessed): "
+                        f"{b_sum['unknown_history_user_ids'][:20]}"
+                    )
+            except Exception as exc:
+                print(f"[BOOST] Startup boost ledger reconciliation failed for guild={getattr(guild, 'id', '?')}: {exc}")
+
+    @commands.Cog.listener()
+    async def on_message(self, message: discord.Message):
+        """Observe Discord boost system messages (`MessageType` 8..11) and
+        idempotently record positive boost events in `member_boost_events`.
+        """
+        guild = getattr(message, "guild", None)
+        if guild is None or not is_boost_system_message(message):
+            return
+
+        author = getattr(message, "author", None)
+        if author is None or getattr(author, "id", None) is None:
+            return
+
+        res = await record_boost_system_message(guild, message)
+        channel_obj = getattr(message, "channel", None)
+        if channel_obj is not None and getattr(channel_obj, "id", None) is not None:
+            try:
+                await advance_scan_cursor_on_live_message(
+                    int(guild.id), int(channel_obj.id), int(message.id)
+                )
+            except Exception:
+                pass
+
+        if not res.get("session_premium_since"):
+            return
+
+        config = await get_boost_config(guild.id)
+        if not config or not config.get("enabled", 1):
+            return
+
+        member = guild.get_member(int(res["user_id"])) or author
+        if not getattr(member, "premium_since", None):
+            return
+
+        boost1_id = config.get("boost1_role_id")
+        boost2_id = config.get("boost2_role_id")
+        if boost1_id:
+            await self._give_role(guild, member, boost1_id)
+        if boost2_id and int(res.get("session_count") or 0) >= 2:
+            await self._give_role(guild, member, boost2_id)
+
+    @commands.Cog.listener()
+    async def on_guild_update(self, before: discord.Guild, after: discord.Guild):
+        """Immediately rescan/update scan state if System Channel or boost flags change."""
+        before_ch = getattr(before, "system_channel_id", None)
+        after_ch = getattr(after, "system_channel_id", None)
+        before_flags = getattr(getattr(before, "system_channel_flags", None), "value", None)
+        after_flags = getattr(getattr(after, "system_channel_flags", None), "value", None)
+        if before_ch != after_ch or before_flags != after_flags:
+            try:
+                await self.reconcile_guild_boost_ledger(after)
+            except Exception as exc:
+                print(f"[BOOST LEDGER] on_guild_update reconciliation error in {after.id}: {exc}")
+
     @commands.Cog.listener()
     async def on_member_remove(self, member):
         from utils.prestige import expire_vi_activation, _resolve_member
@@ -108,9 +241,12 @@ class Boost(commands.Cog):
                 self.bot, member.guild.id, member.id, raise_not_found=True)
         except discord.NotFound:
             await expire_vi_activation(member.guild.id, member.id, before=observed_at)
+            await clear_member_boost_session(member.guild.id, member.id)
             return
         if current is not None:
             await self._reconcile_prestige(current)
+            if not getattr(current, "premium_since", None):
+                await clear_member_boost_session(member.guild.id, member.id)
 
     @commands.Cog.listener()
     async def on_member_update(self, before: discord.Member, after: discord.Member):
@@ -118,6 +254,19 @@ class Boost(commands.Cog):
         if before.premium_since != after.premium_since:
             current = guild.get_member(after.id) or after
             await self._reconcile_prestige(current)
+            if before.premium_since and not after.premium_since:
+                # Clear prior boost session ledger even when boost_config is
+                # disabled or unconfigured so stale events never carry into a
+                # future continuous boost session.
+                live_check = guild.get_member(after.id) or after
+                if not getattr(live_check, "premium_since", None):
+                    await clear_member_boost_session(guild.id, after.id)
+            elif not before.premium_since and after.premium_since:
+                norm_now = normalize_premium_since(after.premium_since)
+                if norm_now:
+                    await clear_member_boost_session(
+                        guild.id, after.id, keep_session_premium_since=norm_now
+                    )
         config = await get_boost_config(guild.id)
         if not config or not config.get("enabled", 1):
             return
@@ -134,29 +283,54 @@ class Boost(commands.Cog):
         elif before_boosts and not after_boosts:
             await self._handle_unboost(guild, after, boost1_id, boost2_id, config)
         elif before_boosts and after_boosts:
-            # Both states are already boosting, so a second-strength upgrade can
-            # only be inferred from a per-member count -- which discord.Member
-            # does not expose (see _booster_level). Previously this read the
-            # phantom attribute, so both counts were always 0 and the branch was
-            # dead code. Say so instead of silently never upgrading.
+            # Check explicit per-member wrapper transitions first (for test
+            # doubles), plus ledger-backed >=2 session evidence if `on_message`
+            # landed before `on_member_update`. Note: on live Discord, a partial
+            # 2 -> 1 downgrade emits no Member attribute change and no system
+            # message, so Level 2 is preserved until full unboost (`premium_since -> None`).
             before_level = _booster_level(before)
-            after_level = _booster_level(after)
-            if after_level > before_level:
+            after_wrapper_level = _booster_level(after)
+            eff_after_level, eff_confirmed = await resolve_effective_booster_level(
+                guild.id, after.id, member=after
+            )
+            if after_wrapper_level > before_level and after_wrapper_level >= 2:
                 await self._give_role(guild, after, boost2_id)
+            elif eff_confirmed and eff_after_level >= 2 and boost2_id:
+                await self._give_role(guild, after, boost2_id)
+            elif after_wrapper_level < before_level and after_wrapper_level < 2:
+                if config.get("auto_remove_on_unboost", 1):
+                    if boost2_id:
+                        await Boost._retire_level_dropped_booster_role(
+                            guild, after, guild.get_role(int(boost2_id)),
+                            "2nd-boost role", required_level=2, log_failure=True)
+                    color_roles = await get_boost_color_roles(guild.id)
+                    for cr in color_roles:
+                        if int(cr.get("requires_boost_level") or 1) > after_wrapper_level:
+                            await Boost._retire_level_dropped_booster_role(
+                                guild, after, guild.get_role(cr["role_id"]),
+                                "colour role",
+                                required_level=int(cr["requires_boost_level"]),
+                                log_failure=True)
             else:
                 print(f"[BOOST] guild={guild.id} user={after.id}: already boosting; "
-                      f"per-member boost count is not available from Discord, so "
-                      f"the 2nd-boost role cannot be granted on an upgrade.")
+                      f"no confirmed 2-boost session evidence on member update.")
 
     async def _handle_new_boost(self, guild, member, boost1_id, boost2_id, channel_id, config):
+        norm_now = normalize_premium_since(getattr(member, "premium_since", None))
+        if norm_now:
+            await clear_member_boost_session(
+                guild.id, member.id, keep_session_premium_since=norm_now
+            )
         await self._give_role(guild, member, boost1_id)
 
-        # Per-member boost count is unavailable from Discord (see _booster_level).
-        # A member who is already boosting when this fires may be contributing
-        # several boosts, but we cannot verify that, so the 2nd-boost role is
-        # granted only in the case Discord actually confirms it.
-        boost_count = _booster_level(member)
-        if boost_count >= 2:
+        # Grant the 2nd-boost role ONLY when positive evidence confirms >= 2
+        # boosts in the current continuous `premium_since` session (either via
+        # `member_boost_events` if the boost system message arrived first, or
+        # an explicit per-member test wrapper).
+        boost_count, confirmed = await resolve_effective_booster_level(
+            guild.id, member.id, member=member
+        )
+        if confirmed and boost_count >= 2:
             await self._give_role(guild, member, boost2_id)
 
         if channel_id:
@@ -174,6 +348,13 @@ class Boost(commands.Cog):
                     pass
 
     async def _handle_unboost(self, guild, member, boost1_id, boost2_id, config):
+        # Always clear the ended session's ledger if the live member is truly
+        # no longer boosting, even when auto_remove_on_unboost is disabled.
+        live_member = guild.get_member(member.id) if hasattr(guild, "get_member") else None
+        live_member = live_member or member
+        if getattr(live_member, "premium_since", None) is None:
+            await clear_member_boost_session(guild.id, member.id)
+
         if not config.get("auto_remove_on_unboost", 1):
             return
 
@@ -184,9 +365,13 @@ class Boost(commands.Cog):
 
         async with aiosqlite.connect(DB_PATH) as db:
             cursor = await db.execute("""
-                SELECT role_id FROM reaction_roles
+                SELECT DISTINCT role_id FROM reaction_roles
                 WHERE guild_id = ? AND booster_only = 1
-            """, (guild.id,))
+                UNION
+                SELECT DISTINCT o.role_id FROM reaction_role_select_options o
+                JOIN reaction_role_selects s ON s.id = o.select_id
+                WHERE s.guild_id = ? AND o.booster_only = 1
+            """, (guild.id, guild.id))
             booster_roles = await cursor.fetchall()
 
         for (role_id,) in booster_roles:
@@ -245,6 +430,50 @@ class Boost(commands.Cog):
         elif error and log_failure:
             print(f"[BOOST] Failed to remove role: {error}")
 
+    @staticmethod
+    async def _retire_level_dropped_booster_role(
+        guild, member, role, label, *, required_level: int = 2, log_failure=False
+    ):
+        """Retire a tier-2+ booster role when per-member boost count drops below
+        ``required_level`` while the member remains a tier-1 booster.
+        """
+        if role is None:
+            if log_failure:
+                print(f"[BOOST] {label} no longer exists in guild={guild.id}; "
+                      f"nothing to remove for {member.id}")
+            return
+        can_rem, warn = check_bot_role_position(guild, role)
+        if not can_rem:
+            if log_failure:
+                print(f"[BOOST ROLE WARNING] {warn}")
+            return
+        from utils.equip_engine import slot_lock
+        from utils.timed_ownership import role_removal_blocked
+
+        kept_reason = None
+        error = None
+        async with slot_lock(guild.id, member.id):
+            if role not in member.roles:
+                return
+            cur_level, count_known = await resolve_effective_booster_level(
+                guild.id, member.id, member=member
+            )
+            # Only strip on partial downgrade when the lower count is actually known
+            # (or boost ended altogether), and never if they upgraded back in flight.
+            if cur_level >= required_level or (cur_level >= 1 and not count_known):
+                return
+            kept_reason = await role_removal_blocked(
+                guild.id, member.id, int(role.id), retiring="booster", member=member)
+            if not kept_reason:
+                try:
+                    await member.remove_roles(role, reason="Boost tier reduced")
+                except Exception as exc:
+                    error = exc
+        if kept_reason:
+            print(f"[BOOST] Keeping {label} {role.id} for {member.id}: still {kept_reason}")
+        elif error and log_failure:
+            print(f"[BOOST] Failed to remove role: {error}")
+
     async def _give_role(self, guild, member, role_id):
         if not role_id:
             return
@@ -289,6 +518,11 @@ class Boost(commands.Cog):
                 if not can:
                     warnings.append(warn)
 
+        if boost2_role:
+            health = evaluate_bot_guild_boost_collection_health(interaction.guild)
+            if health.get("warnings"):
+                warnings.extend(health["warnings"])
+
         embed = discord.Embed(title="Boost System Configured", color=0x57F287)
         if boost1_role:
             embed.add_field(name="1st Boost Role", value=boost1_role.mention)
@@ -297,7 +531,7 @@ class Boost(commands.Cog):
         if announce_channel:
             embed.add_field(name="Announce Channel", value=announce_channel.mention)
         if warnings:
-            embed.add_field(name="⚠️ Role Position Warnings", value="\n".join(warnings), inline=False)
+            embed.add_field(name="⚠️ Configuration Warnings", value="\n".join(warnings), inline=False)
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
     @app_commands.command(name="boosters", description="List current server boosters")
@@ -345,20 +579,24 @@ class Boost(commands.Cog):
                 VALUES (?, ?, ?, ?)
             """, (interaction.guild.id, role.id, role.name, requires_boost_level))
             await db.commit()
-        # Be explicit rather than implying a tier we cannot verify: Discord does
-        # not expose a per-member boost count, so anything above 1 can never be
-        # satisfied. The row is still saved unchanged (existing business rule
-        # preserved) but the admin is told it will not be selectable.
-        unsupported = (
-            f"\n\n⚠️ Discord does not expose a per-member boost count, so a "
-            f"requirement above 1 boost cannot be verified and this option will "
-            f"never appear in /boostcolor. Use 1 for a booster-only colour role."
-            if requires_boost_level > 1 else ""
-        )
+        note = ""
+        if requires_boost_level > 1:
+            health = evaluate_bot_guild_boost_collection_health(interaction.guild)
+            extra_warn = (
+                " " + " ".join(health["warnings"])
+                if health.get("warnings")
+                else ""
+            )
+            note = (
+                f"\n\nℹ️ Multi-boost tiers rely on Discord boost system messages in "
+                f"your server's System Messages Channel during the member's current "
+                f"boost session (Discord does not emit partial 2→1 downgrade events)."
+                f"{extra_warn}"
+            )
         await interaction.response.send_message(
             f"{CHECK_EMOJI} Added {role.mention} as a boost color option "
             f"(requires {requires_boost_level} boost{'s' if requires_boost_level != 1 else ''})."
-            + unsupported,
+            + note,
             ephemeral=True)
 
     @app_commands.command(name="boostcolor_remove",
@@ -398,7 +636,9 @@ class Boost(commands.Cog):
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
     async def _boostcolor_autocomplete(self, interaction: discord.Interaction, current: str):
-        level = _booster_level(interaction.user)
+        level, _ = await resolve_effective_booster_level(
+            interaction.guild.id, interaction.user.id, member=interaction.user
+        )
         options = await get_boost_color_roles(interaction.guild.id)
         eligible = [o for o in options if o["requires_boost_level"] <= level]
         return [
@@ -412,7 +652,9 @@ class Boost(commands.Cog):
     @app_commands.describe(color="Choose from the roles you're eligible for")
     @app_commands.autocomplete(color=_boostcolor_autocomplete)
     async def boostcolor(self, interaction: discord.Interaction, color: str):
-        level = _booster_level(interaction.user)
+        level, _ = await resolve_effective_booster_level(
+            interaction.guild.id, interaction.user.id, member=interaction.user
+        )
         if level < 1:
             await interaction.response.send_message(
                 "This is a booster perk — boost the server to unlock a color role.",

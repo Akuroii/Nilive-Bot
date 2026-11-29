@@ -357,24 +357,38 @@ async def test_disabled_rule_is_inert():
           str(result))
 
 
-# ── 2. No retroactive cleanup ────────────────────────────────────────────
+# ── 2. Save queues bot reconciliation (dashboard never touches Discord) ──
 
-async def test_saving_a_rule_never_touches_members():
+async def test_saving_a_rule_queues_reconcile_without_direct_discord_calls():
     await reset_database()
-    world = World(held=(CONFLICT_B, CONFLICT_C))
+    world = World(held=(KEEP, CONFLICT_B, CONFLICT_C))
     snapshot = sorted(world.member.role_ids())
     rule = await add_rule(KEEP, [CONFLICT_B, CONFLICT_C])
-    check("save: member roles untouched", sorted(world.member.role_ids()) == snapshot)
-    check("save: no Discord call at all", world.member.remove_calls == [])
+    check("save: no immediate Discord call inside save_rule",
+          sorted(world.member.role_ids()) == snapshot
+          and world.member.remove_calls == [])
+    state = await RR.get_reconcile_state(GUILD)
+    check("save: reconcile_state marked pending at cursor 0",
+          state is not None and state["status"] == "pending"
+          and state["next_after_user_id"] == 0 and bool(state["rules_token"]),
+          str(state))
+    first_token = state["rules_token"]
     await RR.save_rule(GUILD, KEEP, [CONFLICT_B], rule_id=rule["id"])
-    check("edit: member roles still untouched",
-          sorted(world.member.role_ids()) == snapshot
-          and world.member.remove_calls == [])
+    state2 = await RR.get_reconcile_state(GUILD)
+    check("edit: rules_token changes when conflict set changes",
+          state2 is not None and state2["rules_token"] != first_token
+          and state2["status"] == "pending" and state2["next_after_user_id"] == 0,
+          str(state2))
     await RR.delete_rule(GUILD, rule["id"])
-    check("delete: member roles still untouched",
+    state3 = await RR.get_reconcile_state(GUILD)
+    check("delete: reconcile_state returns to idle when no enabled rules remain",
+          state3 is not None and state3["status"] == "idle"
+          and state3["rules_token"] == "" and state3["next_after_user_id"] == 0,
+          str(state3))
+    check("delete: member roles untouched and no pending rows",
           sorted(world.member.role_ids()) == snapshot
-          and world.member.remove_calls == [])
-    check("delete: no pending rows", pending_rows() == [])
+          and world.member.remove_calls == []
+          and pending_rows() == [])
 
 
 # ── 3. Validation ────────────────────────────────────────────────────────
@@ -428,6 +442,22 @@ async def test_validation():
             (GUILD, 2, 7202, "Dep", 7203))
     await expect_rejected("validation: reaction-panel gate role refused",
                           7300, [7203])
+
+    # Select-menu reaction role options and gates must also be refused.
+    sel_id = execute(
+        "INSERT INTO reaction_role_selects (guild_id, channel_id, message_id, "
+        "row_index, custom_id) VALUES (?,?,?,?,?)",
+        (GUILD, 10, 3, 0, "rr_sel:3:0"))
+    db_exec("INSERT INTO reaction_role_select_options (select_id, message_id, "
+            "role_id, label) VALUES (?,?,?,?)",
+            (sel_id, 3, 7204, "SelOpt"))
+    await expect_rejected("validation: select-menu option role refused as a conflict",
+                          7301, [7204])
+    db_exec("INSERT INTO reaction_role_select_options (select_id, message_id, "
+            "role_id, label, required_role_id) VALUES (?,?,?,?,?)",
+            (sel_id, 3, 7205, "SelDep", 7206))
+    await expect_rejected("validation: select-menu gate role refused",
+                          7302, [7206])
 
 
 # ── 4. Ownership protection ──────────────────────────────────────────────
@@ -1194,12 +1224,167 @@ async def test_schema_is_additive():
     tables = {r[0] for r in db_rows(
         "SELECT name FROM sqlite_master WHERE type='table'")}
     for table in ("role_replacement_rules", "role_replacement_conflicts",
-                  "role_replacement_pending"):
+                  "role_replacement_pending", "role_replacement_reconcile_state"):
         check(f"schema: {table} exists", table in tables)
     columns = [r[1] for r in db_rows("PRAGMA table_info(role_replacement_rules)")]
     check("schema: expected rule columns",
           columns == ["id", "guild_id", "keep_role_id", "enabled",
                       "created_at", "updated_at"], str(columns))
+    rec_cols = [r[1] for r in db_rows("PRAGMA table_info(role_replacement_reconcile_state)")]
+    check("schema: expected reconcile_state columns",
+          rec_cols == ["guild_id", "rules_token", "next_after_user_id",
+                       "status", "updated_at"], str(rec_cols))
+
+    # Concurrent init_db() invocations must succeed cleanly and preserve rows.
+    await add_rule(KEEP, [CONFLICT_B])
+    from database import init_db
+    await asyncio.gather(init_db(), init_db(), init_db())
+    check("schema: concurrent init_db() preserves existing rules and reconcile state",
+          len(await RR.list_rules(GUILD)) == 1
+          and (await RR.get_reconcile_state(GUILD)) is not None)
+
+
+async def test_select_menu_requirement_hold_at_runtime():
+    await reset_database()
+    await add_rule(KEEP, [CONFLICT_B])
+    # Insert select-menu option directly AFTER rule creation (simulating panel
+    # added after rule existed) to verify runtime _reaction_requirement_hold.
+    sel_id = execute(
+        "INSERT INTO reaction_role_selects (guild_id, channel_id, message_id, "
+        "row_index, custom_id) VALUES (?,?,?,?,?)",
+        (GUILD, 10, 99, 0, "rr_sel:99:0"))
+    db_exec("INSERT INTO reaction_role_select_options (select_id, message_id, "
+            "role_id, label, required_role_id) VALUES (?,?,?,?,?)",
+            (sel_id, 99, UNRELATED, "DependentSelectRole", CONFLICT_B))
+    world = World(held=(KEEP, CONFLICT_B, UNRELATED))
+    result = await world.event({UNRELATED}, {KEEP, CONFLICT_B, UNRELATED})
+    check("select-menu requirement hold: conflicting gate role is preserved",
+          CONFLICT_B in world.member.role_ids(), str(world.member.role_ids()))
+    check("select-menu requirement hold: reported as kept",
+          result["kept"] and "reaction-role panel requires it" in result["kept"][0]["reason"],
+          str(result))
+
+
+async def test_existing_member_reconciliation_interruption_and_resume():
+    await reset_database()
+    world = World(held=(KEEP, CONFLICT_B))
+    # Populate 5 existing members (IDs 1001..1005)
+    world.guild.members.clear()
+    m1 = Member(world.guild, user_id=1001, roles=(KEEP, CONFLICT_B))
+    m2 = Member(world.guild, user_id=1002, roles=(KEEP, CONFLICT_C))
+    m3 = Member(world.guild, user_id=1003, roles=(KEEP, CONFLICT_B), fail_remove=True)
+    m4 = Member(world.guild, user_id=1004, roles=(CONFLICT_B,))  # no keep role
+    m5 = Member(world.guild, user_id=1005, roles=(KEEP, CONFLICT_B, CONFLICT_C))
+    # Equip item on m5 for CONFLICT_C so ownership gate protects CONFLICT_C while removing CONFLICT_B
+    db_exec("INSERT INTO inventory_items (guild_id,user_id,item_name,item_type,"
+            "quantity,metadata,source) VALUES (?,?,?,?,1,?,?)",
+            (GUILD, 1005, "Shield", "role", json.dumps({"role_id": CONFLICT_C}), "shop"))
+    db_exec("INSERT INTO equipped_roles (guild_id,user_id,item_name,role_id,entry_key) "
+            "VALUES (?,?,?,?,NULL)", (GUILD, 1005, "Shield", CONFLICT_C))
+    for m in (m1, m2, m3, m4, m5):
+        world.guild.members[m.id] = m
+
+    await add_rule(KEEP, [CONFLICT_B, CONFLICT_C])
+
+    # Batch 1 (size 2): processes 1001 and 1002, pauses at next_after_user_id=1002
+    b1 = await RR.reconcile_guild_batch(world.bot, world.guild, batch_size=2)
+    state1 = await RR.get_reconcile_state(GUILD)
+    check("reconcile batch 1: bounded to 2 members and status=running",
+          b1["scanned"] == 2 and b1["removed"] == 2
+          and state1["status"] == "running"
+          and state1["next_after_user_id"] == 1002, f"{b1} / {state1}")
+    check("reconcile batch 1: m1 & m2 cleaned, m3..m5 untouched yet",
+          m1.role_ids() == {KEEP} and m2.role_ids() == {KEEP}
+          and CONFLICT_B in m5.role_ids())
+
+    # Simulate restart recovery: state is in SQLite; next batch resumes after 1002!
+    # m3 fails removal -> must be recorded in role_replacement_pending BEFORE cursor advances.
+    b2 = await RR.reconcile_guild_batch(world.bot, world.guild, batch_size=2)
+    state2 = await RR.get_reconcile_state(GUILD)
+    check("reconcile batch 2 (resume): scanned 1003 & 1004, cursor at 1004",
+          b2["scanned"] == 2 and b2["failed"] == 1
+          and state2["status"] == "running"
+          and state2["next_after_user_id"] == 1004, f"{b2} / {state2}")
+    check("reconcile batch 2: m3 failure recorded in role_replacement_pending",
+          (GUILD, 1003, CONFLICT_B) in set(pending_rows()), str(pending_rows()))
+    check("reconcile batch 2: m4 without keep role untouched",
+          m4.role_ids() == {CONFLICT_B})
+
+    # Batch 3: finishes m5 (removes CONFLICT_B, keeps owned CONFLICT_C) -> completed!
+    b3 = await RR.reconcile_guild_batch(world.bot, world.guild, batch_size=2)
+    state3 = await RR.get_reconcile_state(GUILD)
+    check("reconcile batch 3: finishes m5 and marks status=completed",
+          b3["scanned"] == 1 and b3["removed"] == 1 and b3["kept"] == 1
+          and state3["status"] == "completed"
+          and state3["next_after_user_id"] == 1005, f"{b3} / {state3}")
+    check("reconcile batch 3: m5 lost unowned conflict B, kept Shop-equipped C",
+          m5.role_ids() == {KEEP, CONFLICT_C}, str(m5.role_ids()))
+
+    # Subsequent batch when already completed is an idempotent no-op
+    b4 = await RR.reconcile_guild_batch(world.bot, world.guild, batch_size=2)
+    check("reconcile completed: subsequent call is idempotent no-op",
+          b4["ran"] is False and b4["status"] == "completed", str(b4))
+
+    # Retry loop resolves m3 once permission is restored
+    m3.fail_remove = False
+    retry_sum = await RR.retry_pending(world.bot)
+    check("reconcile + retry: failed reconciliation removal recovered via retry_pending",
+          retry_sum["removed"] == 1 and m3.role_ids() == {KEEP}
+          and pending_rows() == [], f"{retry_sum} / {m3.role_ids()}")
+
+
+async def test_rule_edit_during_reconciliation_invalidates_cursor_and_concurrency_guard():
+    await reset_database()
+    world = World(held=(KEEP, CONFLICT_B))
+    world.guild.members.clear()
+    m1 = Member(world.guild, user_id=2001, roles=(KEEP, CONFLICT_B, CONFLICT_C))
+    m2 = Member(world.guild, user_id=2002, roles=(KEEP, CONFLICT_B, CONFLICT_C))
+    world.guild.members[2001] = m1
+    world.guild.members[2002] = m2
+
+    rule = await add_rule(KEEP, [CONFLICT_B])
+
+    # Hook m1's fetch so that mid-batch:
+    # 1) A second concurrent reconcile_guild_batch call tries to enter (must return busy), AND
+    # 2) An admin edits the rule to also conflict with CONFLICT_C (changing rules_token!).
+    concurrent_result = {}
+
+    async def mid_batch_hook():
+        concurrent_result["second"] = await RR.reconcile_guild_batch(
+            world.bot, world.guild, batch_size=1)
+        await RR.save_rule(GUILD, KEEP, [CONFLICT_B, CONFLICT_C], rule_id=rule["id"])
+
+    m1.on_fetch = mid_batch_hook
+    b1 = await RR.reconcile_guild_batch(world.bot, world.guild, batch_size=1)
+    state_after = await RR.get_reconcile_state(GUILD)
+    check("concurrent worker guard: duplicate worker returned busy without scanning",
+          concurrent_result.get("second", {}).get("status") == "busy"
+          and concurrent_result.get("second", {}).get("ran") is False,
+          str(concurrent_result))
+    check("mid-batch rule edit: stale cursor invalidated and reset to 0 for new token",
+          b1["status"] == "invalidated_restarted"
+          and state_after["next_after_user_id"] == 0
+          and state_after["status"] == "pending", f"{b1} / {state_after}")
+
+    # Next pass starts from user 0 under the new rules_token and removes CONFLICT_C from m1 & m2!
+    b2 = await RR.reconcile_guild_batch(world.bot, world.guild, batch_size=10)
+    check("mid-batch rule edit: restarted pass cleans m1 and m2 under updated rule",
+          b2["status"] == "completed"
+          and m1.role_ids() == {KEEP} and m2.role_ids() == {KEEP},
+          f"{b2} / m1={m1.role_ids()} m2={m2.role_ids()}")
+
+
+async def test_member_join_and_chain_reconciliation():
+    await reset_database()
+    # Chain A > B > D: if member joins holding {A, B, D}, B is removed and D stays!
+    await add_rule(KEEP, [CONFLICT_B])
+    await add_rule(CONFLICT_B, [CONFLICT_D])
+    world = World(held=(KEEP, CONFLICT_B, CONFLICT_D))
+    res = await RR.reconcile_member(world.bot, world.member)
+    check("on_member_join chain: A displaces B, so B does not displace D",
+          res["removed"] == [CONFLICT_B]
+          and world.member.role_ids() == {KEEP, CONFLICT_D},
+          f"{res} / {world.member.role_ids()}")
 
 
 async def main():

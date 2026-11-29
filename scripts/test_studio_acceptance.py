@@ -875,7 +875,8 @@ class TestMessageRoleStudio(unittest.IsolatedAsyncioTestCase):
         interaction_remove.user.remove_roles = AsyncMock()
         interaction_remove.user.add_roles = AsyncMock()
 
-        await rr_cog.on_interaction(interaction_remove)
+        with patch("cogs.reactionroles.check_bot_role_position", return_value=(True, "")):
+            await rr_cog.on_interaction(interaction_remove)
         interaction_remove.user.remove_roles.assert_called_once_with(mock_role)
         interaction_remove.user.add_roles.assert_not_called()
         interaction_remove.response.send_message.assert_called_once()

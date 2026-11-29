@@ -161,7 +161,34 @@ def api_tickets_categories():
 @require_api_permission(LEVEL_ADMIN)
 def api_tickets_save_category():
     guild_id = get_session_guild_id()
-    data     = request.json
+    data     = request.json or {}
+
+    auto_assign_raw = data.get("auto_assign_roles", [])
+    if not isinstance(auto_assign_raw, list):
+        return jsonify({"success": False, "error": "auto_assign_roles must be a list."}), 400
+
+    existing_auto: set[str] = set()
+    if data.get("id"):
+        async def _get_existing_auto():
+            async with aiosqlite.connect(DB_PATH) as db:
+                cur = await db.execute(
+                    "SELECT auto_assign_roles FROM ticket_categories WHERE id=? AND guild_id=?",
+                    (data["id"], guild_id))
+                row = await cur.fetchone()
+                if row and row[0]:
+                    return {str(x).strip() for x in json.loads(row[0]) if str(x).strip()}
+                return set()
+        existing_auto = run_async(_get_existing_auto())
+
+    from dashboard.utils.role_validation import validate_assignable_role
+    for rid in auto_assign_raw:
+        rid_str = str(rid or "").strip()
+        if not rid_str or rid_str == "0":
+            continue
+        existing_match = rid_str if rid_str in existing_auto else None
+        valid, err = validate_assignable_role(guild_id, rid_str, existing_match)
+        if not valid:
+            return jsonify({"success": False, "error": err}), 400
 
     async def save():
         async with aiosqlite.connect(DB_PATH) as db:

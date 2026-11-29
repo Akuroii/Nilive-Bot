@@ -9,19 +9,30 @@
         Keep role vs conflicting roles
     </div>
     <p class="text-muted text-sm" style="margin:0 0 10px;">
-        When a member ends up holding both sides of a rule, the keep role wins and
+        When a member holds both sides of an enabled rule, the keep role wins and
         <strong>only the conflicting roles listed here</strong> are removed. Rules are
-        evaluated when a role is <em>added</em> — saving or editing a rule never touches
-        members who already hold these roles.
+        enforced immediately when roles are added or when a member joins, and saving,
+        editing, or enabling a rule queues a bounded bot-side reconciliation pass across
+        existing members.
     </p>
     <p class="text-muted text-sm" style="margin:0;">
         A conflicting role is never removed while another Nilive system still grants it
         (Level reward, Prestige, Booster, Shop/timed ownership, an active Twitch session,
         the current MVP award, or a timed reaction role). Those removals are skipped and
         logged instead of silently revoking an earned role. Roles managed by a
-        reaction-role panel cannot be used as conflicting roles at all, because an
-        untimed reaction role keeps no ownership record to verify against.
+        reaction-role panel (buttons or select menus) cannot be used as conflicting roles
+        at all, because an untimed reaction role keeps no ownership record to verify against.
     </p>
+    {% if reconcile_state and reconcile_state.status in ('pending', 'running', 'completed') %}
+    <div style="margin-top:10px;font-size:12px;" class="text-muted">
+        Existing-member reconciliation:
+        {% if reconcile_state.status in ('pending', 'running') %}
+        <span class="badge badge-warning">In progress</span>
+        {% elif reconcile_state.status == 'completed' %}
+        <span class="badge badge-success">Up to date</span>
+        {% endif %}
+    </div>
+    {% endif %}
 </div>
 
 <div class="card" style="margin-bottom:20px;">
@@ -69,6 +80,7 @@
         <svg class="card-title-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#nero-i-roles"></use></svg>
         Rules
     </div>
+    <div class="table-wrap">
     <table class="table" id="rr-rules-table">
         <thead>
             <tr>
@@ -84,8 +96,8 @@
                 data-keep="{{ rule.keep_role_id }}"
                 data-conflicts="{{ rule.conflict_role_ids | join(',') }}"
                 data-enabled="{{ 1 if rule.enabled else 0 }}">
-                <td><code>{{ rule.keep_role_id }}</code></td>
-                <td>{% for r in rule.conflict_role_ids %}<code>{{ r }}</code>{% if not loop.last %}, {% endif %}{% endfor %}</td>
+                <td><span class="rr-role-chip" data-role-id="{{ rule.keep_role_id }}"><code>{{ rule.keep_role_id }}</code></span></td>
+                <td>{% for r in rule.conflict_role_ids %}<span class="rr-role-chip" data-role-id="{{ r }}"><code>{{ r }}</code></span>{% if not loop.last %}, {% endif %}{% endfor %}</td>
                 <td>
                     {% if rule.enabled %}
                     <span class="badge badge-success">Enabled</span>
@@ -107,6 +119,7 @@
         {% endfor %}
         </tbody>
     </table>
+    </div>
     <p class="text-muted text-sm" id="rr-empty"
        style="{% if rules %}display:none;{% endif %}margin:8px 0 0;">
         No rules configured yet.
@@ -123,6 +136,7 @@
         unverified member read). They are retried automatically every 10 minutes and
         disappear once the member's roles prove the removal happened.
     </p>
+    <div class="table-wrap">
     <table class="table" id="rr-pending-table">
         <thead>
             <tr><th>Member</th><th>Role</th><th>Attempts</th><th>Last result</th></tr>
@@ -131,13 +145,14 @@
         {% for row in pending %}
             <tr>
                 <td><code>{{ row.user_id }}</code></td>
-                <td><code>{{ row.role_id }}</code></td>
+                <td><span class="rr-role-chip" data-role-id="{{ row.role_id }}"><code>{{ row.role_id }}</code></span></td>
                 <td>{{ row.attempts }}</td>
                 <td class="text-muted text-sm">{{ row.last_error or '—' }}</td>
             </tr>
         {% endfor %}
         </tbody>
     </table>
+    </div>
     <p class="text-muted text-sm" id="rr-pending-empty"
        style="{% if pending %}display:none;{% endif %}margin:8px 0 0;">
         Nothing is waiting. Every removal has been confirmed.
@@ -158,8 +173,69 @@ __neroGlobal.toggleRule = toggleRule;
 __neroGlobal.removeRule = removeRule;
 __neroGlobal.addConflictPicker = addConflictPicker;
 __neroGlobal.removeConflictPicker = removeConflictPicker;
+__neroGlobal.applyRoleReplacementNames = applyRoleReplacementNames;
 
 var editingId = null;
+var __rrRolesMap = null;
+var __rrRolesPromise = null;
+
+function loadRoleReplacementNames() {
+    if (!__rrRolesPromise) {
+        var pending = fetch('/api/guild/roles')
+            .then(function (res) { return res.ok ? res.json() : null; })
+            .then(function (data) {
+                if (!data || data.error || !Array.isArray(data.results) || !data.results.length) {
+                    return null;
+                }
+                var map = {};
+                data.results.forEach(function (r) {
+                    if (r && r.id != null) map[String(r.id)] = r;
+                });
+                __rrRolesMap = map;
+                return map;
+            })
+            .catch(function () { return null; })
+            .then(function (names) {
+                if (!names && __rrRolesPromise === pending) __rrRolesPromise = null;
+                return names;
+            });
+        __rrRolesPromise = pending;
+    }
+    return __rrRolesPromise;
+}
+
+function renderRoleReplacementChip(chip, names) {
+    if (!chip) return;
+    var id = String((chip.dataset && chip.dataset.roleId) || '');
+    var role = names ? names[id] : null;
+    chip.innerHTML = '';
+    var label = document.createElement('span');
+    if (role && role.name) {
+        label.className = 'role-name';
+        label.textContent = '@' + role.name;
+        chip.title = '';
+    } else if (names) {
+        label.className = 'badge badge-danger';
+        label.textContent = 'Role not found';
+        chip.title = 'Role ' + id + ' is not in this server\'s current role list.';
+    } else {
+        label.className = 'badge badge-warning';
+        label.textContent = 'Name unavailable';
+        chip.title = 'Role names could not be loaded from Discord right now.';
+    }
+    chip.appendChild(label);
+    chip.appendChild(document.createTextNode(' '));
+    var code = document.createElement('code');
+    code.textContent = id;
+    chip.appendChild(code);
+}
+
+async function applyRoleReplacementNames() {
+    var names = await loadRoleReplacementNames();
+    document.querySelectorAll('.rr-role-chip').forEach(function (chip) {
+        renderRoleReplacementChip(chip, names);
+    });
+}
 
 function pickers() {
     return Array.from(document.querySelectorAll('.rr-conflict-picker'));
@@ -178,8 +254,39 @@ function conflictValue(el) {
 
 function setPicker(el, value) {
     if (!el) return;
-    el.value = value || '';
-    if (window.jQuery) window.jQuery(el).val(value || '').trigger('change.select2');
+    var strVal = value ? String(value) : '';
+    if (el.dataset) el.dataset.value = strVal;
+    if (strVal && el.querySelector) {
+        var opt = Array.from(el.options || []).find(function (o) {
+            return String(o.value) === strVal;
+        });
+        if (opt) {
+            // Preserve stored unassignable role during edit so Select2/native
+            // select can display and submit the unchanged role ID cleanly.
+            if (opt.disabled) {
+                opt.disabled = false;
+                opt.dataset.rrTempEnabled = '1';
+            }
+        } else {
+            var injected = document.createElement('option');
+            injected.value = strVal;
+            var known = __rrRolesMap && __rrRolesMap[strVal];
+            injected.textContent = known && known.name
+                ? known.name
+                : ('Deleted / Unknown Role (' + strVal + ')');
+            injected.dataset.rrInjected = '1';
+            el.appendChild(injected);
+        }
+    } else if (!strVal && el.options) {
+        Array.from(el.options).forEach(function (o) {
+            if (o.dataset && o.dataset.rrTempEnabled === '1') {
+                o.disabled = true;
+                delete o.dataset.rrTempEnabled;
+            }
+        });
+    }
+    el.value = strVal;
+    if (window.jQuery) window.jQuery(el).val(strVal).trigger('change.select2');
 }
 
 function ruleRow(id) {
@@ -324,6 +431,8 @@ async function removeRule(id) {
     }
     window.location.reload();
 }
+
+applyRoleReplacementNames();
 
 })();
 </script>

@@ -142,6 +142,71 @@ class TestBlacklistSharedRoles(unittest.IsolatedAsyncioTestCase):
         self.assertIn(self.role, self.member.roles)
         self.assertEqual(res["removed_roles"], [])
 
+    async def test_slot_lock_serializes_blacklist_against_concurrent_equip(self):
+        """blacklist_member and retry_blacklist_role_removal must wait on slot_lock
+        so an in-flight Shop equip that commits ownership before releasing slot_lock
+        is never overtaken and stripped.
+        """
+        import asyncio
+        from utils.equip_engine import slot_lock
+
+        self._level_claim()
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def simulated_equip():
+            async with slot_lock(GUILD, USER):
+                entered.set()
+                await release.wait()
+                execute(
+                    "INSERT INTO inventory_items (guild_id, user_id, item_name, item_type, quantity, metadata, source) "
+                    "VALUES (?, ?, 'Concurrent VIP', 'role', 1, ?, 'shop')",
+                    (GUILD, USER, json.dumps({"role_id": ROLE})),
+                )
+                execute(
+                    "INSERT INTO equipped_roles (guild_id, user_id, item_name, role_id, entry_key) "
+                    "VALUES (?, ?, 'Concurrent VIP', ?, NULL)",
+                    (GUILD, USER, ROLE),
+                )
+
+        equip_task = asyncio.create_task(simulated_equip())
+        await entered.wait()
+        bl_task = asyncio.create_task(self._blacklist())
+        await asyncio.sleep(0.02)
+        release.set()
+        await equip_task
+        res = await bl_task
+        self.assertIn(self.role, self.member.roles)
+        self.assertEqual(res["removed_roles"], [])
+        self.assertEqual([k["role_id"] for k in res["kept_roles"]], [ROLE])
+
+        # Same slot_lock serialization guarantee on retry_blacklist_role_removal:
+        execute("DELETE FROM equipped_roles WHERE guild_id=? AND user_id=?", (GUILD, USER))
+        execute("DELETE FROM inventory_items WHERE guild_id=? AND user_id=?", (GUILD, USER))
+        entered2 = asyncio.Event()
+        release2 = asyncio.Event()
+
+        async def simulated_equip_retry():
+            async with slot_lock(GUILD, USER):
+                entered2.set()
+                await release2.wait()
+                execute(
+                    "INSERT INTO inventory_items (guild_id, user_id, item_name, item_type, quantity, metadata, source) "
+                    "VALUES (?, ?, 'Retry VIP', 'role', 1, ?, 'shop')",
+                    (GUILD, USER, json.dumps({"role_id": ROLE})),
+                )
+
+        equip_task2 = asyncio.create_task(simulated_equip_retry())
+        await entered2.wait()
+        retry_task = asyncio.create_task(retry_blacklist_role_removal(GUILD, USER, member=self.member))
+        await asyncio.sleep(0.02)
+        release2.set()
+        await equip_task2
+        res_retry = await retry_task
+        self.assertIn(self.role, self.member.roles)
+        self.assertEqual(res_retry["removed_roles"], [])
+        self.assertEqual([k["role_id"] for k in res_retry["kept_roles"]], [ROLE])
+
 
 if __name__ == "__main__":
     unittest.main()

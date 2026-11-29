@@ -338,18 +338,32 @@ class FreeListingApiTests(unittest.TestCase):
         # (Item/Color/Potion/Title/Prestige), which grants a role and therefore
         # carries a role_id. The xp_boost *creation block* itself is asserted in
         # scripts/test_shop_product_management.py.
-        for kind, extra in (("title", {}), ("custom", {}), ("role", {"role_id": 55}),
-                            ("temp_role", {"role_id": 55, "duration_hours": 2}),
-                            ("potion", {"xp_boost_multiplier": 2, "duration_hours": 2}),
-                            ("color", {"role_id": 55})):
-            with self.subTest(kind=kind):
-                payload = dict(name=f"Free {kind}", type=kind, price=0, **extra)
-                response = self.post(payload)
-                self.assertEqual(response.status_code, 200, response.get_json())
-                self.assertIs(response.get_json()["success"], True)
-                self.assertEqual(
-                    rows("SELECT price, price_diamonds FROM shop_items WHERE name=?",
-                         (f"Free {kind}",)), [(0, None)])
+        mock_roles = [
+            {"id": str(GUILD), "name": "@everyone", "position": 0, "managed": False, "permissions": "0"},
+            {"id": "55", "name": "Free Role 55", "position": 2, "managed": False, "permissions": "0"},
+            {"id": "999999999999999999", "name": "Nero", "position": 10, "managed": True, "permissions": str(0x10000000)},
+        ]
+        mock_bot_m = {
+            "user": {"id": "888888888888888888"},
+            "roles": ["999999999999999999"],
+            "permissions": str(0x10000000),
+        }
+        with unittest.mock.patch(
+            "dashboard.utils.role_validation.fetch_guild_roles_and_bot_member",
+            return_value=(mock_roles, mock_bot_m, None),
+        ):
+            for kind, extra in (("title", {}), ("custom", {}), ("role", {"role_id": 55}),
+                                ("temp_role", {"role_id": 55, "duration_hours": 2}),
+                                ("potion", {"xp_boost_multiplier": 2, "duration_hours": 2}),
+                                ("color", {"role_id": 55})):
+                with self.subTest(kind=kind):
+                    payload = dict(name=f"Free {kind}", type=kind, price=0, **extra)
+                    response = self.post(payload)
+                    self.assertEqual(response.status_code, 200, response.get_json())
+                    self.assertIs(response.get_json()["success"], True)
+                    self.assertEqual(
+                        rows("SELECT price, price_diamonds FROM shop_items WHERE name=?",
+                             (f"Free {kind}",)), [(0, None)])
 
     def test_invalid_prices_are_still_rejected_without_persisting(self):
         invalid = [("negative", -1), ("null", None), ("fractional", 2.5),

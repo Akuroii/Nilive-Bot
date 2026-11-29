@@ -109,18 +109,32 @@ r = api(A, "POST", "/api/shop/item", {
 check(r.get("success") is True, "coin-only prestige item accepted", str(r))
 
 # regression: a normal coin role item still saves.
-r = api(A, "POST", "/api/shop/item", {
-    "name": "Roll", "price": 100, "type": "role", "role_id": 123,
-}).get_json()
-check(r.get("success") is True, "non-prestige coin role item still accepted", str(r))
+from unittest.mock import patch as _patch
+_MOCK_ROLES_PR = [
+    {"id": "1001", "name": "@everyone", "position": 0, "managed": False, "permissions": "0"},
+    {"id": "123", "name": "Roll", "position": 2, "managed": False, "permissions": "0"},
+    {"id": "456", "name": "Gem", "position": 3, "managed": False, "permissions": "0"},
+    {"id": "999999999999999999", "name": "Nero", "position": 10, "managed": True, "permissions": str(0x10000000)},
+]
+_MOCK_BOT_PR = {
+    "user": {"id": "888888888888888888"},
+    "roles": ["999999999999999999"],
+    "permissions": str(0x10000000),
+}
+with _patch("dashboard.utils.role_validation.fetch_guild_roles_and_bot_member",
+            return_value=(_MOCK_ROLES_PR, _MOCK_BOT_PR, None)):
+    r = api(A, "POST", "/api/shop/item", {
+        "name": "Roll", "price": 100, "type": "role", "role_id": 123,
+    }).get_json()
+    check(r.get("success") is True, "non-prestige coin role item still accepted", str(r))
 
-# regression: a diamond-priced role item still saves (diamonds only banned
-# for prestige).
-r = api(A, "POST", "/api/shop/item", {
-    "name": "Gem", "price": 100, "price_diamonds": 5,
-    "type": "role", "role_id": 456,
-}).get_json()
-check(r.get("success") is True, "non-prestige diamond role item still accepted", str(r))
+    # regression: a diamond-priced role item still saves (diamonds only banned
+    # for prestige).
+    r = api(A, "POST", "/api/shop/item", {
+        "name": "Gem", "price": 100, "price_diamonds": 5,
+        "type": "role", "role_id": 456,
+    }).get_json()
+    check(r.get("success") is True, "non-prestige diamond role item still accepted", str(r))
 
 # Booster-only Prestige VI is a valid shop entry (coin-priced).
 r = api(A, "POST", "/api/shop/item", {

@@ -1477,6 +1477,28 @@ async def init_db():
         """)
 
         await db.execute("""
+            CREATE TABLE IF NOT EXISTS member_boost_events (
+                guild_id              INTEGER NOT NULL,
+                user_id               INTEGER NOT NULL,
+                message_id            INTEGER NOT NULL,
+                boost_delta           INTEGER NOT NULL,
+                session_premium_since TEXT NOT NULL,
+                created_at            TEXT NOT NULL,
+                UNIQUE (guild_id, message_id)
+            )
+        """)
+
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS member_boost_scan_state (
+                guild_id                INTEGER PRIMARY KEY,
+                channel_id              INTEGER,
+                last_scanned_message_id INTEGER,
+                status                  TEXT NOT NULL DEFAULT 'idle',
+                updated_at              TEXT NOT NULL
+            )
+        """)
+
+        await db.execute("""
             CREATE TABLE IF NOT EXISTS shop_items (
                 id               INTEGER PRIMARY KEY AUTOINCREMENT,
                 guild_id         INTEGER NOT NULL,

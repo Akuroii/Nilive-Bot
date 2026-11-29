@@ -1,11 +1,31 @@
 """Free VI API / server-rendered presentation, using real permission+CSRF route."""
 import unittest
+from unittest.mock import patch
 from phase1_support import GUILD, USER, execute, rows, mutation_snapshot
 import test_phase1_api as api_tests
 
 
 class FreeVIShopApiTests(unittest.TestCase):
-    setUp = api_tests.ListingApiTests.setUp
+    def setUp(self):
+        api_tests.ListingApiTests.setUp(self)
+        mock_roles = [
+            {"id": str(GUILD), "name": "@everyone", "position": 0, "managed": False, "permissions": "0"},
+            {"id": "77", "name": "Free Role 77", "position": 2, "managed": False, "permissions": "0"},
+            {"id": "88", "name": "Gate Role 88", "position": 3, "managed": False, "permissions": "0"},
+            {"id": "999999999999999999", "name": "Nero", "position": 10, "managed": True, "permissions": str(0x10000000)},
+        ]
+        mock_bot_m = {
+            "user": {"id": "888888888888888888"},
+            "roles": ["999999999999999999"],
+            "permissions": str(0x10000000),
+        }
+        p = patch(
+            "dashboard.utils.role_validation.fetch_guild_roles_and_bot_member",
+            return_value=(mock_roles, mock_bot_m, None),
+        )
+        p.start()
+        self.addCleanup(p.stop)
+
     post = api_tests.ListingApiTests.post
 
     def test_vi_ignored_fields_are_normalized_not_validated_as_restrictions(self):
