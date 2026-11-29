@@ -60,7 +60,8 @@ function reportApiReadFailure(status) {
         if (window.__GUILD_ID__ && parsedUrl && sameOrigin &&
             parsedUrl.pathname.startsWith('/api/') &&
             parsedUrl.pathname !== '/api/user/servers' &&
-            !parsedUrl.pathname.startsWith('/api/invite-bot/')) {
+            !parsedUrl.pathname.startsWith('/api/invite-bot/') &&
+            !parsedUrl.pathname.startsWith('/api/remove-bot/')) {
             const headers = new Headers(init.headers || (input && input.headers) || {});
             headers.set('X-Guild-ID', String(window.__GUILD_ID__));
             init.headers = headers;

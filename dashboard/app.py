@@ -100,7 +100,11 @@ print("Database ready (dashboard process).")
 
 
 _CSRF_SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
-_GLOBAL_API_ENDPOINTS = {"api_user_servers", "api_invite_bot"}
+# "api.remove_bot_from_guild" is registered on the shared /api blueprint, so its
+# Flask endpoint name carries the blueprint prefix. It targets an arbitrary
+# guild from the server picker (like the two endpoints above), so the active
+# session-guild context check must not apply to it.
+_GLOBAL_API_ENDPOINTS = {"api_user_servers", "api_invite_bot", "api.remove_bot_from_guild"}
 
 
 def _require_form_csrf() -> None:
@@ -575,6 +579,16 @@ def api_user_servers():
 
     db_grants = run_async(get_grants())
     super_admin = is_trusted_super_admin(user_id)
+    # Blocklist (utils/guild_blocklist.py): badge the UI can show per server.
+    # Purely informational here — enforcement lives in on_guild_join/run_sweep.
+    from database import TRUSTED_DISCORD_IDS
+    can_remove_bot = bool(user_id is not None and int(user_id) in TRUSTED_DISCORD_IDS)
+    try:
+        from utils.guild_blocklist import list_blocked_guilds
+        blocked_ids = {r["guild_id"] for r in run_async(list_blocked_guilds())}
+    except Exception as exc:
+        print(f"[API] blocked_guilds lookup failed for /api/user/servers: {type(exc).__name__}")
+        blocked_ids = set()
 
     guild_dict = {}
 
@@ -607,6 +621,7 @@ def api_user_servers():
                 "has_dashboard_access": grant is not None,
                 "permission_level": grant,
                 "is_owner": bool(g.get("owner", False)),
+                "blocked": gid in blocked_ids,
             }
 
     # 2. If super-admin or has grants in bot guilds not in user_guilds list
@@ -625,6 +640,7 @@ def api_user_servers():
                     "has_dashboard_access": True,
                     "permission_level": grant,
                     "is_owner": False,
+                    "blocked": gid in blocked_ids,
                 }
 
     # 3. Include any lingering DB grants for servers not present in OAuth or bot lists
@@ -642,6 +658,7 @@ def api_user_servers():
                 "has_dashboard_access": True,
                 "permission_level": grant,
                 "is_owner": False,
+                "blocked": gid in blocked_ids,
             }
 
     # 4. Categorize — never downgrade granted servers to "dangling" or
@@ -675,6 +692,7 @@ def api_user_servers():
         "bot_discovery_complete": bot_complete,
         "user_discovery_status": getattr(user_guilds, "status", "ok") if access_token else "missing_token",
         "user_discovery_complete": user_complete,
+        "can_remove_bot": can_remove_bot,
     })
 
 
@@ -683,6 +701,20 @@ def api_user_servers():
 def api_invite_bot(guild_id: int):
     if not 0 < guild_id <= 2**63 - 1:
         abort(400)
+    # Blocklisted guilds must not be re-invited through the dashboard either;
+    # the gateway-side on_guild_join check is the real enforcement.
+    try:
+        from utils.guild_blocklist import is_guild_blocked
+        blocked = run_async(is_guild_blocked(guild_id))
+    except Exception as exc:
+        print(f"[API] blocked_guilds lookup failed for invite-bot {guild_id}: {type(exc).__name__}")
+        blocked = False
+    if blocked:
+        return jsonify({
+            "success": False,
+            "blocked": True,
+            "error": "This server is on the bot's blocklist; Nero cannot join it.",
+        }), 403
     from dashboard.auth import get_bot_invite_url
     return jsonify({"url": get_bot_invite_url(guild_id)})
 

@@ -19,6 +19,29 @@
     </div>
 </div>
 
+<div id="remove-bot-modal" style="display:none;position:fixed;inset:0;z-index:1050;background:rgba(0,0,0,0.65);align-items:center;justify-content:center;padding:16px;" role="dialog" aria-modal="true" aria-labelledby="remove-bot-title">
+    <div class="card" style="max-width:480px;width:100%;margin:0;">
+        <div class="card-title" id="remove-bot-title" style="color:var(--danger);display:flex;align-items:center;gap:8px;">
+            <svg class="card-title-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#nero-i-alert"></use></svg> Remove Nero from Server
+        </div>
+        <p style="color:var(--text2);font-size:13px;line-height:1.55;margin-bottom:12px;">
+            This <strong>permanently blocks</strong> <strong id="remove-bot-server-name"></strong> and removes Nero
+            from the server on Discord immediately. The bot will refuse to rejoin even if it is invited again.
+            Guild data (economy, levels, inventory, settings) is kept.
+        </p>
+        <label for="remove-bot-confirm" style="font-size:12px;color:var(--text2);display:block;margin-bottom:6px;">Type the server name exactly to confirm</label>
+        <input id="remove-bot-confirm" type="text" autocomplete="off" spellcheck="false" placeholder="Server name"
+               style="width:100%;padding:9px 10px;border-radius:8px;border:1px solid var(--border);background:var(--bg3);color:var(--text);font-size:13px;box-sizing:border-box;">
+        <input id="remove-bot-reason" type="text" autocomplete="off" maxlength="200" placeholder="Reason (optional)"
+               style="width:100%;padding:9px 10px;border-radius:8px;border:1px solid var(--border);background:var(--bg3);color:var(--text);font-size:13px;box-sizing:border-box;margin-top:8px;">
+        <div id="remove-bot-error" role="alert" style="color:var(--danger);font-size:12px;min-height:18px;margin-top:6px;"></div>
+        <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:8px;">
+            <button type="button" class="btn btn-secondary" id="remove-bot-cancel">Cancel</button>
+            <button type="button" class="btn btn-danger" id="remove-bot-confirm-btn" disabled>Remove &amp; Block</button>
+        </div>
+    </div>
+</div>
+
 <noscript>
     <div class="card"><div class="card-title">Your dashboard access</div>
     {% for g in guilds %}<p><a href="{{ url_for('select_guild', guild_id=g.id) }}">{{ g.name }}</a></p>
@@ -36,6 +59,8 @@ __neroGlobal.serverIconHtml = serverIconHtml;
 __neroGlobal.loadUnifiedServers = loadUnifiedServers;
 __neroGlobal.selectServerPost = selectServerPost;
 __neroGlobal.inviteBot = inviteBot;
+__neroGlobal.openRemoveBotModal = openRemoveBotModal;
+__neroGlobal.closeRemoveBotModal = closeRemoveBotModal;
 
 function iconUrl(guildId, icon) {
     if (!/^\d{1,19}$/.test(String(guildId)) || !/^(?:a_)?[a-f0-9]+$/i.test(String(icon || ''))) return null;
@@ -85,13 +110,14 @@ async function loadUnifiedServers() {
         // while /api/user/servers enriches with all 4 categories using exact id_str snowflakes.
         const grantedEl = document.getElementById('accessible-server-data');
         const granted = grantedEl ? JSON.parse(grantedEl.textContent || '[]') : [];
-        let discovered = [], discoveryFailed = false, discoveryDegraded = false;
+        let discovered = [], discoveryFailed = false, discoveryDegraded = false, canRemoveBot = false;
         try {
             const res = await fetch('/api/user/servers');
             if (!res.ok) throw new Error('Server discovery failed');
             const data = await res.json();
             discovered = Array.isArray(data.servers) ? data.servers : [];
             discoveryDegraded = Boolean(data.degraded);
+            canRemoveBot = Boolean(data.can_remove_bot);
         } catch (e) {
             discoveryFailed = true;
         }
@@ -109,6 +135,7 @@ async function loadUnifiedServers() {
                 permission_level: g.level,
                 is_owner: Boolean(g.is_owner),
                 can_manage: Boolean(g.can_manage),
+                blocked: Boolean(g.blocked),
                 category: 'active',
             });
         }
@@ -125,6 +152,7 @@ async function loadUnifiedServers() {
                 if (g.permission_level) existing.permission_level = g.permission_level;
                 if (g.is_owner !== undefined) existing.is_owner = Boolean(g.is_owner);
                 if (g.can_manage !== undefined) existing.can_manage = Boolean(g.can_manage);
+                if (g.blocked !== undefined) existing.blocked = Boolean(g.blocked);
                 if (explicitCat && explicitCat !== 'indeterminate') {
                     existing.category = explicitCat;
                 }
@@ -139,6 +167,7 @@ async function loadUnifiedServers() {
                     permission_level: g.permission_level || null,
                     is_owner: Boolean(g.is_owner),
                     can_manage: Boolean(g.can_manage),
+                    blocked: Boolean(g.blocked),
                     category: explicitCat || fallbackCat,
                 });
             }
@@ -169,6 +198,13 @@ async function loadUnifiedServers() {
         const indeterminateServers = servers.filter(s => s.category === 'indeterminate');
 
         let html = '';
+        if (window.__removeBotNotice) {
+            html += `<div class="card" role="status" style="margin-bottom:16px;border:1px solid rgba(237,66,69,.45);">`
+                 + `<div style="display:flex;align-items:center;gap:10px;color:var(--text);font-size:13px;">`
+                 + `<svg class="card-title-icon" viewBox="0 0 24 24" style="width:20px;height:20px;color:var(--danger);" aria-hidden="true"><use href="#nero-i-alert"></use></svg>`
+                 + `<span>${escapeHtml(window.__removeBotNotice)}</span></div></div>`;
+            window.__removeBotNotice = null;
+        }
         if (discoveryFailed) {
             html += `<div class="card" role="alert" style="margin-bottom:16px;">Couldn't load live server discovery. Your saved dashboard grants remain available. <button type="button" class="btn btn-sm btn-secondary" onclick="loadUnifiedServers()">Retry</button></div>`;
         } else if (discoveryDegraded) {
@@ -202,7 +238,14 @@ async function loadUnifiedServers() {
                                 ${s.is_owner ? ' • Server Owner' : ''}
                             </div>
                         </div>
-                        <span class="btn btn-sm btn-primary" style="pointer-events:none;">Open Dashboard ›</span>
+                        <div style="display:flex;gap:8px;align-items:center;flex-shrink:0;">
+                            ${s.blocked
+                                ? `<span class="badge badge-danger" style="font-size:10px;">Blocked</span>`
+                                : (canRemoveBot
+                                    ? `<button type="button" class="btn btn-sm btn-danger" data-remove-bot="${s.id}" data-name="${escapeHtml(s.name)}">Remove Bot</button>`
+                                    : '')}
+                            <span class="btn btn-sm btn-primary" style="pointer-events:none;">Open Dashboard ›</span>
+                        </div>
                     </div>`).join('')}
                 </div>
             </div>`;
@@ -232,8 +275,10 @@ async function loadUnifiedServers() {
                                 <span class="badge badge-warning" style="font-size:10px;">Bot not installed</span>
                             </div>
                         </div>
-                        <button type="button" class="btn btn-sm btn-primary" style="flex-shrink:0;"
-                                onclick="inviteBot('${s.id}', this)">Invite Nero <svg class="btn-icon-svg" viewBox="0 0 24 24" style="width:12px;height:12px;vertical-align:-1px;display:inline-block;" aria-hidden="true"><use href="#nero-i-external"></use></svg></button>
+                        ${s.blocked
+                            ? `<span class="badge badge-danger" style="flex-shrink:0;">Blocked</span>`
+                            : `<button type="button" class="btn btn-sm btn-primary" style="flex-shrink:0;"
+                                onclick="inviteBot('${s.id}', this)">Invite Nero <svg class="btn-icon-svg" viewBox="0 0 24 24" style="width:12px;height:12px;vertical-align:-1px;display:inline-block;" aria-hidden="true"><use href="#nero-i-external"></use></svg></button>`}
                     </div>`).join('')}
                 </div>
                 <div style="margin-top:12px;padding:10px 12px;background:rgba(255,255,255,0.03);border-radius:8px;font-size:11px;color:var(--text3);line-height:1.5;">
@@ -303,7 +348,9 @@ async function loadUnifiedServers() {
                             </div>
                         </div>
                         <div style="display:flex;gap:6px;">
-                            ${s.can_manage ? `<button type="button" class="btn btn-sm btn-primary" onclick="inviteBot('${s.id}', this)">Re-invite <svg class="btn-icon-svg" viewBox="0 0 24 24" style="width:12px;height:12px;vertical-align:-1px;display:inline-block;" aria-hidden="true"><use href="#nero-i-external"></use></svg></button>` : ''}
+                            ${s.blocked
+                                ? `<span class="badge badge-danger">Blocked</span>`
+                                : (s.can_manage ? `<button type="button" class="btn btn-sm btn-primary" onclick="inviteBot('${s.id}', this)">Re-invite <svg class="btn-icon-svg" viewBox="0 0 24 24" style="width:12px;height:12px;vertical-align:-1px;display:inline-block;" aria-hidden="true"><use href="#nero-i-external"></use></svg></button>` : '')}
                             <button type="button" class="btn btn-sm btn-secondary" onclick="selectServerPost('${s.id}')">Review Logs ›</button>
                         </div>
                     </div>`).join('')}
@@ -341,6 +388,15 @@ async function loadUnifiedServers() {
         }
 
         container.innerHTML = html;
+        // Owner/developer Remove Bot buttons (delegated; avoids inline handlers).
+        if (typeof container.querySelectorAll === 'function') {
+            container.querySelectorAll('[data-remove-bot]').forEach(btn => {
+                btn.addEventListener('click', (ev) => {
+                    ev.stopPropagation();
+                    openRemoveBotModal(btn.getAttribute('data-remove-bot'), btn.getAttribute('data-name') || '');
+                });
+            });
+        }
     } catch (err) {
         container.innerHTML = `
             <div class="card">
@@ -374,6 +430,97 @@ async function inviteBot(guildId, btn) {
         btn.textContent = orig;
     }
 }
+
+var removeBotTarget = null;
+
+function openRemoveBotModal(id, name) {
+    if (!/^\d{1,19}$/.test(String(id))) return;
+    removeBotTarget = { id: String(id), name: String(name || '') };
+    const modal = document.getElementById('remove-bot-modal');
+    const nameEl = document.getElementById('remove-bot-server-name');
+    const input = document.getElementById('remove-bot-confirm');
+    const reason = document.getElementById('remove-bot-reason');
+    const err = document.getElementById('remove-bot-error');
+    const confirmBtn = document.getElementById('remove-bot-confirm-btn');
+    if (!modal || !nameEl || !input || !confirmBtn) return;
+    nameEl.textContent = removeBotTarget.name;
+    input.value = '';
+    if (reason) reason.value = '';
+    err.textContent = '';
+    confirmBtn.disabled = true;
+    confirmBtn.textContent = 'Remove & Block';
+    modal.style.display = 'flex';
+    input.focus();
+}
+
+function closeRemoveBotModal() {
+    const modal = document.getElementById('remove-bot-modal');
+    if (modal) modal.style.display = 'none';
+    removeBotTarget = null;
+}
+
+function syncRemoveBotConfirmState() {
+    const input = document.getElementById('remove-bot-confirm');
+    const confirmBtn = document.getElementById('remove-bot-confirm-btn');
+    if (!input || !confirmBtn || !removeBotTarget) return;
+    confirmBtn.disabled = input.value.trim() !== removeBotTarget.name;
+}
+
+async function confirmRemoveBot() {
+    if (!removeBotTarget) return;
+    const input = document.getElementById('remove-bot-confirm');
+    const reason = document.getElementById('remove-bot-reason');
+    const err = document.getElementById('remove-bot-error');
+    const confirmBtn = document.getElementById('remove-bot-confirm-btn');
+    confirmBtn.disabled = true;
+    confirmBtn.textContent = 'Removing…';
+    err.textContent = '';
+    try {
+        // CSRF header is attached automatically by dashboard.js for same-origin non-GET.
+        const res = await fetch(`/api/remove-bot/${removeBotTarget.id}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                confirmation: input.value.trim(),
+                guild_name: removeBotTarget.name,
+                reason: reason ? reason.value.trim() : '',
+            }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.success) {
+            const notice = data.message || 'The bot was removed and the server is blocked.';
+            closeRemoveBotModal();
+            window.__removeBotNotice = notice;
+            loadUnifiedServers();
+            return;
+        }
+        err.textContent = (data && data.error) || `Removal failed (HTTP ${res.status}).`;
+        confirmBtn.disabled = false;
+        confirmBtn.textContent = 'Remove & Block';
+    } catch (e) {
+        err.textContent = 'Network error — the block may already be saved. Reload to check before retrying.';
+        confirmBtn.disabled = false;
+        confirmBtn.textContent = 'Remove & Block';
+    }
+}
+
+(function wireRemoveBotModal() {
+    const modal = document.getElementById('remove-bot-modal');
+    if (!modal) return;
+    const input = document.getElementById('remove-bot-confirm');
+    const cancelBtn = document.getElementById('remove-bot-cancel');
+    const confirmBtn = document.getElementById('remove-bot-confirm-btn');
+    if (input) input.addEventListener('input', syncRemoveBotConfirmState);
+    if (input) input.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && confirmBtn && !confirmBtn.disabled) confirmRemoveBot();
+    });
+    if (cancelBtn) cancelBtn.addEventListener('click', closeRemoveBotModal);
+    if (confirmBtn) confirmBtn.addEventListener('click', confirmRemoveBot);
+    modal.addEventListener('click', (e) => { if (e.target === modal) closeRemoveBotModal(); });
+    document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && modal.style.display === 'flex') closeRemoveBotModal();
+    });
+})();
 
 loadUnifiedServers();
 

@@ -2312,6 +2312,21 @@ async def init_db():
             )
         """)
 
+        # Persistent owner/developer-initiated blocklist (utils/guild_blocklist.py).
+        # Rows here mean "the bot must never stay in this guild": on_guild_join
+        # leaves immediately and a startup sweep leaves any already-connected
+        # blocked guild. CREATE IF NOT EXISTS keeps re-inits safe; nothing here
+        # ever deletes guild economy/inventory/level/settings data.
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS blocked_guilds (
+                guild_id        INTEGER PRIMARY KEY,
+                guild_name      TEXT NOT NULL DEFAULT '',
+                reason          TEXT,
+                blocked_at      TEXT NOT NULL,
+                blocked_by      INTEGER NOT NULL
+            )
+        """)
+
         await db.execute("""
             CREATE TABLE IF NOT EXISTS bot_sync_state (
                 key             TEXT PRIMARY KEY,
