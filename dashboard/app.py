@@ -2094,9 +2094,21 @@ def config_boost():
         return redirect(url_for("config_boost") + "?saved=1")
 
     from utils.boost_ledger import get_scan_state, inspect_dashboard_boost_health
-    config     = run_async(get_config())
-    scan_state = run_async(get_scan_state(guild_id))
-    boost_health = inspect_dashboard_boost_health(guild_id, scan_state=scan_state)
+    config = run_async(get_config())
+    # Boost health is best-effort diagnostics — a failing scan or Discord REST
+    # call must never turn an otherwise-authorized GET into a 500. Welcome and
+    # other config pages have no health dependency and stay resilient; boost
+    # now matches that. Fail-closed for data, fail-open for diagnostics.
+    try:
+        scan_state = run_async(get_scan_state(guild_id))
+    except Exception as exc:
+        print(f"[BOOST] get_scan_state failed for guild={guild_id}: {exc}")
+        scan_state = None
+    try:
+        boost_health = inspect_dashboard_boost_health(guild_id, scan_state=scan_state)
+    except Exception as exc:
+        print(f"[BOOST] inspect_dashboard_boost_health failed for guild={guild_id}: {exc}")
+        boost_health = {"warnings": [], "status": "unknown"}
     ctx        = get_current_user_context()
     return render("config/boost.html",
                   config=config, boost_health=boost_health,
