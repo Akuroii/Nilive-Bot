@@ -246,8 +246,16 @@ def save_settings_boost():
     run_async(save())
     log_action(guild_id, "Updated boost settings", "config_boost")
     from utils.boost_ledger import get_scan_state, inspect_dashboard_boost_health
-    scan_state = run_async(get_scan_state(guild_id))
-    health = inspect_dashboard_boost_health(guild_id, scan_state=scan_state)
+    try:
+        scan_state = run_async(get_scan_state(guild_id))
+    except Exception as exc:
+        print(f"[BOOST] get_scan_state failed for guild={guild_id}: {exc}")
+        scan_state = None
+    try:
+        health = inspect_dashboard_boost_health(guild_id, scan_state=scan_state)
+    except Exception as exc:
+        print(f"[BOOST] inspect_dashboard_boost_health failed for guild={guild_id}: {exc}")
+        health = {"warnings": [], "status": "unknown"}
     return jsonify({"success": True, "warnings": health.get("warnings", []), "boost_health": health})
 
 
