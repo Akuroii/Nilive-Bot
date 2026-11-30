@@ -2094,9 +2094,32 @@ def config_boost():
         return redirect(url_for("config_boost") + "?saved=1")
 
     from utils.boost_ledger import get_scan_state, inspect_dashboard_boost_health
-    config     = run_async(get_config())
-    scan_state = run_async(get_scan_state(guild_id))
-    boost_health = inspect_dashboard_boost_health(guild_id, scan_state=scan_state)
+    import logging
+    config = run_async(get_config())
+    # Boost health is best-effort diagnostics — a failing scan or Discord REST
+    # call must never turn an otherwise-authorized GET into a 500. Welcome and
+    # other config pages have no health dependency and stay resilient; boost
+    # now matches that. Fail-closed for data, fail-open for diagnostics.
+    scan_state_failed = False
+    try:
+        scan_state = run_async(get_scan_state(guild_id))
+    except Exception as exc:
+        logging.getLogger(__name__).warning("get_scan_state failed for guild=%s: %s", guild_id, type(exc).__name__)
+        print(f"[BOOST] get_scan_state failed for guild={guild_id}: {exc}")
+        scan_state = None
+        scan_state_failed = True
+    try:
+        boost_health = inspect_dashboard_boost_health(guild_id, scan_state=scan_state)
+        # get_scan_state failure is not opaque — if the diagnostic source is
+        # unavailable, surface a visible safe warning even if inspect itself
+        # succeeded with an empty result (e.g. no DISCORD_TOKEN).
+        if scan_state_failed and not boost_health.get("warnings"):
+            boost_health = {**boost_health, "warnings": ["Health check temporarily unavailable — settings are still saved. Diagnostics will retry."], "status": "unknown"}
+    except Exception as exc:
+        logging.getLogger(__name__).warning("inspect_dashboard_boost_health failed for guild=%s: %s", guild_id, type(exc).__name__)
+        print(f"[BOOST] inspect_dashboard_boost_health failed for guild={guild_id}: {exc}")
+        # Safe, non-sensitive diagnostic message — visible to admin, not internal details
+        boost_health = {"warnings": ["Health check temporarily unavailable — settings are still saved. Diagnostics will retry."], "status": "unknown"}
     ctx        = get_current_user_context()
     return render("config/boost.html",
                   config=config, boost_health=boost_health,

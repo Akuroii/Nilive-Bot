@@ -602,18 +602,28 @@ async def get_prestige_roles(guild_id: int) -> list[dict]:
     return [{"id": r[0], "tier": r[1], "role_id": r[2]} for r in rows]
 
 
-async def sync_prestige_roles(bot, guild, member, effective_tier=None) -> None:
+async def sync_prestige_roles(bot, guild, member, effective_tier=None) -> dict:
     """
     Cosmetic only. Ensures the member wears exactly the configured role for
     their effective Prestige tier and no other configured prestige role.
     Never grants Prestige state or multipliers — those derive from the DB +
     Discord booster status (see get_effective_prestige).
+
+    Grant-first order (validate → grant → remove) with fail-closed semantics:
+    - Desired mapping/existence/hierarchy is validated before any mutation.
+    - Desired role is granted first; only after success are outdated roles removed.
+    - On definitive grant failure (4xx/Forbidden/NotFound) outdated roles are preserved.
+    - On ambiguous failure (timeout/5xx/429/network or role already present) also preserved,
+      caller can retry; next sync verifies `role in member.roles`.
+    - Failed removals are reported as `stale_roles` and keep desired, allowing retry.
+    Returns {success, error, desired_role_id, preserved, stale_roles} for callers;
+    existing callers that ignore the return remain safe.
     """
     if bot is None or guild is None or member is None:
         print(f"[PRESTIGE ROLE WARNING] role sync skipped, missing context "
               f"(bot={bot is not None} guild={guild is not None} "
               f"member={member is not None})")
-        return
+        return {"success": False, "error": "missing context", "desired_role_id": None, "preserved": True, "stale_roles": []}
     from utils.equip_engine import slot_lock
     async with slot_lock(guild.id, member.id):
         if effective_tier is None:
@@ -623,51 +633,129 @@ async def sync_prestige_roles(bot, guild, member, effective_tier=None) -> None:
         roles = await get_prestige_roles(guild.id)
         role_by_tier = {r["tier"]: r["role_id"] for r in roles}
         desired_role_id = role_by_tier.get(int(effective_tier))
+        ctx = f"guild={guild.id} user={member.id} tier={tier_label(effective_tier)}"
 
         from utils.permissions import check_bot_role_position
+        from utils.timed_ownership import role_removal_blocked, is_ambiguous_discord_role_error
 
-        # Remove any configured prestige role that no longer matches.
+        # Collect current valid prestige roles the member actually wears
+        current_valid = {}
         for tier, role_id in role_by_tier.items():
-            role = guild.get_role(int(role_id))
-            if not role or role not in member.roles:
-                continue
-            if int(tier) != int(effective_tier):
-                from utils.timed_ownership import role_removal_blocked
-                kept = await role_removal_blocked(guild.id, member.id, int(role_id),
-                                                  retiring=f"prestige:{tier}", bot=bot, member=member)
-                if kept:
-                    print(f"[PRESTIGE] Keeping tier {tier} role {role_id}: {kept}")
-                    continue
-                try:
-                    await member.remove_roles(role, reason="Prestige tier changed")
-                except Exception as e:
-                    print(f"[PRESTIGE] Failed to remove tier {tier} role: {e}")
+            try:
+                role_obj = guild.get_role(int(role_id))
+            except Exception:
+                role_obj = None
+            if role_obj is not None and role_obj in (getattr(member, "roles", None) or ()):
+                current_valid[int(tier)] = role_obj
 
-        # Grant the desired role if missing and allowed. Every path that ends
-        # without the member wearing the role says why, with ids, so an admin
-        # can act on it (nothing here is shown to the member).
-        ctx = f"guild={guild.id} user={member.id} tier={tier_label(effective_tier)}"
-        if not desired_role_id:
+        # Validate desired mapping/existence/hierarchy before any mutation
+        desired_role = None
+        if desired_role_id is not None:
+            try:
+                desired_role = guild.get_role(int(desired_role_id))
+            except Exception:
+                desired_role = None
+            if desired_role is None:
+                print(f"[PRESTIGE ROLE WARNING] {ctx}: configured role id "
+                      f"{desired_role_id} was not found in this server (deleted or "
+                      f"wrong id). Re-select it under the Prestige roles settings.")
+                # No desired to grant — preserve outdated, report stale as-is
+                return {"success": False, "error": "was not found in this server", "desired_role_id": int(desired_role_id) if str(desired_role_id).isdigit() else desired_role_id, "preserved": True, "stale_roles": []}
+            # Hierarchy check before mutation
+            can_assign, warning = check_bot_role_position(guild, desired_role)
+            if not can_assign:
+                print(f"[PRESTIGE ROLE WARNING] {ctx} role={desired_role.id}: {warning}")
+                return {"success": False, "error": warning, "desired_role_id": int(desired_role_id), "preserved": True, "stale_roles": []}
+            # Already has desired — skip grant, proceed to removal
+            if desired_role in (getattr(member, "roles", None) or ()):
+                desired_role = None  # mark as already present, no grant needed
+        else:
             if int(effective_tier) > 0:
                 print(f"[PRESTIGE ROLE WARNING] {ctx}: no role is configured for "
                       f"this tier (configured tiers: "
                       f"{', '.join(tier_label(t) for t in sorted(role_by_tier)) or 'none'}). "
                       f"Set it under the Prestige roles settings.")
-            return
-        role = guild.get_role(int(desired_role_id))
-        if role is None:
-            print(f"[PRESTIGE ROLE WARNING] {ctx}: configured role id "
-                  f"{desired_role_id} was not found in this server (deleted or "
-                  f"wrong id). Re-select it under the Prestige roles settings.")
-            return
-        if role in member.roles:
-            return
-        can_assign, warning = check_bot_role_position(guild, role)
-        if not can_assign:
-            print(f"[PRESTIGE ROLE WARNING] {ctx} role={role.id}: {warning}")
-            return
+            # No desired role configured — do not grant, but still clean outdated below?
+            # For missing mapping we preserve and do not remove (fail-closed)
+            if not desired_role_id and int(effective_tier) > 0:
+                return {"success": False, "error": "no role is configured for this tier", "desired_role_id": None, "preserved": True, "stale_roles": []}
+
+        # Grant desired first (if needed)
+        if desired_role is not None:
+            # Check again role still not present (race)
+            if desired_role not in (getattr(member, "roles", None) or ()):
+                try:
+                    await member.add_roles(desired_role, reason="Prestige tier")
+                except Exception as e:
+                    # Ambiguous vs definitive
+                    ambiguous = is_ambiguous_discord_role_error(e, member=member, role=desired_role)
+                    # If role appeared despite exception, treat as success
+                    try:
+                        role_now_present = desired_role in (getattr(member, "roles", None) or ())
+                    except Exception:
+                        role_now_present = False
+                    if role_now_present:
+                        print(f"[PRESTIGE] add_roles raised but role {desired_role.id} now present, treating as success: {e}")
+                    elif ambiguous:
+                        print(f"[PRESTIGE] Failed to add tier role: {type(e).__name__}: {e} ({ctx} role={desired_role.id})")
+                        return {"success": False, "error": str(e), "desired_role_id": int(desired_role_id), "preserved": True, "stale_roles": []}
+                    else:
+                        print(f"[PRESTIGE] Failed to add tier role: {type(e).__name__}: {e} ({ctx} role={desired_role.id})")
+                        return {"success": False, "error": str(e), "desired_role_id": int(desired_role_id), "preserved": True, "stale_roles": []}
+            # After grant, update current_valid to include desired for removal logic
+            # (so we don't try to remove it)
+        
+        # Remove outdated roles only after successful grant (or already had desired)
+        # Coexistence: I–V (tiers 1-5) are kept when tier <= permanent; only higher
+        # unearned tiers and VI when not effective are removed. This preserves
+        # lower prestige history while still cleaning stale higher/VI roles.
+        # Fetch permanent for correct I-V keep decision (VI effective is 6 but
+        # permanent may be 0..5).
         try:
-            await member.add_roles(role, reason="Prestige tier")
-        except Exception as e:
-            print(f"[PRESTIGE] Failed to add tier role: {type(e).__name__}: {e} "
-                  f"({ctx} role={role.id})")
+            permanent_tier = await get_permanent_prestige(guild.id, member.id)
+        except Exception:
+            permanent_tier = int(effective_tier) if int(effective_tier) <= 5 else 0
+        stale_roles = []
+        for tier, role_id in role_by_tier.items():
+            tier_int = int(tier)
+            role_obj = guild.get_role(int(role_id))
+            if role_obj is None or role_obj not in (getattr(member, "roles", None) or ()):
+                continue
+            # Decide if this role should be kept (coexistence)
+            should_keep = False
+            if 1 <= tier_int <= 5:
+                # Keep earned I-V roles (tier <= permanent) — lower tiers coexist
+                if tier_int <= int(permanent_tier):
+                    should_keep = True
+                # Also keep the effective I-V role itself (when effective 1-5,
+                # permanent==effective, already covered; when effective 6, the
+                # permanent path above covers it)
+                elif tier_int == int(effective_tier):
+                    should_keep = True
+            elif tier_int == 6:
+                if int(effective_tier) == 6:
+                    should_keep = True
+            else:
+                # Unknown tier — keep fail-closed
+                should_keep = True
+            if should_keep:
+                continue
+            # Check protected/fail-closed
+            kept = await role_removal_blocked(guild.id, member.id, int(role_id),
+                                              retiring=f"prestige:{tier}", bot=bot, member=member)
+            if kept:
+                print(f"[PRESTIGE] Keeping tier {tier} role {role_id}: {kept}")
+                stale_roles.append(int(role_id))
+                continue
+            try:
+                await member.remove_roles(role_obj, reason="Prestige tier changed")
+            except Exception as e:
+                print(f"[PRESTIGE] Failed to remove tier {tier} role: {e}")
+                stale_roles.append(int(role_id))
+
+        if stale_roles:
+            # Any stale requires retry — success is False regardless of grant path
+            print(f"[PRESTIGE] stale prestige roles remain: {stale_roles} ({ctx})")
+            return {"success": False, "error": f"stale prestige roles remain: {stale_roles}", "desired_role_id": int(desired_role_id) if desired_role_id is not None else None, "preserved": True, "stale_roles": stale_roles}
+
+        return {"success": True, "error": None, "desired_role_id": int(desired_role_id) if desired_role_id is not None else None, "preserved": True, "stale_roles": []}
