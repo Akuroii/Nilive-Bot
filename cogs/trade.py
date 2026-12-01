@@ -346,6 +346,12 @@ class TradeView(discord.ui.View):
         return True
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        # P0: this override bypasses the wrapped base View.interaction_check,
+        # so it re-runs the central gate first (user-install / DM / non-member
+        # contexts are rejected before any view logic).
+        from utils.security_gate import enforce_interaction
+        if not await enforce_interaction(interaction):
+            return False
         error = self._active_error(interaction)
         if error is None and self.session.message is not None:
             if getattr(interaction.message, "id", None) != self.session.message.id:

@@ -32,10 +32,15 @@ class ShopSelectDispatchTests(unittest.IsolatedAsyncioTestCase):
         data = {"custom_id": custom_id}
         if values is not None:
             data["values"] = values
-        return SimpleNamespace(
+        ix = SimpleNamespace(
             type=(discord.InteractionType.component if component else "other"),
             data=data,
         )
+        # P0 security-gate contract (utils.security_gate): Guild-Install
+        # interaction in an actual bot guild, so the central gate lets the
+        # dispatch routing under test run.
+        from utils.security_gate import as_authorized_guild_interaction
+        return as_authorized_guild_interaction(ix, phase1_support.GUILD)
 
     async def dispatch(self, interaction):
         with patch("cogs.shop.process_purchase", new_callable=AsyncMock) as purchase:

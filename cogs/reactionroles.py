@@ -376,6 +376,13 @@ class ReactionRoles(commands.Cog):
         """Fallback dynamic dispatcher for reaction role interactions created from web or before view restoration."""
         if interaction.type != discord.InteractionType.component:
             return
+        # P0: this listener runs for EVERY component interaction (including
+        # ones no restored view claims), so it must re-run the central gate
+        # before any custom-id handling or database work. A user-installed
+        # component (e.g. on an old user-install message) is rejected here.
+        from utils.security_gate import enforce_interaction
+        if not await enforce_interaction(interaction):
+            return
         if interaction.response.is_done():
             return
         custom_id = interaction.data.get("custom_id", "")
@@ -1082,6 +1089,12 @@ class ConfirmView(discord.ui.View):
         self.max_roles = int(max_roles or 0)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        # P0: this override bypasses the wrapped base View.interaction_check,
+        # so it re-runs the central gate first (user-install / DM / non-member
+        # contexts are rejected before any view logic).
+        from utils.security_gate import enforce_interaction
+        if not await enforce_interaction(interaction):
+            return False
         if self.requester_id is not None and getattr(interaction.user, "id", None) != self.requester_id:
             try:
                 await interaction.response.send_message(

@@ -78,19 +78,30 @@ def member(booster=False, user=USER):
 
 def bot_for(person, guild=GUILD):
     server = SimpleNamespace(id=guild, owner_id=99, get_role=lambda _id: None,
-                             get_member=lambda uid: person if uid == person.id else None)
+                             get_member=lambda uid: person if uid == person.id else None,
+                             # P0 security-gate contract: a full guild (roles
+                             # present, available) is what proves membership.
+                             unavailable=False,
+                             roles=[SimpleNamespace(id=guild)])
     return SimpleNamespace(get_guild=lambda gid: server if gid == guild else None)
 
 
 def interaction(booster=False, user=USER, guild=GUILD):
     person = member(booster, user)
     bot = bot_for(person, guild)
-    return SimpleNamespace(
+    ix = SimpleNamespace(
         user=person, guild=bot.get_guild(guild), client=bot,
         response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock(),
                                  is_done=lambda: False),
         followup=SimpleNamespace(send=AsyncMock()),
     )
+    # P0 security-gate contract (utils.security_gate): Guild-Install
+    # interaction inside an actual bot guild, so the central gate lets the
+    # toggle/cooldown logic under test run.
+    ix.guild_id = guild
+    ix.is_user_integration = lambda: False
+    ix.is_guild_integration = lambda: True
+    return ix
 
 
 def mutation_snapshot():

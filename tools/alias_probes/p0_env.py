@@ -71,6 +71,11 @@ class FakeGuild:
         self.owner_id = 111
         self.name = "probe-guild"
         self.default_role = types.SimpleNamespace(id=1, position=0, name="@everyone", is_assignable=lambda: True)
+        # P0 security-gate contract: every real guild carries at least the
+        # @everyone role and is available — that is what proves membership
+        # (utils.security_gate rejects partial/stub guild objects).
+        self.unavailable = False
+        self.roles = [self.default_role]
         import discord as _d
         self._state = types.SimpleNamespace(
             get_user=lambda uid: None, dispatch=lambda *a, **k: None,

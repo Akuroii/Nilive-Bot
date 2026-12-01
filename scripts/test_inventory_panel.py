@@ -439,6 +439,10 @@ class ComponentBehaviourTests(unittest.IsolatedAsyncioTestCase):
         response = SimpleNamespace(send_message=AsyncMock())
         interaction = SimpleNamespace(
             user=SimpleNamespace(id=999), guild_id=1, response=response)
+        # P0: satisfy the security-gate contract so the wallet's own owner
+        # guard (not the install-context gate) is what this test exercises.
+        from utils.security_gate import as_authorized_guild_interaction
+        as_authorized_guild_interaction(interaction, 1)
         allowed = await view.interaction_check(interaction)
         self.assertFalse(allowed)
         response.send_message.assert_awaited_once()

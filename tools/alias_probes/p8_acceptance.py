@@ -385,6 +385,14 @@ async def main():
             self.command = types.SimpleNamespace(qualified_name=name)
             self.channel_id = 222
             self.response = _Resp()
+            # P0 security-gate contract (utils.security_gate): Guild-Install
+            # interaction in an actual bot guild, so the central gate lets the
+            # shared toggle/cooldown logic under test run.
+            self.guild_id = gid
+            self.is_user_integration = lambda: False
+            self.is_guild_integration = lambda: True
+            self.client = types.SimpleNamespace(
+                get_guild=lambda g, _gid=gid, _g=self.guild: _g if g == _gid else None)
 
     author = FakeMember(id=111, guild=None)
     author.top_role = types.SimpleNamespace(position=5, id=2, name="mod")
