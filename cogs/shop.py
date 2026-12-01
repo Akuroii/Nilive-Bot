@@ -104,9 +104,12 @@ async def process_purchase(interaction: discord.Interaction,
 async def _complete_prestige_purchase(interaction: discord.Interaction, *,
                                       guild_id: int, user_id: int, item_id: int,
                                       item_name: str, tier: int, price: int):
-    """Runs the confirmed I-V purchase and answers the Confirm-button click."""
+    """Runs the confirmed I-V purchase and answers the Confirm-button click.
+    Prestige purchase is manual-equip only: it never grants Discord role automatically.
+    Member must equip via /inventory Prestige tab.
+    """
     from utils.prestige import (
-        purchase_prestige, PrestigeError, tier_label, sync_prestige_roles,
+        purchase_prestige, PrestigeError, tier_label,
     )
     try:
         result = await purchase_prestige(
@@ -117,16 +120,6 @@ async def _complete_prestige_purchase(interaction: discord.Interaction, *,
     except PrestigeError as e:
         await interaction.response.edit_message(content=str(e), embed=None, view=None)
         return
-
-    # Sync the cosmetic roles to the member's TRUE effective tier
-    # (sync_prestige_roles computes it from permanent + booster status), so an
-    # active Booster keeps wearing their tier-VI role even after buying a
-    # permanent tier. Roles are representation only.
-    try:
-        await sync_prestige_roles(
-            interaction.client, interaction.guild, interaction.user)
-    except Exception as e:
-        print(f"[SHOP] Prestige role sync failed: {e}")
 
     cur = await get_currency_config(guild_id)
     cc = cur["coins"]
@@ -149,7 +142,7 @@ async def _complete_prestige_purchase(interaction: discord.Interaction, *,
 
 
 class PrestigeConfirmView(discord.ui.View):
-    """Confirm/Cancel for Prestige I-V. Only the buyer can press it."""
+    """Confirm/Cancel for Prestige I-V. Only the buyer can press it. VI never uses this view."""
 
     def __init__(self, user_id: int, guild_id: int, item_id: int,
                  item_name: str, tier: int, price: int):
@@ -158,11 +151,38 @@ class PrestigeConfirmView(discord.ui.View):
         self.item_id, self.item_name = item_id, item_name
         self.tier, self.price = tier, price
         self._used = False
+        self.message: discord.Message | None = None
+
+    async def on_timeout(self):
+        # Disable both buttons on expiry so stale confirm can't be clicked.
+        # For discord.py 2.7.1 the correct API is Message.edit with the disabled View;
+        # for ephemeral original responses the stored Message from original_response() supports edit().
+        # Make expiry visibly clear by replacing the embed with a bilingual expired notice.
+        for child in self.children:
+            child.disabled = True
+        self._used = True
+        expired = discord.Embed(
+            title="<a:warning:1576409585596760177> Confirmation expired — انتهت صلاحية التأكيد",
+            description=(
+                "This confirmation has expired. Nothing was changed. Please run the purchase again to get a new confirmation.\n"
+                "انتهت صلاحية هذا التأكيد. لم يتم تغيير أي شيء. يرجى إعادة محاولة الشراء للحصول على تأكيد جديد."
+            ),
+            color=0x95A5A6,
+        )
+        expired.set_footer(text="Expired after 60 seconds. | منتهي بعد 60 ثانية.")
+        if self.message:
+            try:
+                await self.message.edit(embed=expired, view=self)
+            except Exception:
+                pass
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.user_id:
             await interaction.response.send_message(
                 "This confirmation belongs to someone else.", ephemeral=True)
+            return False
+        if self._used:
+            await interaction.response.send_message("Already processed.", ephemeral=True)
             return False
         return True
 
@@ -173,18 +193,45 @@ class PrestigeConfirmView(discord.ui.View):
                 "Already processed.", ephemeral=True)
             return
         self._used = True
+        # Disable both buttons immediately to guard double-click race
+        for child in self.children:
+            child.disabled = True
+        try:
+            await interaction.response.defer()
+        except Exception:
+            pass
         self.stop()
-        await _complete_prestige_purchase(
-            interaction, guild_id=self.guild_id, user_id=self.user_id,
-            item_id=self.item_id, item_name=self.item_name,
-            tier=self.tier, price=self.price)
+        # Use edit_message after defer if needed, but _complete handles response edit
+        # We need to handle both deferred and not: try edit via followup
+        try:
+            await _complete_prestige_purchase(
+                interaction, guild_id=self.guild_id, user_id=self.user_id,
+                item_id=self.item_id, item_name=self.item_name,
+                tier=self.tier, price=self.price)
+        except Exception as e:
+            print(f"[SHOP] Prestige confirm failed: {e}")
+            try:
+                await interaction.followup.send(str(e), ephemeral=True)
+            except Exception:
+                pass
 
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
     async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if self._used:
+            await interaction.response.send_message("Already processed.", ephemeral=True)
+            return
         self._used = True
+        for child in self.children:
+            child.disabled = True
         self.stop()
-        await interaction.response.edit_message(
-            content="Purchase cancelled. Nothing was changed.", embed=None, view=None)
+        try:
+            await interaction.response.edit_message(
+                content="Purchase cancelled. Nothing was changed.", embed=None, view=None)
+        except Exception:
+            try:
+                await interaction.followup.send("Purchase cancelled.", ephemeral=True)
+            except Exception:
+                pass
 
 
 async def _check_role_purchase_block(interaction: discord.Interaction,
@@ -544,30 +591,60 @@ async def _process_purchase(interaction: discord.Interaction,
                 "SELECT balance FROM economy WHERE guild_id=? AND user_id=?",
                 (guild_id, user_id))).fetchone()
         balance = int(row[0]) if row and row[0] else 0
+        roman = tier_label(int(prestige_tier))
         warning = discord.Embed(
-            title=f"⚠️ Confirm Prestige {tier_label(int(prestige_tier))}",
+            title=f"<a:warning:1576409585596760177> Confirm Prestige {roman} — تأكيد برستيج {roman}",
             description=(
-                f"Buying **Prestige {tier_label(int(prestige_tier))}** will reset your "
-                f"{cc['emoji']} **{cc['name']}** to **0**.\n"
-                f"You currently have **{balance:,}** {cc['name']}."),
+                f"**EN:** Buying **Prestige {roman}** will reset your {cc['emoji']} **{cc['name']}** to **0**.\n"
+                f"You currently have **{balance:,}** {cc['emoji']} **{cc['name']}**.\n\n"
+                f"**AR:** سيؤدي شراء **برستيج {roman}** إلى تصفير {cc['emoji']} **{cc['name']}** الخاص بك إلى **0**.\n"
+                f"رصيدك الحالي **{balance:,}** {cc['emoji']} **{cc['name']}**."),
             color=0xE67E22)
         warning.add_field(
-            name="Not affected",
-            value=(f"Your level, XP, {cur['diamonds']['emoji']} "
-                   f"{cur['diamonds']['name']}, Streak and daily claims stay as they are."),
+            name="Not affected | غير المتأثر",
+            value=(
+                f"EN: Your level, XP, {cur['diamonds']['emoji']} {cur['diamonds']['name']}, Streak and daily claims stay as they are.\n"
+                f"AR: المستوى، نقاط الخبرة، {cur['diamonds']['emoji']} {cur['diamonds']['name']}، التتابع والمطالبات اليومية تبقى كما هي."
+            ),
             inline=False)
-        warning.set_footer(text="This cannot be undone. Confirm within 60 seconds.")
+        warning.set_footer(text="This cannot be undone. Confirm within 60 seconds. | لا يمكن التراجع عن هذا. أكد خلال 60 ثانية.")
+        view = PrestigeConfirmView(user_id, guild_id, iid, name, int(prestige_tier), price)
         await interaction.response.send_message(
-            embed=warning, ephemeral=True,
-            view=PrestigeConfirmView(user_id, guild_id, iid, name, int(prestige_tier), price))
+            embed=warning, ephemeral=True, view=view)
+        try:
+            view.message = await interaction.original_response()
+        except Exception:
+            pass
         return
+
+    # ── Non-Prestige purchase: defer before slow DB/network work to avoid 3s deadline
+    if not interaction.response.is_done():
+        try:
+            await interaction.response.defer(ephemeral=True)
+        except Exception:
+            pass
+
+    async def _shop_reply(*args, **kwargs):
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send(*args, **kwargs)
+            else:
+                await interaction.response.send_message(*args, **kwargs)
+        except Exception as e:
+            try:
+                if interaction.response.is_done():
+                    await interaction.followup.send(*args, **kwargs)
+                else:
+                    await interaction.response.send_message(*args, **kwargs)
+            except Exception:
+                print(f"[SHOP] reply failed: {e}")
 
     async with aiosqlite.connect(DB_PATH) as db:
         stock_row = await (await db.execute(
             "SELECT max_stock,current_stock FROM shop_items WHERE id=? AND guild_id=?",
             (iid, guild_id))).fetchone()
     if stock_row is None:
-        await interaction.response.send_message("Item not found.", ephemeral=True)
+        await _shop_reply("Item not found.", ephemeral=True)
         return
     max_stock, curr_stock = stock_row
     # Price validation, unchanged in what it refuses: a NULL/negative/
@@ -576,19 +653,19 @@ async def _process_purchase(interaction: discord.Interaction,
     # truthiness) and is the ONLY difference in what follows: no balance is
     # read or written for it.
     if pay_amount is None or not isinstance(pay_amount, int) or pay_amount < 0:
-        await interaction.response.send_message("Paid Shop items require a positive price.", ephemeral=True)
+        await _shop_reply("Paid Shop items require a positive price.", ephemeral=True)
         return
     free = pay_amount == 0
 
     if itype in ("role", "temp_role", "color"):
         if not role_id:
-            await interaction.response.send_message(
+            await _shop_reply(
                 "This listing has no role configured.", ephemeral=True)
             return
         block_reason = await _check_role_purchase_block(
             interaction, int(guild_id), int(user_id), int(role_id))
         if block_reason:
-            await interaction.response.send_message(block_reason, ephemeral=True)
+            await _shop_reply(block_reason, ephemeral=True)
             return
     elif itype in ("custom", "shop_custom", "item") and role_id not in (None, "", 0):
         linked_rid = int(role_id)
@@ -596,7 +673,7 @@ async def _process_purchase(interaction: discord.Interaction,
         if guild_obj is None and getattr(interaction, "client", None) is not None:
             guild_obj = interaction.client.get_guild(int(guild_id))
         if guild_obj is None:
-            await interaction.response.send_message(
+            await _shop_reply(
                 "Could not verify this item's role on the server right now. "
                 "Nothing was charged — please try again.",
                 ephemeral=True,
@@ -608,14 +685,14 @@ async def _process_purchase(interaction: discord.Interaction,
             guild_obj, linked_rid,
         )
         if role_lookup_err is not None:
-            await interaction.response.send_message(
+            await _shop_reply(
                 "Could not verify this item's role with Discord right now. "
                 "Nothing was charged — please try again.",
                 ephemeral=True,
             )
             return
         if role_deleted or role_obj is None:
-            await interaction.response.send_message(
+            await _shop_reply(
                 f"**{name}**'s linked role no longer exists or cannot be "
                 f"verified on this server. Nothing was charged — ask an admin "
                 f"to check its setup.",
@@ -624,7 +701,7 @@ async def _process_purchase(interaction: discord.Interaction,
             return
         can_assign, warning = check_bot_role_position(guild_obj, role_obj)
         if not can_assign:
-            await interaction.response.send_message(warning, ephemeral=True)
+            await _shop_reply(warning, ephemeral=True)
             return
 
     # ── Purchase saga ───────────────────────────────────────────────────
@@ -670,7 +747,7 @@ async def _process_purchase(interaction: discord.Interaction,
                 state = await cursor.fetchone()
                 if not state or state != (PURCHASE_PENDING, 0, 0, 0, 0, None):
                     await db.rollback()
-                    await interaction.response.send_message(
+                    await _shop_reply(
                         f"Purchase needs a check; reference: `{op_id}`.", ephemeral=True)
                     return
                 stock_ok = await safe_decrement_stock(iid, db=db)
@@ -721,7 +798,7 @@ async def _process_purchase(interaction: discord.Interaction,
         bal = row[0] if row else 0
         cur = await get_currency_config(guild_id)
         cinfo = for_currency(cur, pay_currency)
-        await interaction.response.send_message(
+        await _shop_reply(
             f"You need {pay_amount:,} {cinfo['emoji']} but only have {bal:,}.",
             ephemeral=True)
         return
@@ -760,7 +837,7 @@ async def _process_purchase(interaction: discord.Interaction,
         await claim_purchase_transition(
             op_id, from_statuses=(PURCHASE_PENDING,),
             to_status=PURCHASE_FAILED, detail="out of stock")
-        await interaction.response.send_message("This item is out of stock.", ephemeral=True)
+        await _shop_reply("This item is out of stock.", ephemeral=True)
         return
 
     # `color` is a Shop CATEGORY, not a reward type: internally a permanent
@@ -975,7 +1052,7 @@ async def _process_purchase(interaction: discord.Interaction,
                     ),
                     inline=False,
                 )
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+        await _shop_reply(embed=embed, ephemeral=True)
         return
 
     cur = await get_currency_config(guild_id)
@@ -1022,7 +1099,7 @@ async def _process_purchase(interaction: discord.Interaction,
             embed.set_footer(text=f"This role expires in {duration_hours} hours")
     if delivery.get("warning"):
         embed.add_field(name="Note", value=delivery["warning"], inline=False)
-    await interaction.response.send_message(embed=embed, ephemeral=True)
+    await _shop_reply(embed=embed, ephemeral=True)
 
 
 def _expiry_epoch(expires_at) -> int:

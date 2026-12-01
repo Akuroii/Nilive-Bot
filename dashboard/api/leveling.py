@@ -1040,6 +1040,24 @@ def add_prestige_role_api():
     if not valid:
         return jsonify({"success": False, "error": f"Invalid Prestige Role: {err}"}), 400
 
+    # ── Blocker 3: duplicate role mapping detection ──
+    # Never silently collapse the same Discord role assigned to two Prestige tiers.
+    async def _check_duplicate():
+        async with aiosqlite.connect(DB_PATH) as db:
+            cur = await db.execute(
+                "SELECT tier FROM prestige_roles WHERE guild_id=? AND role_id=? AND tier != ?",
+                (guild_id, str(role_id), tier),
+            )
+            row = await cur.fetchone()
+            return row[0] if row else None
+    dup_tier = run_async(_check_duplicate())
+    if dup_tier is not None:
+        from utils.prestige import tier_label as _tl
+        return jsonify({
+            "success": False,
+            "error": f"Duplicate Prestige role mapping: role {role_id} already assigned to Prestige {_tl(int(dup_tier))} — each tier must use a unique role"
+        }), 400
+
     async def save():
         async with aiosqlite.connect(DB_PATH) as db:
             await db.execute("""

@@ -246,8 +246,24 @@ def save_settings_boost():
     run_async(save())
     log_action(guild_id, "Updated boost settings", "config_boost")
     from utils.boost_ledger import get_scan_state, inspect_dashboard_boost_health
-    scan_state = run_async(get_scan_state(guild_id))
-    health = inspect_dashboard_boost_health(guild_id, scan_state=scan_state)
+    import logging
+    scan_state_failed = False
+    try:
+        scan_state = run_async(get_scan_state(guild_id))
+    except Exception as exc:
+        logging.getLogger(__name__).warning("get_scan_state failed for guild=%s: %s", guild_id, type(exc).__name__)
+        print(f"[BOOST] get_scan_state failed for guild={guild_id}: {exc}")
+        scan_state = None
+        scan_state_failed = True
+    try:
+        health = inspect_dashboard_boost_health(guild_id, scan_state=scan_state)
+        if scan_state_failed and not health.get("warnings"):
+            health = {**health, "warnings": ["Health check temporarily unavailable — settings are still saved. Diagnostics will retry."], "status": "unknown"}
+    except Exception as exc:
+        logging.getLogger(__name__).warning("inspect_dashboard_boost_health failed for guild=%s: %s", guild_id, type(exc).__name__)
+        print(f"[BOOST] inspect_dashboard_boost_health failed for guild={guild_id}: {exc}")
+        health = {"warnings": ["Health check temporarily unavailable — settings are still saved. Diagnostics will retry."], "status": "unknown"}
+    # Save succeeded even if diagnostics failed — do not mark as failed
     return jsonify({"success": True, "warnings": health.get("warnings", []), "boost_health": health})
 
 

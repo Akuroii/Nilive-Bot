@@ -84,20 +84,53 @@ TAB_ITEMS = "items"
 TAB_COLORS = "colors"
 TAB_POTIONS = "potions"
 TAB_TITLES = "titles"
+TAB_PRESTIGE = "prestige"
 TAB_EQUIPPED = "equipped"
 TAB_HISTORY = "history"
 
 EQUIPPABLE_TYPES = ("role", "temp_role")
-TAB_ORDER = (TAB_ITEMS, TAB_COLORS, TAB_POTIONS, TAB_TITLES, TAB_EQUIPPED, TAB_HISTORY)
+# Prestige is multi-equip inventory (independent per tier), not the single-slot role system.
+PRESTIGE_ITEM_TYPE = "prestige"
+PRESTIGE_TIERS = (1, 2, 3, 4, 5, 6)
+_PRESTIGE_ROMAN = {1: "I", 2: "II", 3: "III", 4: "IV", 5: "V", 6: "VI"}
+TAB_ORDER = (TAB_ITEMS, TAB_COLORS, TAB_POTIONS, TAB_TITLES, TAB_PRESTIGE, TAB_EQUIPPED, TAB_HISTORY)
+
+def _prestige_tier_label(tier: int) -> str:
+    return _PRESTIGE_ROMAN.get(int(tier), str(tier))
+
+def _prestige_meta(it: dict) -> dict:
+    m = it.get("metadata")
+    if isinstance(m, dict):
+        return m
+    if isinstance(m, str) and m:
+        try:
+            import json
+            return json.loads(m) or {}
+        except Exception:
+            return {}
+    return {}
+
+def _prestige_tier_of(it: dict) -> int | None:
+    try:
+        return int(_prestige_meta(it).get("prestige_tier"))
+    except Exception:
+        return None
+
+def _prestige_is_equipped(it: dict) -> bool:
+    return bool(_prestige_meta(it).get("equipped"))
+
+def _is_prestige_entry(it: dict) -> bool:
+    return it.get("item_type") == PRESTIGE_ITEM_TYPE
 
 # `label`  -- plain text (logs, accessibility, empty states).
 # `smallcaps` -- the stylized category label the tab buttons wear.
 # `singular` -- used in the select placeholder.
 TAB_META = {
-    TAB_ITEMS:    {"label": "Items",    "smallcaps": "ɪᴛᴇᴍꜱ",   "singular": "item",  "emoji": "🎒"},
-    TAB_COLORS:   {"label": "Colors",   "smallcaps": "ᴄᴏʟᴏʀꜱ",  "singular": "color", "emoji": "🎨"},
-    TAB_POTIONS:  {"label": "Potions",  "smallcaps": "ᴘᴏᴛɪᴏɴꜱ", "singular": "potion", "emoji": "🧪"},
-    TAB_TITLES:   {"label": "Titles",   "smallcaps": "ᴛɪᴛʟᴇꜱ",  "singular": "title", "emoji": "🏷️"},
+    TAB_ITEMS:    {"label": "Items",    "smallcaps": "ɪᴛᴇᴍꜱ",   "singular": "item",  "emoji": "<:Teko_Item:1570928394454040597>"},
+    TAB_COLORS:   {"label": "Colors",   "smallcaps": "ᴄᴏʟᴏʀꜱ",  "singular": "color", "emoji": "<:colorsbuttnonero:1576417106386485358>"},
+    TAB_POTIONS:  {"label": "Potions",  "smallcaps": "ᴘᴏᴛɪᴏɴꜱ", "singular": "potion", "emoji": "<:xp_potion:1576417373206872065>"},
+    TAB_TITLES:   {"label": "Titles",   "smallcaps": "ᴛɪᴛʟᴇꜱ",  "singular": "title", "emoji": "<:NameTag:1562903247998427156>"},
+    TAB_PRESTIGE: {"label": "Prestige", "smallcaps": "ᴘʀᴇꜱᴛɪɢᴇ", "singular": "prestige", "emoji": "⭐"},
     TAB_EQUIPPED: {"label": "Equipped", "smallcaps": "ᴇǫᴜɪᴘᴘᴇᴅ", "singular": "entry", "emoji": "✨"},
     TAB_HISTORY:  {"label": "History",  "smallcaps": "ʜɪꜱᴛᴏʀʏ", "singular": "event", "emoji": "📜"},
 }
@@ -110,6 +143,7 @@ TAB_AUTHOR_WORD = {
     TAB_COLORS:   "ᴄᴏʟᴏʀꜱ",
     TAB_POTIONS:  "𝐩𝐨𝐭𝐢𝐨𝐧𝐬",
     TAB_TITLES:   "𝐓𝐈𝐓𝐋𝐄𝐒",
+    TAB_PRESTIGE: "ᴘʀᴇꜱᴛɪɢᴇ",
     TAB_EQUIPPED: "ᴇǫᴜɪᴘᴘᴇᴅ",
     TAB_HISTORY:  "ʜɪꜱᴛᴏʀʏ",
 }
@@ -296,14 +330,18 @@ async def load_wallet_snapshot(guild_id: int, user_id: int) -> dict:
 def split_by_tab(items: list[dict]) -> dict:
     return {
         TAB_ITEMS: [it for it in items
-                    if it["item_type"] not in (POTION_ITEM_TYPE, TITLE_ITEM_TYPE)
-                    and str(it.get("category") or (it.get("metadata") or {}).get("category") or "").lower() not in ("color", "colors")],
+                    if it["item_type"] not in (POTION_ITEM_TYPE, TITLE_ITEM_TYPE, PRESTIGE_ITEM_TYPE)
+                    and str(it.get("category") or (it.get("metadata") or {}).get("category") or "").lower() not in ("color", "colors")
+                    and it["item_type"] != PRESTIGE_ITEM_TYPE],
         TAB_COLORS: [it for it in items
-                     if str(it.get("category") or (it.get("metadata") or {}).get("category") or "").lower() in ("color", "colors")],
+                     if str(it.get("category") or (it.get("metadata") or {}).get("category") or "").lower() in ("color", "colors")
+                     and it["item_type"] != PRESTIGE_ITEM_TYPE],
         TAB_POTIONS: [it for it in items
                       if it["item_type"] == POTION_ITEM_TYPE],
         TAB_TITLES: [it for it in items
                      if it["item_type"] == TITLE_ITEM_TYPE],
+        TAB_PRESTIGE: [it for it in items
+                       if it["item_type"] == PRESTIGE_ITEM_TYPE],
     }
 
 
@@ -922,6 +960,15 @@ def _inventory_line(emoji: str, quantity, name, suffix: str | None = None) -> st
     return line
 
 
+def _prestige_row(it: dict) -> str:
+    emoji = _entry_emoji(it)
+    tier = _prestige_tier_of(it)
+    tier_s = f"Prestige {_prestige_tier_label(tier)}" if tier else "Prestige"
+    equipped = _prestige_is_equipped(it)
+    status = "*✅ Equipped*" if equipped else "*Not equipped*"
+    return _inventory_line(emoji, it.get("quantity"), it["item_name"], f"{tier_s} · {status} · *{_rarity_label(it['rarity'])}*")
+
+
 def _entry_notes(it: dict, tab: str, equipped_role: str | None,
                  equipped_title_name: str | None) -> str:
     """The trailing decoration of one row: effect, ownership, rarity, expiry.
@@ -932,7 +979,13 @@ def _entry_notes(it: dict, tab: str, equipped_role: str | None,
     Discord still parses the mention/timestamp tokens.
     """
     notes = []
-    if tab == TAB_POTIONS:
+    if tab == TAB_PRESTIGE:
+        equipped = _prestige_is_equipped(it)
+        notes.append("*✅ Equipped*" if equipped else "*Not equipped*")
+        tier = _prestige_tier_of(it)
+        if tier:
+            notes.insert(0, f"Prestige {_prestige_tier_label(tier)}")
+    elif tab == TAB_POTIONS:
         notes.append(describe_potion(it.get("metadata")))
         if not potion_is_usable(it.get("metadata")):
             notes.append("*Setup needed*")
@@ -1084,6 +1137,7 @@ def build_inventory_embed(tab: str, entries: list[dict],
             TAB_COLORS: "No colors yet — check the server shop.",
             TAB_POTIONS: "No potions yet — check the server shop.",
             TAB_TITLES: "No titles yet — check the server shop.",
+            TAB_PRESTIGE: "No prestige yet — earn I–V in the shop or boost for VI.",
         }[tab]
         embed.description = empty + effect_note + _pending_reward_note(pending_rewards)
         return embed
@@ -1095,6 +1149,8 @@ def build_inventory_embed(tab: str, entries: list[dict],
     if tab == TAB_COLORS:
         lines.extend(_color_row(it, equipped_role, equipped_title_name)
                      for it in entries)
+    elif tab == TAB_PRESTIGE:
+        lines.extend(_prestige_row(it) for it in entries)
     else:
         lines.extend(_product_row(it, tab, equipped_role, equipped_title_name)
                      for it in entries)
@@ -1158,6 +1214,16 @@ def _build_equipped_embed(embed: discord.Embed, entries: list[dict],
 
 
 def _select_description(it: dict, equipped: bool) -> str:
+    if it.get("item_type") == PRESTIGE_ITEM_TYPE:
+        tier = _prestige_tier_of(it)
+        tier_s = f"Prestige {_prestige_tier_label(tier)}" if tier else "Prestige"
+        bits = [tier_s, f"×{int(it['quantity'] or 0)}"]
+        if _prestige_is_equipped(it):
+            bits.append("Equipped")
+        else:
+            bits.append("Not equipped")
+        bits.append(_rarity_label(it["rarity"]))
+        return " · ".join(bits)[:100]
     bits = [f"×{int(it['quantity'] or 0)}", _rarity_label(it["rarity"])]
     expiry = _expiry_dt(it)
     if expiry is not None:
@@ -1178,7 +1244,10 @@ class InventoryItemSelect(discord.ui.Select):
         options = []
         for it in entries[:25]:
             name = it["item_name"]
-            equipped = _is_equipped_entry(it, equipped_role, equipped_title_name)
+            if it.get("item_type") == PRESTIGE_ITEM_TYPE:
+                equipped = _prestige_is_equipped(it)
+            else:
+                equipped = _is_equipped_entry(it, equipped_role, equipped_title_name)
             # Discord caps SelectOption.label at 100 chars. This is a
             # SEPARATE limit from the 48-char list-row column: a select
             # label is plain text, so the row ellipsis does not apply.
@@ -1216,7 +1285,7 @@ class InventoryView(WalletBaseView):
             self.add_item(InventoryItemSelect(
                 guild_id, user_id, tab, entries,
                 equipped_role, equipped_title_name, page))
-        for key in (TAB_ITEMS, TAB_COLORS, TAB_POTIONS, TAB_TITLES, TAB_EQUIPPED, TAB_HISTORY):
+        for key in (TAB_ITEMS, TAB_COLORS, TAB_POTIONS, TAB_TITLES, TAB_PRESTIGE, TAB_EQUIPPED, TAB_HISTORY):
             self.add_item(InventoryTabButton(key, active=(key == tab)))
         self.add_item(InventoryBackButton())
         if page > 0 or page + 1 < pages:
@@ -1229,13 +1298,24 @@ class InventoryView(WalletBaseView):
 class InventoryTabButton(discord.ui.Button):
     def __init__(self, tab: str, active: bool):
         meta = TAB_META[tab]
+        # Custom emoji strings like <:name:id> must be parsed to PartialEmoji;
+        # an unavailable emoji must not break the view (fallback to None).
+        raw_emoji = meta.get("emoji", "")
+        try:
+            parsed_emoji = as_partial_emoji(raw_emoji) if raw_emoji else None
+        except Exception:
+            parsed_emoji = None
         super().__init__(
-            label=meta["smallcaps"], emoji=meta["emoji"],
+            label=meta["smallcaps"], emoji=parsed_emoji if parsed_emoji is not None else None,
             row=1 if tab in (TAB_ITEMS, TAB_COLORS, TAB_POTIONS) else 2,
             style=(discord.ButtonStyle.primary if active
                    else discord.ButtonStyle.secondary),
             disabled=active)
         self.tab = tab
+        # If raw was a custom token but parsing failed (unavailable), keep label only.
+        if raw_emoji and parsed_emoji is None and raw_emoji.startswith("<"):
+            # No emoji, but button still functional — don't raise.
+            pass
 
     async def callback(self, interaction: discord.Interaction):
         view: InventoryView = self.view
@@ -1514,6 +1594,14 @@ def build_item_embed(guild: discord.Guild, tab: str, item: dict,
             embed.add_field(name="Active XP boost",
                             value="\n".join(_active_effect_lines(active_effects)),
                             inline=False)
+    elif item["item_type"] == PRESTIGE_ITEM_TYPE:
+        tier = _prestige_tier_of(item)
+        tier_name = f"Prestige {_prestige_tier_label(tier)}" if tier else "Prestige"
+        embed.add_field(name="Tier", value=tier_name, inline=True)
+        embed.add_field(
+            name="Status",
+            value=("**Equipped**" if equipped else "Not equipped"),
+            inline=True)
     elif item["item_type"] == TITLE_ITEM_TYPE or is_role_equippable_entry(item):
         embed.add_field(
             name="Status",
@@ -1579,6 +1667,10 @@ class ItemPanelView(WalletBaseView):
         if item["item_type"] == POTION_ITEM_TYPE:
             self.add_item(ActivateButton(
                 enabled=potion_is_usable(item.get("metadata"))))
+        elif item["item_type"] == PRESTIGE_ITEM_TYPE:
+            self.add_item(EquipToggleButton(equipped))
+            # stash prestige tier for callback
+            self.prestige_tier = _prestige_tier_of(item)
         elif item["item_type"] == TITLE_ITEM_TYPE or self.role_equippable:
             self.add_item(EquipToggleButton(equipped))
 
@@ -1655,6 +1747,33 @@ class EquipToggleButton(discord.ui.Button):
 
     async def _change_equip_state(self, interaction: discord.Interaction,
                                   view: "ItemPanelView") -> dict:
+        if view.item_type == PRESTIGE_ITEM_TYPE:
+            tier = getattr(view, "prestige_tier", None)
+            if tier is None:
+                # fallback parse from metadata if not stashed
+                try:
+                    tier = _prestige_tier_of({"metadata": {}, "item_type": view.item_type})
+                except Exception:
+                    tier = None
+            if tier is None:
+                return {"success": False, "error": "Could not determine prestige tier."}
+            # Resolve guild/member for prestige equip
+            guild = interaction.guild
+            member = interaction.user
+            # Try to get live guild/member if interaction lacks guild
+            if guild is None and hasattr(interaction.client, "get_guild"):
+                try:
+                    guild = interaction.client.get_guild(view.guild_id)
+                    if guild:
+                        member = guild.get_member(view.user_id) or member
+                except Exception:
+                    pass
+            from utils.prestige import equip_prestige, unequip_prestige
+            if self.equipped:
+                result = await unequip_prestige(interaction.client, guild, member, tier)
+            else:
+                result = await equip_prestige(interaction.client, guild, member, tier)
+            return result
         if view.item_type == TITLE_ITEM_TYPE:
             if self.equipped:
                 result = await unequip_title(
@@ -1706,7 +1825,11 @@ async def open_item_panel(interaction: discord.Interaction, guild_id: int,
                       or getattr(getattr(interaction, "client", None), "application_id", None))
     item = (await _decorate(guild_id, [item], application_id=application_id))[0]
     item["_page"] = page
-    if item["item_type"] == TITLE_ITEM_TYPE:
+    if item["item_type"] == PRESTIGE_ITEM_TYPE:
+        equipped = _prestige_is_equipped(item)
+        item["_slot_checked"] = False
+        item["_slot_snapshot"] = None
+    elif item["item_type"] == TITLE_ITEM_TYPE:
         current = await get_equipped_title(guild_id, user_id)
         equipped = bool(current and current["item_name"] == item["item_name"])
         item["_slot_checked"] = True
