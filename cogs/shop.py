@@ -154,16 +154,27 @@ class PrestigeConfirmView(discord.ui.View):
         self.message: discord.Message | None = None
 
     async def on_timeout(self):
-        # Disable both buttons on expiry so stale confirm can't be clicked
+        # Disable both buttons on expiry so stale confirm can't be clicked.
+        # For discord.py 2.7.1 the correct API is Message.edit with the disabled View;
+        # for ephemeral original responses the stored Message from original_response() supports edit().
+        # Make expiry visibly clear by replacing the embed with a bilingual expired notice.
         for child in self.children:
             child.disabled = True
-        # Try to edit the original ephemeral message if still available
+        self._used = True
+        expired = discord.Embed(
+            title="<a:warning:1576409585596760177> Confirmation expired — انتهت صلاحية التأكيد",
+            description=(
+                "This confirmation has expired. Nothing was changed. Please run the purchase again to get a new confirmation.\n"
+                "انتهت صلاحية هذا التأكيد. لم يتم تغيير أي شيء. يرجى إعادة محاولة الشراء للحصول على تأكيد جديد."
+            ),
+            color=0x95A5A6,
+        )
+        expired.set_footer(text="Expired after 60 seconds. | منتهي بعد 60 ثانية.")
         if self.message:
             try:
-                await self.message.edit(view=self)
+                await self.message.edit(embed=expired, view=self)
             except Exception:
                 pass
-        # Also attempt to edit via interaction? view is tied to original response, fallback is no-op
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.user_id:
@@ -580,19 +591,23 @@ async def _process_purchase(interaction: discord.Interaction,
                 "SELECT balance FROM economy WHERE guild_id=? AND user_id=?",
                 (guild_id, user_id))).fetchone()
         balance = int(row[0]) if row and row[0] else 0
+        roman = tier_label(int(prestige_tier))
         warning = discord.Embed(
-            title=f"<a:warning:1576409585596760177> Confirm Prestige {tier_label(int(prestige_tier))}",
+            title=f"<a:warning:1576409585596760177> Confirm Prestige {roman} — تأكيد برستيج {roman}",
             description=(
-                f"Buying **Prestige {tier_label(int(prestige_tier))}** will reset your "
-                f"{cc['emoji']} **{cc['name']}** to **0**.\n"
-                f"You currently have **{balance:,}** {cc['emoji']} **{cc['name']}**."),
+                f"**EN:** Buying **Prestige {roman}** will reset your {cc['emoji']} **{cc['name']}** to **0**.\n"
+                f"You currently have **{balance:,}** {cc['emoji']} **{cc['name']}**.\n\n"
+                f"**AR:** سيؤدي شراء **برستيج {roman}** إلى تصفير {cc['emoji']} **{cc['name']}** الخاص بك إلى **0**.\n"
+                f"رصيدك الحالي **{balance:,}** {cc['emoji']} **{cc['name']}**."),
             color=0xE67E22)
         warning.add_field(
-            name="Not affected",
-            value=(f"Your level, XP, {cur['diamonds']['emoji']} "
-                   f"{cur['diamonds']['name']}, Streak and daily claims stay as they are."),
+            name="Not affected | غير المتأثر",
+            value=(
+                f"EN: Your level, XP, {cur['diamonds']['emoji']} {cur['diamonds']['name']}, Streak and daily claims stay as they are.\n"
+                f"AR: المستوى، نقاط الخبرة، {cur['diamonds']['emoji']} {cur['diamonds']['name']}، التتابع والمطالبات اليومية تبقى كما هي."
+            ),
             inline=False)
-        warning.set_footer(text="This cannot be undone. Confirm within 60 seconds.")
+        warning.set_footer(text="This cannot be undone. Confirm within 60 seconds. | لا يمكن التراجع عن هذا. أكد خلال 60 ثانية.")
         view = PrestigeConfirmView(user_id, guild_id, iid, name, int(prestige_tier), price)
         await interaction.response.send_message(
             embed=warning, ephemeral=True, view=view)
