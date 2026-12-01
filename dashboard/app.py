@@ -1248,7 +1248,7 @@ def _bot_identity_for_page(guild_id):
         return None
     try:
         import sqlite3
-        conn = sqlite3.connect(DB_PATH, timeout=2)
+        conn = sqlite3.connect(DB_PATH, timeout=5.0)
         try:
             row = conn.execute(
                 "SELECT nickname, avatar_url FROM guild_bot_profile WHERE guild_id = ?",

@@ -160,27 +160,31 @@ _status_index = 0
 @tasks.loop(minutes=5)
 async def rotate_status():
     global _status_index
-    async with aiosqlite.connect(DB_PATH) as db:
-        cursor = await db.execute("""
-            SELECT text, type FROM status_messages
-            WHERE enabled = 1
-            ORDER BY position ASC
-        """)
-        messages = await cursor.fetchall()
-    if not messages:
-        return
-    _status_index = _status_index % len(messages)
-    text, status_type = messages[_status_index]
-    _status_index += 1
-    type_map = {
-        "playing":   discord.ActivityType.playing,
-        "watching":  discord.ActivityType.watching,
-        "listening": discord.ActivityType.listening,
-        "competing": discord.ActivityType.competing,
-    }
-    activity_type = type_map.get(status_type, discord.ActivityType.playing)
-    await bot.change_presence(
-        activity=discord.Activity(type=activity_type, name=text))
+    try:
+        async with aiosqlite.connect(DB_PATH) as db:
+            cursor = await db.execute("""
+                SELECT text, type FROM status_messages
+                WHERE enabled = 1
+                ORDER BY position ASC
+            """)
+            messages = await cursor.fetchall()
+        if not messages:
+            return
+        _status_index = _status_index % len(messages)
+        text, status_type = messages[_status_index]
+        _status_index += 1
+        type_map = {
+            "playing":   discord.ActivityType.playing,
+            "watching":  discord.ActivityType.watching,
+            "listening": discord.ActivityType.listening,
+            "competing": discord.ActivityType.competing,
+        }
+        activity_type = type_map.get(status_type, discord.ActivityType.playing)
+        await bot.change_presence(
+            activity=discord.Activity(type=activity_type, name=text))
+    except Exception as e:
+        print(f"[STATUS] rotate_status failed: {type(e).__name__}: {e}")
+        # Loop stays alive; next 5-minute tick will retry
 
 
 async def load_cogs():

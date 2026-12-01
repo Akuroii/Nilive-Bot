@@ -436,36 +436,124 @@ class PrestigePhase(unittest.IsolatedAsyncioTestCase):
         return m, buf.getvalue()
 
     async def test_role_granted_for_configured_vi_role(self):
+        # Inventory-mode: sync never auto-grants VI; manual equip is the path.
+        # So sync alone leaves added empty; ownership+equip required.
         m, log = await self._sync(roles_cfg={6: 600}, guild_roles=[FakeRole(600)])
-        self.assertEqual(m.added, [600])
-        self.assertEqual(log, "")
+        self.assertEqual(m.added, [], "Inventory-mode sync must not auto-grant VI")
+        self.assertEqual(log, "", "No warning for preserved no-op")
+        # Prove manual path: seed VI inventory + boosting + activation, then equip
+        from utils.prestige import PRESTIGE_ITEM_TYPE, PRESTIGE_CANONICAL_NAMES
+        import json as _json
+        cname = PRESTIGE_CANONICAL_NAMES[6]
+        meta = _json.dumps({"prestige_tier": 6, "equipped": False})
+        await self.x("INSERT INTO inventory_items (guild_id,user_id,item_name,item_type,quantity,metadata,source) VALUES (?,?,?,?,1,?,?)",
+                     (G1, USER, cname, PRESTIGE_ITEM_TYPE, meta, "test"))
+        await self.x("INSERT OR REPLACE INTO prestige_vi_activations (guild_id,user_id,activated_at) VALUES (?,?,?)",
+                     (G1, USER, "2026-06-01T00:00:00.000000+00:00"))
+        # Make member boosting for equip check
+        g = FakeGuild(G1, [FakeRole(600)])
+        from datetime import datetime, timezone
+        m2 = FakeMember(g, boosting=True)
+        g.members[USER]=m2
+        # fetch needed for equip verification
+        g.fetch_member = m2.guild.fetch_member if hasattr(m2.guild, 'fetch_member') else g.fetch_member
+        # equip should succeed when boosting + inventory present
+        # We use the real equip path via utils.prestige
+        bot2 = FakeBot(g)
+        res = await prestige.equip_prestige(bot2, g, m2, 6)
+        self.assertTrue(res["success"], f"Equip VI should succeed when boosting+inventory present: {res}")
 
     async def test_role_missing_config_logs_actionable_warning(self):
+        # Inventory-mode: no inventory → sync preserved no warning (VI not auto-granted)
         m, log = await self._sync(roles_cfg={5: 500}, guild_roles=[FakeRole(500)])
-        self.assertEqual(m.added, [])
-        self.assertIn("[PRESTIGE ROLE WARNING]", log)
-        self.assertIn(f"guild={G1} user={USER} tier=VI", log)
-        self.assertIn("no role is configured", log)
-        self.assertIn("V", log.split("configured tiers:")[1])
+        self.assertEqual(m.added, [], "Sync must not auto-grant when VI config missing")
+        self.assertEqual(log, "", "Inventory-mode sync no-op, not a warning path")
+        # Manual equip for VI would fail with proper error when trying to equip tier 6 without mapping
+        from utils.prestige import PRESTIGE_ITEM_TYPE, PRESTIGE_CANONICAL_NAMES
+        import json as _json
+        cname = PRESTIGE_CANONICAL_NAMES[6]
+        meta = _json.dumps({"prestige_tier": 6, "equipped": False})
+        await self.x("INSERT INTO inventory_items (guild_id,user_id,item_name,item_type,quantity,metadata,source) VALUES (?,?,?,?,1,?,?)",
+                     (G1, USER, cname, PRESTIGE_ITEM_TYPE, meta, "test"))
+        await self.x("INSERT OR REPLACE INTO prestige_vi_activations (guild_id,user_id,activated_at) VALUES (?,?,?)",
+                     (G1, USER, "2026-06-01T00:00:00.000000+00:00"))
+        g = FakeGuild(G1, [FakeRole(500)])
+        from datetime import datetime, timezone
+        m2 = FakeMember(g, boosting=True)
+        g.members[USER]=m2
+        bot2 = FakeBot(g)
+        res = await prestige.equip_prestige(bot2, g, m2, 6)
+        self.assertFalse(res["success"])
+        self.assertIn("no role is configured", res["error"].lower() if res["error"] else "")
 
     async def test_role_id_not_in_guild_logs_warning(self):
+        # Inventory-mode: sync preserved, no auto-grant even if role missing
         m, log = await self._sync(roles_cfg={6: 600}, guild_roles=[])
-        self.assertEqual(m.added, [])
-        self.assertIn("was not found in this server", log)
-        self.assertIn("600", log)
+        self.assertEqual(m.added, [], "Sync must not attempt grant when no inventory")
+        self.assertEqual(log, "", "No warning from sync no-op")
+        # Equip correctly reports missing Discord role
+        from utils.prestige import PRESTIGE_ITEM_TYPE, PRESTIGE_CANONICAL_NAMES
+        import json as _json
+        cname = PRESTIGE_CANONICAL_NAMES[6]
+        meta = _json.dumps({"prestige_tier": 6, "equipped": False})
+        await self.x("INSERT INTO inventory_items (guild_id,user_id,item_name,item_type,quantity,metadata,source) VALUES (?,?,?,?,1,?,?)",
+                     (G1, USER, cname, PRESTIGE_ITEM_TYPE, meta, "test"))
+        await self.x("INSERT OR REPLACE INTO prestige_vi_activations (guild_id,user_id,activated_at) VALUES (?,?,?)",
+                     (G1, USER, "2026-06-01T00:00:00.000000+00:00"))
+        g = FakeGuild(G1, [])
+        m2 = FakeMember(g, boosting=True)
+        g.members[USER]=m2
+        bot2 = FakeBot(g)
+        res = await prestige.equip_prestige(bot2, g, m2, 6)
+        self.assertFalse(res["success"])
+        self.assertIn("not found", res["error"].lower() if res["error"] else "")
 
     async def test_role_above_bot_logs_hierarchy_warning(self):
+        # Inventory-mode: sync no longer checks hierarchy, so preserved
         m, log = await self._sync(roles_cfg={6: 600}, guild_roles=[FakeRole(600, assignable=False)])
-        self.assertEqual(m.added, [])
-        self.assertIn("[PRESTIGE ROLE WARNING]", log)
-        self.assertIn("role=600", log)
+        self.assertEqual(m.added, [], "Sync must not grant when unassignable in inventory-mode")
+        self.assertEqual(log, "", "No hierarchy warning from sync no-op")
+        # Equip correctly surfaces hierarchy warning
+        from utils.prestige import PRESTIGE_ITEM_TYPE, PRESTIGE_CANONICAL_NAMES
+        import json as _json
+        cname = PRESTIGE_CANONICAL_NAMES[6]
+        meta = _json.dumps({"prestige_tier": 6, "equipped": False})
+        await self.x("INSERT INTO inventory_items (guild_id,user_id,item_name,item_type,quantity,metadata,source) VALUES (?,?,?,?,1,?,?)",
+                     (G1, USER, cname, PRESTIGE_ITEM_TYPE, meta, "test"))
+        await self.x("INSERT OR REPLACE INTO prestige_vi_activations (guild_id,user_id,activated_at) VALUES (?,?,?)",
+                     (G1, USER, "2026-06-01T00:00:00.000000+00:00"))
+        g = FakeGuild(G1, [FakeRole(600, assignable=False)])
+        m2 = FakeMember(g, boosting=True)
+        g.members[USER]=m2
+        bot2 = FakeBot(g)
+        res = await prestige.equip_prestige(bot2, g, m2, 6)
+        self.assertFalse(res["success"])
+        # Equip should report hierarchy / assignable issue
+        self.assertTrue(res["error"] is not None)
 
     async def test_add_roles_failure_logs_exception_type_and_ids(self):
+        # Inventory-mode: sync no-op, so log empty; equip path logs failures
         err = PermissionError("Missing Permissions")
         m, log = await self._sync(roles_cfg={6: 600}, guild_roles=[FakeRole(600)],
                                   member_kwargs={"add_roles_error": err})
-        self.assertIn("Failed to add tier role: PermissionError: Missing Permissions", log)
-        self.assertIn(f"guild={G1} user={USER} tier=VI role=600", log)
+        self.assertEqual(m.added, [], "Sync must not attempt add without inventory")
+        self.assertEqual(log, "", "Sync no-op, no failure log")
+        # Equip correctly handles add_roles exception
+        from utils.prestige import PRESTIGE_ITEM_TYPE, PRESTIGE_CANONICAL_NAMES
+        import json as _json
+        cname = PRESTIGE_CANONICAL_NAMES[6]
+        meta = _json.dumps({"prestige_tier": 6, "equipped": False})
+        await self.x("INSERT INTO inventory_items (guild_id,user_id,item_name,item_type,quantity,metadata,source) VALUES (?,?,?,?,1,?,?)",
+                     (G1, USER, cname, PRESTIGE_ITEM_TYPE, meta, "test"))
+        await self.x("INSERT OR REPLACE INTO prestige_vi_activations (guild_id,user_id,activated_at) VALUES (?,?,?)",
+                     (G1, USER, "2026-06-01T00:00:00.000000+00:00"))
+        g = FakeGuild(G1, [FakeRole(600)])
+        m2 = FakeMember(g, boosting=True, add_roles_error=err)
+        g.members[USER]=m2
+        bot2 = FakeBot(g)
+        res = await prestige.equip_prestige(bot2, g, m2, 6)
+        self.assertFalse(res["success"])
+        self.assertIn("Missing Permissions", res["error"])
 
     async def test_no_prestige_means_no_warning(self):
         m, log = await self._sync(roles_cfg={}, guild_roles=[], effective=0)

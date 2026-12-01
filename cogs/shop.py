@@ -617,12 +617,34 @@ async def _process_purchase(interaction: discord.Interaction,
             pass
         return
 
+    # ── Non-Prestige purchase: defer before slow DB/network work to avoid 3s deadline
+    if not interaction.response.is_done():
+        try:
+            await interaction.response.defer(ephemeral=True)
+        except Exception:
+            pass
+
+    async def _shop_reply(*args, **kwargs):
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send(*args, **kwargs)
+            else:
+                await interaction.response.send_message(*args, **kwargs)
+        except Exception as e:
+            try:
+                if interaction.response.is_done():
+                    await interaction.followup.send(*args, **kwargs)
+                else:
+                    await interaction.response.send_message(*args, **kwargs)
+            except Exception:
+                print(f"[SHOP] reply failed: {e}")
+
     async with aiosqlite.connect(DB_PATH) as db:
         stock_row = await (await db.execute(
             "SELECT max_stock,current_stock FROM shop_items WHERE id=? AND guild_id=?",
             (iid, guild_id))).fetchone()
     if stock_row is None:
-        await interaction.response.send_message("Item not found.", ephemeral=True)
+        await _shop_reply("Item not found.", ephemeral=True)
         return
     max_stock, curr_stock = stock_row
     # Price validation, unchanged in what it refuses: a NULL/negative/
@@ -631,19 +653,19 @@ async def _process_purchase(interaction: discord.Interaction,
     # truthiness) and is the ONLY difference in what follows: no balance is
     # read or written for it.
     if pay_amount is None or not isinstance(pay_amount, int) or pay_amount < 0:
-        await interaction.response.send_message("Paid Shop items require a positive price.", ephemeral=True)
+        await _shop_reply("Paid Shop items require a positive price.", ephemeral=True)
         return
     free = pay_amount == 0
 
     if itype in ("role", "temp_role", "color"):
         if not role_id:
-            await interaction.response.send_message(
+            await _shop_reply(
                 "This listing has no role configured.", ephemeral=True)
             return
         block_reason = await _check_role_purchase_block(
             interaction, int(guild_id), int(user_id), int(role_id))
         if block_reason:
-            await interaction.response.send_message(block_reason, ephemeral=True)
+            await _shop_reply(block_reason, ephemeral=True)
             return
     elif itype in ("custom", "shop_custom", "item") and role_id not in (None, "", 0):
         linked_rid = int(role_id)
@@ -651,7 +673,7 @@ async def _process_purchase(interaction: discord.Interaction,
         if guild_obj is None and getattr(interaction, "client", None) is not None:
             guild_obj = interaction.client.get_guild(int(guild_id))
         if guild_obj is None:
-            await interaction.response.send_message(
+            await _shop_reply(
                 "Could not verify this item's role on the server right now. "
                 "Nothing was charged — please try again.",
                 ephemeral=True,
@@ -663,14 +685,14 @@ async def _process_purchase(interaction: discord.Interaction,
             guild_obj, linked_rid,
         )
         if role_lookup_err is not None:
-            await interaction.response.send_message(
+            await _shop_reply(
                 "Could not verify this item's role with Discord right now. "
                 "Nothing was charged — please try again.",
                 ephemeral=True,
             )
             return
         if role_deleted or role_obj is None:
-            await interaction.response.send_message(
+            await _shop_reply(
                 f"**{name}**'s linked role no longer exists or cannot be "
                 f"verified on this server. Nothing was charged — ask an admin "
                 f"to check its setup.",
@@ -679,7 +701,7 @@ async def _process_purchase(interaction: discord.Interaction,
             return
         can_assign, warning = check_bot_role_position(guild_obj, role_obj)
         if not can_assign:
-            await interaction.response.send_message(warning, ephemeral=True)
+            await _shop_reply(warning, ephemeral=True)
             return
 
     # ── Purchase saga ───────────────────────────────────────────────────
@@ -725,7 +747,7 @@ async def _process_purchase(interaction: discord.Interaction,
                 state = await cursor.fetchone()
                 if not state or state != (PURCHASE_PENDING, 0, 0, 0, 0, None):
                     await db.rollback()
-                    await interaction.response.send_message(
+                    await _shop_reply(
                         f"Purchase needs a check; reference: `{op_id}`.", ephemeral=True)
                     return
                 stock_ok = await safe_decrement_stock(iid, db=db)
@@ -776,7 +798,7 @@ async def _process_purchase(interaction: discord.Interaction,
         bal = row[0] if row else 0
         cur = await get_currency_config(guild_id)
         cinfo = for_currency(cur, pay_currency)
-        await interaction.response.send_message(
+        await _shop_reply(
             f"You need {pay_amount:,} {cinfo['emoji']} but only have {bal:,}.",
             ephemeral=True)
         return
@@ -815,7 +837,7 @@ async def _process_purchase(interaction: discord.Interaction,
         await claim_purchase_transition(
             op_id, from_statuses=(PURCHASE_PENDING,),
             to_status=PURCHASE_FAILED, detail="out of stock")
-        await interaction.response.send_message("This item is out of stock.", ephemeral=True)
+        await _shop_reply("This item is out of stock.", ephemeral=True)
         return
 
     # `color` is a Shop CATEGORY, not a reward type: internally a permanent
@@ -1030,7 +1052,7 @@ async def _process_purchase(interaction: discord.Interaction,
                     ),
                     inline=False,
                 )
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+        await _shop_reply(embed=embed, ephemeral=True)
         return
 
     cur = await get_currency_config(guild_id)
@@ -1077,7 +1099,7 @@ async def _process_purchase(interaction: discord.Interaction,
             embed.set_footer(text=f"This role expires in {duration_hours} hours")
     if delivery.get("warning"):
         embed.add_field(name="Note", value=delivery["warning"], inline=False)
-    await interaction.response.send_message(embed=embed, ephemeral=True)
+    await _shop_reply(embed=embed, ephemeral=True)
 
 
 def _expiry_epoch(expires_at) -> int:
