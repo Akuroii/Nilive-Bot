@@ -337,7 +337,19 @@ class LeaveCommandTests(unittest.TestCase):
                 def __init__(s): s.edits=[]
                 async def edit_message(s, **kw): s.edits.append(kw.get("content"))
                 async def send_message(s, content=None, **kw): s.edits.append(content)
-            def inter(uid): return types.SimpleNamespace(user=types.SimpleNamespace(id=uid), response=Resp())
+            def inter(uid):
+                # P0 security-gate contract (utils.security_gate): a
+                # Guild-Install double inside an actual bot guild, so the
+                # central gate lets the view's own requester check run.
+                g = types.SimpleNamespace(id=99, unavailable=False,
+                                          roles=[types.SimpleNamespace(id=99)],
+                                          owner_id=1)
+                return types.SimpleNamespace(
+                    user=types.SimpleNamespace(id=uid), response=Resp(),
+                    guild_id=99,
+                    client=types.SimpleNamespace(get_guild=lambda gid: g),
+                    is_user_integration=lambda: False,
+                    is_guild_integration=lambda: True)
             async def go():
                 g = G(); v = _ConfirmLeave(%(d)d, g)
                 other = inter(%(s)d); allowed_other = await v.interaction_check(other)

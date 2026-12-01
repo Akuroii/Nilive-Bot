@@ -21,6 +21,14 @@ os.environ["DASHBOARD_TESTING"] = "1"
 os.environ["OWNER_ID"] = "999999999"
 
 from scripts.phase1_support import GUILD, USER, reset_database, rows, execute
+from utils.security_gate import as_authorized_guild_interaction
+
+
+def _authorized_ix(guild_id=GUILD):
+    """Interaction double carrying the P0 security-gate contract
+    (Guild-Install in an actual bot guild) for the on_interaction tests."""
+    import discord
+    return as_authorized_guild_interaction(MagicMock(spec=discord.Interaction), guild_id)
 import aiosqlite
 from database import DB_PATH, init_db
 
@@ -444,7 +452,7 @@ class TestMessageRoleStudio(unittest.IsolatedAsyncioTestCase):
 
         # Mock interaction with custom_id from draft (pre-patch)
         from unittest.mock import AsyncMock
-        mock_interaction = MagicMock(spec=discord.Interaction)
+        mock_interaction = _authorized_ix()
         mock_interaction.type = discord.InteractionType.component
         mock_interaction.response = MagicMock()
         mock_interaction.response.is_done.return_value = False
@@ -523,7 +531,7 @@ class TestMessageRoleStudio(unittest.IsolatedAsyncioTestCase):
         rr_cog = ReactionRoles(mock_bot)
 
         from unittest.mock import AsyncMock
-        mock_interaction = MagicMock(spec=discord.Interaction)
+        mock_interaction = _authorized_ix()
         mock_interaction.type = discord.InteractionType.component
         mock_interaction.response = MagicMock()
         mock_interaction.response.is_done.return_value = False
@@ -690,7 +698,7 @@ class TestMessageRoleStudio(unittest.IsolatedAsyncioTestCase):
             btn = view.children[0]
 
             from unittest.mock import AsyncMock
-            mock_interaction = MagicMock(spec=discord.Interaction)
+            mock_interaction = _authorized_ix()
             mock_interaction.response = MagicMock()
             mock_interaction.response.send_message = AsyncMock()
             mock_interaction.message = MagicMock()
@@ -751,7 +759,7 @@ class TestMessageRoleStudio(unittest.IsolatedAsyncioTestCase):
 
         # 3. Simulate click on unpatched Discord button carrying draft custom_id: rr_8888_draft_0_0
         from unittest.mock import AsyncMock
-        mock_interaction = MagicMock(spec=discord.Interaction)
+        mock_interaction = _authorized_ix()
         mock_interaction.type = discord.InteractionType.component
         mock_interaction.response = MagicMock()
         mock_interaction.response.is_done.return_value = False
@@ -858,7 +866,7 @@ class TestMessageRoleStudio(unittest.IsolatedAsyncioTestCase):
         mock_role.name = "Color Role"
         mock_role.id = role_id
 
-        interaction_remove = MagicMock(spec=discord.Interaction)
+        interaction_remove = _authorized_ix()
         interaction_remove.type = discord.InteractionType.component
         interaction_remove.response = MagicMock()
         interaction_remove.response.is_done.return_value = False
@@ -883,7 +891,7 @@ class TestMessageRoleStudio(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Removed **Color Role**", interaction_remove.response.send_message.call_args[0][0])
 
         # 2. Unconfigured Button Safety: Button with unconfigured/missing role in DB -> returns safe warning
-        interaction_unconfigured = MagicMock(spec=discord.Interaction)
+        interaction_unconfigured = _authorized_ix()
         interaction_unconfigured.type = discord.InteractionType.component
         interaction_unconfigured.response = MagicMock()
         interaction_unconfigured.response.is_done.return_value = False
@@ -906,7 +914,7 @@ class TestMessageRoleStudio(unittest.IsolatedAsyncioTestCase):
         self.assertIn("unconfigured or no longer active", interaction_unconfigured.response.send_message.call_args[0][0])
 
         # 3. Hierarchy Protection: Role higher than bot -> fails closed with warning
-        interaction_hier = MagicMock(spec=discord.Interaction)
+        interaction_hier = _authorized_ix()
         interaction_hier.type = discord.InteractionType.component
         interaction_hier.response = MagicMock()
         interaction_hier.response.is_done.return_value = False
@@ -994,7 +1002,7 @@ class TestMessageRoleStudio(unittest.IsolatedAsyncioTestCase):
         mock_role.id = target_role_id
 
         # Click button 1
-        interaction_1 = MagicMock(spec=discord.Interaction)
+        interaction_1 = _authorized_ix()
         interaction_1.type = discord.InteractionType.component
         interaction_1.response = MagicMock()
         interaction_1.response.is_done.return_value = False
@@ -1016,7 +1024,7 @@ class TestMessageRoleStudio(unittest.IsolatedAsyncioTestCase):
             interaction_1.user.add_roles.assert_called_once_with(mock_role)
 
         # Click button 2 (same role, different button index)
-        interaction_2 = MagicMock(spec=discord.Interaction)
+        interaction_2 = _authorized_ix()
         interaction_2.type = discord.InteractionType.component
         interaction_2.response = MagicMock()
         interaction_2.response.is_done.return_value = False
@@ -1082,7 +1090,7 @@ class TestMessageRoleStudio(unittest.IsolatedAsyncioTestCase):
         mock_role.name = "VIP"
         mock_role.id = role_id
 
-        interaction_open = MagicMock(spec=discord.Interaction)
+        interaction_open = _authorized_ix()
         interaction_open.type = discord.InteractionType.component
         interaction_open.response = MagicMock()
         interaction_open.response.is_done.return_value = False
@@ -1105,7 +1113,7 @@ class TestMessageRoleStudio(unittest.IsolatedAsyncioTestCase):
             interaction_open.user.add_roles.assert_called_once_with(mock_role)
 
         # 3. Non-booster user clicks Button 1 (Booster VIP) -> rejected with booster notice
-        interaction_booster = MagicMock(spec=discord.Interaction)
+        interaction_booster = _authorized_ix()
         interaction_booster.type = discord.InteractionType.component
         interaction_booster.response = MagicMock()
         interaction_booster.response.is_done.return_value = False
@@ -1130,7 +1138,7 @@ class TestMessageRoleStudio(unittest.IsolatedAsyncioTestCase):
             self.assertIn("boosters only", interaction_booster.response.send_message.call_args[0][0])
 
         # 4. Draft-window race test: interaction received with draft ID before PATCH completes
-        interaction_draft = MagicMock(spec=discord.Interaction)
+        interaction_draft = _authorized_ix()
         interaction_draft.type = discord.InteractionType.component
         interaction_draft.response = MagicMock()
         interaction_draft.response.is_done.return_value = False
@@ -1213,7 +1221,7 @@ class TestMessageRoleStudio(unittest.IsolatedAsyncioTestCase):
         # -------------------------------------------------------------
         user_roles = []
         def make_interaction(cid, user_r=None, premium=None, msg_obj_id=msg_id):
-            itx = MagicMock(spec=discord.Interaction)
+            itx = _authorized_ix()
             itx.type = discord.InteractionType.component
             itx.response = MagicMock()
             itx._done = False

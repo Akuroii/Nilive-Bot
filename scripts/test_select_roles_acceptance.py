@@ -41,6 +41,7 @@ from scripts.phase1_support import GUILD, USER, reset_database, rows, execute
 import aiosqlite
 import discord
 from database import DB_PATH, init_db
+from utils.security_gate import as_authorized_guild_interaction
 from cogs.reactionroles import (
     handle_role_toggle,
     RoleSelect,
@@ -480,7 +481,7 @@ class TestSelectRoleMenus(unittest.IsolatedAsyncioTestCase):
         member = MagicMock(id=777, roles=[], guild=guild, premium_since=None)
         member.add_roles = AsyncMock()
 
-        interaction = MagicMock()
+        interaction = as_authorized_guild_interaction(MagicMock(), GUILD)
         interaction.type = discord.InteractionType.component
         interaction.response = MagicMock()
         interaction.response.is_done.return_value = False
@@ -528,7 +529,7 @@ class TestSelectRoleMenus(unittest.IsolatedAsyncioTestCase):
         member.remove_roles = AsyncMock()
 
         # Step A: Member clicks unpatched draft custom ID ('rr_sel_draft_0' or 'rr_sel_999111222_draft_0')
-        draft_interaction = MagicMock()
+        draft_interaction = as_authorized_guild_interaction(MagicMock(), GUILD)
         draft_interaction.type = discord.InteractionType.component
         draft_interaction.response = MagicMock()
         draft_interaction.response.is_done.return_value = False
@@ -549,7 +550,7 @@ class TestSelectRoleMenus(unittest.IsolatedAsyncioTestCase):
             draft_interaction.response.send_message.assert_called_with("Gave you **Gamer**.", ephemeral=True)
 
         # Step B: Canonical interaction arrives on registered message -> on_interaction must return early (no double execution)
-        canonical_interaction = MagicMock()
+        canonical_interaction = as_authorized_guild_interaction(MagicMock(), GUILD)
         canonical_interaction.type = discord.InteractionType.component
         canonical_interaction.response = MagicMock()
         canonical_interaction.response.is_done.return_value = False
@@ -588,7 +589,7 @@ class TestSelectRoleMenus(unittest.IsolatedAsyncioTestCase):
         member = MagicMock(id=999, roles=[], guild=guild, premium_since=None)
         member.add_roles = AsyncMock()
 
-        interaction = MagicMock()
+        interaction = as_authorized_guild_interaction(MagicMock(), GUILD)
         interaction.type = discord.InteractionType.component
         interaction.response = MagicMock()
         interaction.response.is_done.return_value = False
@@ -979,9 +980,10 @@ class TestSelectRoleMenus(unittest.IsolatedAsyncioTestCase):
             requester_id=self.user_id, booster_only=True, required_role_id=95002,
         )
         stranger = MagicMock(id=999000111, roles=[req_role], guild=guild, premium_since="2026-01-01T00:00:00+00:00")
-        inter_stranger = MagicMock(
-            guild=guild, user=stranger,
-            response=MagicMock(send_message=AsyncMock(), edit_message=AsyncMock()),
+        inter_stranger = as_authorized_guild_interaction(
+            MagicMock(guild=guild, user=stranger,
+                      response=MagicMock(send_message=AsyncMock(), edit_message=AsyncMock())),
+            GUILD,
         )
         member.add_roles.reset_mock()
         await view_bound.confirm.callback(inter_stranger)

@@ -177,6 +177,12 @@ class PrestigeConfirmView(discord.ui.View):
                 pass
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        # P0: this override bypasses the wrapped base View.interaction_check,
+        # so it re-runs the central gate first (user-install / DM / non-member
+        # contexts are rejected before any view logic).
+        from utils.security_gate import enforce_interaction
+        if not await enforce_interaction(interaction):
+            return False
         if interaction.user.id != self.user_id:
             await interaction.response.send_message(
                 "This confirmation belongs to someone else.", ephemeral=True)
@@ -2003,6 +2009,12 @@ class Shop(commands.Cog):
     @commands.Cog.listener()
     async def on_interaction(self, interaction: discord.Interaction):
         if interaction.type != discord.InteractionType.component:
+            return
+        # P0: purchase dispatch must never run for a user-installed component
+        # (e.g. a shop button on an old user-install message) — re-run the
+        # central gate before any custom-id handling or database work.
+        from utils.security_gate import enforce_interaction
+        if not await enforce_interaction(interaction):
             return
 
         data = interaction.data if isinstance(interaction.data, dict) else {}

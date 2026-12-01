@@ -128,7 +128,12 @@ def interaction_for(bot, guild, *, user_id=USER, guild_id=GUILD):
         response=SimpleNamespace(send_message=AsyncMock(), edit_message=AsyncMock()),
         client=bot, guild=guild, guild_id=guild_id, application_id=None,
         user=SimpleNamespace(id=user_id, name="member", display_name="member"),
-        message=object(), original_response=AsyncMock())
+        message=object(), original_response=AsyncMock(),
+        # P0 security-gate contract (utils.security_gate): Guild-Install
+        # interaction in an actual bot guild so the central gate lets the
+        # view checks under test run.
+        is_user_integration=lambda: False,
+        is_guild_integration=lambda: True)
 
 
 def labels(view):

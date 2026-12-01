@@ -130,6 +130,10 @@ class SixTabTests(unittest.IsolatedAsyncioTestCase):
         view = wallet.InventoryView(1, 2, wallet.TAB_ITEMS, [], None, None)
         interaction = SimpleNamespace(user=SimpleNamespace(id=3), guild_id=1,
                                       response=SimpleNamespace(send_message=AsyncMock()))
+        # P0: satisfy the security-gate contract so the wallet's own owner
+        # guard (not the install-context gate) is what this test exercises.
+        from utils.security_gate import as_authorized_guild_interaction
+        as_authorized_guild_interaction(interaction, 1)
         self.assertFalse(await view.interaction_check(interaction))
         interaction.response.send_message.assert_awaited_once()
         view.stop()

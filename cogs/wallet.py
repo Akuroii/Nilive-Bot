@@ -362,6 +362,12 @@ class WalletBaseView(discord.ui.View):
         self.message: discord.Message | None = None
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        # P0: this override bypasses the wrapped base View.interaction_check,
+        # so it re-runs the central gate first (user-install / DM / non-member
+        # contexts are rejected before any view logic).
+        from utils.security_gate import enforce_interaction
+        if not await enforce_interaction(interaction):
+            return False
         if (interaction.user.id != self.user_id or
                 getattr(interaction, "guild_id", self.guild_id) != self.guild_id):
             await interaction.response.send_message(

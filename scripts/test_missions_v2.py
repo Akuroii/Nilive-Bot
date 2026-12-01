@@ -873,6 +873,17 @@ async def display_tests():
             self.user = type("U", (), {"id": user_id})()
             self.response = FakeResponse(edit_error)
             self.followup = followup if followup is not None else FakeFollowup()
+            # P0 security-gate contract (utils.security_gate): Guild-Install
+            # interaction in an actual bot guild so the central gate lets the
+            # panel checks under test run.
+            from types import SimpleNamespace
+            guild_stub = SimpleNamespace(
+                id=GUILD, unavailable=False,
+                roles=[SimpleNamespace(id=GUILD)], owner_id=0)
+            self.guild_id = GUILD
+            self.client = SimpleNamespace(get_guild=lambda gid, _g=guild_stub: _g)
+            self.is_user_integration = lambda: False
+            self.is_guild_integration = lambda: True
 
     view = cog.MissionsView(bot, D, USER)
     inter = FakeInteraction(USER)

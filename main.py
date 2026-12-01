@@ -107,10 +107,49 @@ class NeroCommandTree(discord.app_commands.CommandTree):
     passing it to `commands.Bot(tree_cls=...)`. All gating logic
     below (per-guild enable/disable, owner-only, role/channel
     restrictions, cooldowns) is unchanged from the old function.
+
+    P0 SECURITY (User-Install incident): `__init__` pins the *synced*
+    command payload to Guild-Install + guild-context only
+    (`contexts=[guild]`, `integration_types=[guild_install]`), and
+    `interaction_check` now runs utils.security_gate.enforce_interaction
+    FIRST — before any command resolution, database read, or callback —
+    so a user-installed invocation, a DM, or a guild where the bot is not
+    an actual member is rejected unconditionally.
     """
 
+    def __init__(self, client):
+        # Safe application-command defaults for every command synced by this
+        # tree (Command.to_dict merges these with per-command values; no
+        # command in this repository sets an override — asserted by
+        # tests/test_install_context_payloads.py).  Without these the payload
+        # serializes contexts/integration_types as null, which Discord treats
+        # as "all contexts, both install types".
+        super().__init__(
+            client,
+            allowed_contexts=discord.app_commands.AppCommandContext(
+                guild=True, dm_channel=False, private_channel=False,
+            ),
+            allowed_installs=discord.app_commands.AppInstallationType(
+                guild=True, user=False,
+            ),
+        )
+
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.guild is None or interaction.command is None:
+        # P0 CENTRAL AUTHORIZATION GATE: install context, real bot membership
+        # and the configured guild policy are verified here — before command
+        # lookup, before load_toggle_row()/any database read, before the
+        # command callback. Rejections are audit-logged and answered with a
+        # generic ephemeral denial by the gate itself. Nothing below may run
+        # for a rejected interaction.
+        from utils.security_gate import enforce_interaction
+
+        if not await enforce_interaction(interaction):
+            return False
+
+        # From here on the interaction is a verified Guild-Install invocation
+        # inside an actual, approved bot guild. The remaining early return is
+        # only for commands the tree cannot resolve (no toggle row to apply).
+        if interaction.command is None:
             return True
 
         cmd_name = interaction.command.qualified_name
@@ -154,6 +193,13 @@ class NeroCommandTree(discord.app_commands.CommandTree):
 bot = commands.Bot(command_prefix="!", intents=intents, tree_cls=NeroCommandTree,
                    case_insensitive=True, owner_ids=set(TRUSTED_DISCORD_IDS))
 bot.gateway_coordinator = GuildLifecycleCoordinator(bot)
+
+# P0: gate every component/modal/dynamic-item callback through
+# utils.security_gate before any view logic runs (buttons, selects, modals,
+# persistent views, dynamically constructed plain views — see
+# utils/security_gate.install_ui_gates). Idempotent.
+from utils.security_gate import install_ui_gates
+install_ui_gates()
 
 _status_index = 0
 
