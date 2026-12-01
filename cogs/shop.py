@@ -104,9 +104,12 @@ async def process_purchase(interaction: discord.Interaction,
 async def _complete_prestige_purchase(interaction: discord.Interaction, *,
                                       guild_id: int, user_id: int, item_id: int,
                                       item_name: str, tier: int, price: int):
-    """Runs the confirmed I-V purchase and answers the Confirm-button click."""
+    """Runs the confirmed I-V purchase and answers the Confirm-button click.
+    Prestige purchase is manual-equip only: it never grants Discord role automatically.
+    Member must equip via /inventory Prestige tab.
+    """
     from utils.prestige import (
-        purchase_prestige, PrestigeError, tier_label, sync_prestige_roles,
+        purchase_prestige, PrestigeError, tier_label,
     )
     try:
         result = await purchase_prestige(
@@ -117,16 +120,6 @@ async def _complete_prestige_purchase(interaction: discord.Interaction, *,
     except PrestigeError as e:
         await interaction.response.edit_message(content=str(e), embed=None, view=None)
         return
-
-    # Sync the cosmetic roles to the member's TRUE effective tier
-    # (sync_prestige_roles computes it from permanent + booster status), so an
-    # active Booster keeps wearing their tier-VI role even after buying a
-    # permanent tier. Roles are representation only.
-    try:
-        await sync_prestige_roles(
-            interaction.client, interaction.guild, interaction.user)
-    except Exception as e:
-        print(f"[SHOP] Prestige role sync failed: {e}")
 
     cur = await get_currency_config(guild_id)
     cc = cur["coins"]
@@ -149,7 +142,7 @@ async def _complete_prestige_purchase(interaction: discord.Interaction, *,
 
 
 class PrestigeConfirmView(discord.ui.View):
-    """Confirm/Cancel for Prestige I-V. Only the buyer can press it."""
+    """Confirm/Cancel for Prestige I-V. Only the buyer can press it. VI never uses this view."""
 
     def __init__(self, user_id: int, guild_id: int, item_id: int,
                  item_name: str, tier: int, price: int):
@@ -158,11 +151,27 @@ class PrestigeConfirmView(discord.ui.View):
         self.item_id, self.item_name = item_id, item_name
         self.tier, self.price = tier, price
         self._used = False
+        self.message: discord.Message | None = None
+
+    async def on_timeout(self):
+        # Disable both buttons on expiry so stale confirm can't be clicked
+        for child in self.children:
+            child.disabled = True
+        # Try to edit the original ephemeral message if still available
+        if self.message:
+            try:
+                await self.message.edit(view=self)
+            except Exception:
+                pass
+        # Also attempt to edit via interaction? view is tied to original response, fallback is no-op
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.user_id:
             await interaction.response.send_message(
                 "This confirmation belongs to someone else.", ephemeral=True)
+            return False
+        if self._used:
+            await interaction.response.send_message("Already processed.", ephemeral=True)
             return False
         return True
 
@@ -173,18 +182,45 @@ class PrestigeConfirmView(discord.ui.View):
                 "Already processed.", ephemeral=True)
             return
         self._used = True
+        # Disable both buttons immediately to guard double-click race
+        for child in self.children:
+            child.disabled = True
+        try:
+            await interaction.response.defer()
+        except Exception:
+            pass
         self.stop()
-        await _complete_prestige_purchase(
-            interaction, guild_id=self.guild_id, user_id=self.user_id,
-            item_id=self.item_id, item_name=self.item_name,
-            tier=self.tier, price=self.price)
+        # Use edit_message after defer if needed, but _complete handles response edit
+        # We need to handle both deferred and not: try edit via followup
+        try:
+            await _complete_prestige_purchase(
+                interaction, guild_id=self.guild_id, user_id=self.user_id,
+                item_id=self.item_id, item_name=self.item_name,
+                tier=self.tier, price=self.price)
+        except Exception as e:
+            print(f"[SHOP] Prestige confirm failed: {e}")
+            try:
+                await interaction.followup.send(str(e), ephemeral=True)
+            except Exception:
+                pass
 
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
     async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if self._used:
+            await interaction.response.send_message("Already processed.", ephemeral=True)
+            return
         self._used = True
+        for child in self.children:
+            child.disabled = True
         self.stop()
-        await interaction.response.edit_message(
-            content="Purchase cancelled. Nothing was changed.", embed=None, view=None)
+        try:
+            await interaction.response.edit_message(
+                content="Purchase cancelled. Nothing was changed.", embed=None, view=None)
+        except Exception:
+            try:
+                await interaction.followup.send("Purchase cancelled.", ephemeral=True)
+            except Exception:
+                pass
 
 
 async def _check_role_purchase_block(interaction: discord.Interaction,
@@ -545,11 +581,11 @@ async def _process_purchase(interaction: discord.Interaction,
                 (guild_id, user_id))).fetchone()
         balance = int(row[0]) if row and row[0] else 0
         warning = discord.Embed(
-            title=f"⚠️ Confirm Prestige {tier_label(int(prestige_tier))}",
+            title=f"<a:warning:1576409585596760177> Confirm Prestige {tier_label(int(prestige_tier))}",
             description=(
                 f"Buying **Prestige {tier_label(int(prestige_tier))}** will reset your "
                 f"{cc['emoji']} **{cc['name']}** to **0**.\n"
-                f"You currently have **{balance:,}** {cc['name']}."),
+                f"You currently have **{balance:,}** {cc['emoji']} **{cc['name']}**."),
             color=0xE67E22)
         warning.add_field(
             name="Not affected",
@@ -557,9 +593,13 @@ async def _process_purchase(interaction: discord.Interaction,
                    f"{cur['diamonds']['name']}, Streak and daily claims stay as they are."),
             inline=False)
         warning.set_footer(text="This cannot be undone. Confirm within 60 seconds.")
+        view = PrestigeConfirmView(user_id, guild_id, iid, name, int(prestige_tier), price)
         await interaction.response.send_message(
-            embed=warning, ephemeral=True,
-            view=PrestigeConfirmView(user_id, guild_id, iid, name, int(prestige_tier), price))
+            embed=warning, ephemeral=True, view=view)
+        try:
+            view.message = await interaction.original_response()
+        except Exception:
+            pass
         return
 
     async with aiosqlite.connect(DB_PATH) as db:
