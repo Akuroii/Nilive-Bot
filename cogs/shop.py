@@ -3,6 +3,7 @@ from discord.ext import commands, tasks
 from discord import app_commands
 import aiosqlite
 import json
+import logging
 from datetime import datetime, timezone
 from database import DB_PATH
 from utils.formatters import snapshot_user, now_iso
@@ -121,24 +122,38 @@ async def _complete_prestige_purchase(interaction: discord.Interaction, *,
         await interaction.edit_original_response(content=str(e), embed=None, view=None)
         return
 
-    cur = await get_currency_config(guild_id)
-    cc = cur["coins"]
-    embed = discord.Embed(
-        title="⭐ Prestige Unlocked",
-        description=(
-            f"{interaction.user.mention} is now **Prestige "
-            f"{tier_label(result['new_tier'])}**."),
-        color=0xFFD700)
-    embed.add_field(
-        name=f"{cc['name']} reset",
-        value=f"Your {cc['emoji']} **{cc['name']}** were reset to **0**.",
-        inline=False)
-    embed.add_field(
-        name=f"Level / XP / {cur['diamonds']['name']}",
-        value=(f"**Untouched** — your level, XP and "
-               f"{cur['diamonds']['emoji']} {cur['diamonds']['name']} are safe."),
-        inline=False)
-    await interaction.edit_original_response(content=None, embed=embed, view=None)
+    # purchase_prestige has returned: the economic transaction is committed.
+    # Receipt failures must never escape into the pre-commit failure handler.
+    try:
+        cur = await get_currency_config(guild_id)
+        cc = cur["coins"]
+        embed = discord.Embed(
+            title="⭐ Prestige Unlocked",
+            description=(
+                f"{interaction.user.mention} is now **Prestige "
+                f"{tier_label(result['new_tier'])}**."),
+            color=0xFFD700)
+        embed.add_field(
+            name=f"{cc['name']} reset",
+            value=f"Your {cc['emoji']} **{cc['name']}** were reset to **0**.",
+            inline=False)
+        embed.add_field(
+            name=f"Level / XP / {cur['diamonds']['name']}",
+            value=(f"**Untouched** — your level, XP and "
+                   f"{cur['diamonds']['emoji']} {cur['diamonds']['name']} are safe."),
+            inline=False)
+        await interaction.edit_original_response(content=None, embed=embed, view=None)
+    except Exception:
+        logging.getLogger(__name__).exception("Committed Prestige purchase receipt failed")
+        recovery = "Purchase completed. Check /inventory."
+        try:
+            await interaction.edit_original_response(content=recovery, embed=None, view=None)
+        except Exception:
+            logging.getLogger(__name__).exception("Prestige recovery receipt edit failed")
+            try:
+                await interaction.followup.send(recovery, ephemeral=True)
+            except Exception:
+                logging.getLogger(__name__).exception("Committed Prestige receipt delivery unavailable")
 
 
 class PrestigeConfirmView(discord.ui.View):
@@ -205,10 +220,12 @@ class PrestigeConfirmView(discord.ui.View):
                 interaction, guild_id=self.guild_id, user_id=self.user_id,
                 item_id=self.item_id, item_name=self.item_name,
                 tier=self.tier, price=self.price)
-        except Exception as e:
-            print(f"[SHOP] Prestige confirm failed: {e}")
+        except Exception:
+            logging.getLogger(__name__).exception("Prestige confirmation could not be completed")
             try:
-                await interaction.followup.send(str(e), ephemeral=True)
+                await interaction.followup.send(
+                    "Purchase could not be confirmed. Check /inventory before trying again.",
+                    ephemeral=True)
             except Exception:
                 pass
 
