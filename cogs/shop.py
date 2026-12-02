@@ -118,7 +118,7 @@ async def _complete_prestige_purchase(interaction: discord.Interaction, *,
             display_name=interaction.user.display_name,
         )
     except PrestigeError as e:
-        await interaction.response.edit_message(content=str(e), embed=None, view=None)
+        await interaction.edit_original_response(content=str(e), embed=None, view=None)
         return
 
     cur = await get_currency_config(guild_id)
@@ -138,7 +138,7 @@ async def _complete_prestige_purchase(interaction: discord.Interaction, *,
         value=(f"**Untouched** — your level, XP and "
                f"{cur['diamonds']['emoji']} {cur['diamonds']['name']} are safe."),
         inline=False)
-    await interaction.response.edit_message(content=None, embed=embed, view=None)
+    await interaction.edit_original_response(content=None, embed=embed, view=None)
 
 
 class PrestigeConfirmView(discord.ui.View):
@@ -196,13 +196,10 @@ class PrestigeConfirmView(discord.ui.View):
         # Disable both buttons immediately to guard double-click race
         for child in self.children:
             child.disabled = True
-        try:
-            await interaction.response.defer()
-        except Exception:
-            pass
+        # Do not purchase if acknowledging the click fails. Once deferred,
+        # discord.py 2.7.1 requires edit_original_response, not a second response.
+        await interaction.response.defer()
         self.stop()
-        # Use edit_message after defer if needed, but _complete handles response edit
-        # We need to handle both deferred and not: try edit via followup
         try:
             await _complete_prestige_purchase(
                 interaction, guild_id=self.guild_id, user_id=self.user_id,

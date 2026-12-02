@@ -357,63 +357,34 @@ async def _reconcile_vi_activation(db, guild_id, user_id, member, *, observed_at
 
 
 async def expire_vi_activation(guild_id, user_id, *, before):
-    """Confirmed guild departure: revoke only activations predating the event.
-    Also removes owned VI inventory item (equipped state irrelevant) so departure cleans both.
+    """Revoke departed-session VI state, never a newer activation/ownership.
+
+    Reserve the SQLite writer before inspecting state so activation replacement
+    cannot interleave with inventory cleanup, including the orphan case.
     """
     async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("BEGIN IMMEDIATE")
         row = await (await db.execute(
             "SELECT activated_at FROM prestige_vi_activations WHERE guild_id=? AND user_id=?",
             (guild_id, user_id))).fetchone()
-        should_delete = False
         if row is not None:
             stamp = _utc_timestamp(row[0])
-            if stamp is None or stamp <= before:
-                await db.execute(
-                    "DELETE FROM prestige_vi_activations WHERE guild_id=? AND user_id=? AND activated_at IS ?",
-                    (guild_id, user_id, row[0]))
-                should_delete = True
-        # Also clean VI inventory if activation was removed or if orphan VI remains (full unboost)
-        # Use separate check: if no activation but VI inventory exists, treat as stale if before is recent? For departure, any VI inventory is stale.
-        # For this expire path (confirmed NotFound departure), any VI inventory is removed.
-        if should_delete:
-            # Remove VI inventory rows for this user
+            if stamp is not None and stamp > before:
+                return  # stale event: preserve BOTH the new activation and inventory
+            await db.execute(
+                "DELETE FROM prestige_vi_activations WHERE guild_id=? AND user_id=? AND activated_at IS ?",
+                (guild_id, user_id, row[0]))
+        rows = await (await db.execute(
+            "SELECT id,metadata FROM inventory_items WHERE guild_id=? AND user_id=? AND item_type=?",
+            (guild_id, user_id, PRESTIGE_ITEM_TYPE))).fetchall()
+        for rid, raw in rows:
             try:
-                vi_rows = await (await db.execute(
-                    "SELECT id, metadata FROM inventory_items WHERE guild_id=? AND user_id=? AND item_type=?",
-                    (guild_id, user_id, PRESTIGE_ITEM_TYPE))).fetchall()
-                for rid, meta_raw in vi_rows:
-                    try:
-                        meta = json.loads(meta_raw) if meta_raw else {}
-                        if int(meta.get("prestige_tier", 0)) == BOOSTER_TIER:
-                            await db.execute("DELETE FROM inventory_items WHERE id=?", (rid,))
-                    except Exception:
-                        continue
-                await db.commit()
-            except Exception as e:
-                print(f"[PRESTIGE] VI inventory cleanup on expire failed: {e}")
-                try:
-                    await db.commit()
-                except Exception:
-                    pass
-        else:
-            # If no activation row, still check for orphan VI inventory on departure (full unboost without activation record)
-            # For expire case (member not found), we consider any VI ownership stale.
-            try:
-                vi_rows2 = await (await db.execute(
-                    "SELECT id, metadata FROM inventory_items WHERE guild_id=? AND user_id=? AND item_type=?",
-                    (guild_id, user_id, PRESTIGE_ITEM_TYPE))).fetchall()
-                has_vi = any(int((json.loads(m) if m else {}).get("prestige_tier", 0)) == BOOSTER_TIER for _, m in vi_rows2)
-                if has_vi:
-                    for rid, meta_raw in vi_rows2:
-                        try:
-                            meta = json.loads(meta_raw) if meta_raw else {}
-                            if int(meta.get("prestige_tier", 0)) == BOOSTER_TIER:
-                                await db.execute("DELETE FROM inventory_items WHERE id=?", (rid,))
-                        except Exception:
-                            continue
-                    await db.commit()
-            except Exception:
-                pass
+                tier = int((json.loads(raw) if raw else {}).get("prestige_tier", 0))
+            except (ValueError, TypeError, AttributeError):
+                continue
+            if tier == BOOSTER_TIER:
+                await db.execute("DELETE FROM inventory_items WHERE id=?", (rid,))
+        await db.commit()
 
 
 async def get_effective_prestige(guild_id: int, user_id: int,
@@ -1138,12 +1109,18 @@ async def handle_vi_full_unboost(bot, guild, member) -> dict:
                     continue
             has_vi_ownership = bool(vi_ids)
             has_vi_activation = row is not None
-            if not has_vi_ownership and not has_vi_activation:
-                return {"removed": False, "error": None}
             # Determine role to remove if present
             roles = await get_prestige_roles(guild_id)
             role_id = next((r["role_id"] for r in roles if int(r["tier"]) == BOOSTER_TIER), None)
             role_obj = guild.get_role(int(role_id)) if role_id else None
+            # Historical VI holders may predate both activation and inventory.
+            # A confirmed full unboost still retires their configured VI role.
+            has_vi_role = role_obj is not None and role_obj in (getattr(member, "roles", None) or ())
+            if not has_vi_ownership and not has_vi_activation and not has_vi_role:
+                return {"removed": False, "error": None}
+            duplicate = _detect_duplicate_prestige_roles(roles)
+            if duplicate:
+                return {"removed": False, "error": duplicate, "preserved": True}
             # Check entitlement before removing (preserve other-system roles)
             should_remove_role = False
             if role_obj is not None:

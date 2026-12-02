@@ -439,9 +439,12 @@ class TradeView(discord.ui.View):
     @discord.ui.button(label="Offer Item", emoji="🎁", style=discord.ButtonStyle.secondary)
     async def offer_item(self, interaction: discord.Interaction, button: discord.ui.Button):
         items = await get_inventory(self.session.guild_id, interaction.user.id, include_empty=False)
+        # Prestige is personal progression, never transferable (even unequipped).
+        # Settlement independently enforces this for stale pickers/manual offers.
+        items = [item for item in items if item.get("item_type") != "prestige"]
         if not items:
             await interaction.response.send_message(
-                "You don't have any items to offer.", ephemeral=True)
+                "You don't have any tradeable items to offer.", ephemeral=True)
             return
         if len(items) > 25:
             # Select is capped at 25 options — fall back to manual
