@@ -174,6 +174,8 @@ async def _trade_item_conflict(db, guild_id: int, sender: int, receiver: int,
         origin = await cursor.fetchone()
         if not origin:
             return f"{name} is no longer available."
+        if origin[1] == "prestige":
+            return f"Prestige ownership ({name}) cannot be traded."
         if origin[1] == "temp_role":
             return f"Timed ownership ({name}) cannot be traded."
         cursor = await db.execute(

@@ -94,18 +94,29 @@ class FakeBot:
 class FakeResponse:
     def __init__(self):
         self.sent, self.edited = [], []
+        self.deferred = False
 
     async def send_message(self, content=None, **kw):
         self.sent.append({"content": content, **kw})
 
     async def edit_message(self, **kw):
+        if self.deferred:
+            raise AssertionError("Interaction already acknowledged")
         self.edited.append(kw)
+
+    async def defer(self):
+        self.deferred = True
 
 
 class FakeInteraction:
     def __init__(self, guild, member, bot):
         self.guild, self.user, self.client = guild, member, bot
         self.response = FakeResponse()
+        self.original_edits = []
+
+    async def edit_original_response(self, **kw):
+        assert self.response.deferred
+        self.original_edits.append(kw)
 
 
 def text_of(call):
@@ -253,7 +264,7 @@ class PrestigePhase(unittest.IsolatedAsyncioTestCase):
         click = FakeInteraction(g1, m1, bot)
         with contextlib.redirect_stdout(io.StringIO()):
             await view.confirm.callback(click)
-        done = text_of(click.response.edited[0])
+        done = text_of(click.original_edits[0])
         self.assertIn("Prestige II", done)
         eco, lvl, dc = await self.snapshot(G1)
         self.assertEqual((eco, lvl[2], dc), ((0, 7), 2, ("2026-11-17", 4)))
@@ -269,7 +280,7 @@ class PrestigePhase(unittest.IsolatedAsyncioTestCase):
         await shop._process_purchase(it2, item2)
         click2 = FakeInteraction(g2, m2, bot)
         await it2.response.sent[0]["view"].confirm.callback(click2)
-        self.assertIn("225", click2.response.edited[0]["content"])
+        self.assertIn("225", click2.original_edits[0]["content"])
         self.assertEqual(await self.snapshot(G2), ((100, 7), (500, 3, 1), ("2026-11-17", 4)))
 
     async def test_free_tier_one_through_shop_still_confirms_reset(self):

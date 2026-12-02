@@ -37,6 +37,7 @@ Currency naming: internally the project uses ``balance`` (coins) and
 via cogs/shop + cogs/economy. This module never hardcodes a display name.
 """
 import json
+import logging
 import aiosqlite
 from datetime import datetime, timezone
 from database import DB_PATH
@@ -357,63 +358,34 @@ async def _reconcile_vi_activation(db, guild_id, user_id, member, *, observed_at
 
 
 async def expire_vi_activation(guild_id, user_id, *, before):
-    """Confirmed guild departure: revoke only activations predating the event.
-    Also removes owned VI inventory item (equipped state irrelevant) so departure cleans both.
+    """Revoke departed-session VI state, never a newer activation/ownership.
+
+    Reserve the SQLite writer before inspecting state so activation replacement
+    cannot interleave with inventory cleanup, including the orphan case.
     """
     async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("BEGIN IMMEDIATE")
         row = await (await db.execute(
             "SELECT activated_at FROM prestige_vi_activations WHERE guild_id=? AND user_id=?",
             (guild_id, user_id))).fetchone()
-        should_delete = False
         if row is not None:
             stamp = _utc_timestamp(row[0])
-            if stamp is None or stamp <= before:
-                await db.execute(
-                    "DELETE FROM prestige_vi_activations WHERE guild_id=? AND user_id=? AND activated_at IS ?",
-                    (guild_id, user_id, row[0]))
-                should_delete = True
-        # Also clean VI inventory if activation was removed or if orphan VI remains (full unboost)
-        # Use separate check: if no activation but VI inventory exists, treat as stale if before is recent? For departure, any VI inventory is stale.
-        # For this expire path (confirmed NotFound departure), any VI inventory is removed.
-        if should_delete:
-            # Remove VI inventory rows for this user
+            if stamp is not None and stamp > before:
+                return  # stale event: preserve BOTH the new activation and inventory
+            await db.execute(
+                "DELETE FROM prestige_vi_activations WHERE guild_id=? AND user_id=? AND activated_at IS ?",
+                (guild_id, user_id, row[0]))
+        rows = await (await db.execute(
+            "SELECT id,metadata FROM inventory_items WHERE guild_id=? AND user_id=? AND item_type=?",
+            (guild_id, user_id, PRESTIGE_ITEM_TYPE))).fetchall()
+        for rid, raw in rows:
             try:
-                vi_rows = await (await db.execute(
-                    "SELECT id, metadata FROM inventory_items WHERE guild_id=? AND user_id=? AND item_type=?",
-                    (guild_id, user_id, PRESTIGE_ITEM_TYPE))).fetchall()
-                for rid, meta_raw in vi_rows:
-                    try:
-                        meta = json.loads(meta_raw) if meta_raw else {}
-                        if int(meta.get("prestige_tier", 0)) == BOOSTER_TIER:
-                            await db.execute("DELETE FROM inventory_items WHERE id=?", (rid,))
-                    except Exception:
-                        continue
-                await db.commit()
-            except Exception as e:
-                print(f"[PRESTIGE] VI inventory cleanup on expire failed: {e}")
-                try:
-                    await db.commit()
-                except Exception:
-                    pass
-        else:
-            # If no activation row, still check for orphan VI inventory on departure (full unboost without activation record)
-            # For expire case (member not found), we consider any VI ownership stale.
-            try:
-                vi_rows2 = await (await db.execute(
-                    "SELECT id, metadata FROM inventory_items WHERE guild_id=? AND user_id=? AND item_type=?",
-                    (guild_id, user_id, PRESTIGE_ITEM_TYPE))).fetchall()
-                has_vi = any(int((json.loads(m) if m else {}).get("prestige_tier", 0)) == BOOSTER_TIER for _, m in vi_rows2)
-                if has_vi:
-                    for rid, meta_raw in vi_rows2:
-                        try:
-                            meta = json.loads(meta_raw) if meta_raw else {}
-                            if int(meta.get("prestige_tier", 0)) == BOOSTER_TIER:
-                                await db.execute("DELETE FROM inventory_items WHERE id=?", (rid,))
-                        except Exception:
-                            continue
-                    await db.commit()
-            except Exception:
-                pass
+                tier = int((json.loads(raw) if raw else {}).get("prestige_tier", 0))
+            except (ValueError, TypeError, AttributeError):
+                continue
+            if tier == BOOSTER_TIER:
+                await db.execute("DELETE FROM inventory_items WHERE id=?", (rid,))
+        await db.commit()
 
 
 async def get_effective_prestige(guild_id: int, user_id: int,
@@ -687,84 +659,87 @@ async def activate_booster_prestige(guild_id: int, user_id: int,
     except ShopValidationError as exc:
         raise PrestigeError(str(exc)) from exc
 
-    # Resolve external Discord state before taking SQLite's write lock. A
-    # caller-supplied boolean never authorizes a purchase, even with no bot.
-    member = await _resolve_member(bot, guild_id, user_id)
-    async with aiosqlite.connect(DB_PATH) as db:
-        db.row_factory = aiosqlite.Row
-        try:
-            await db.execute("BEGIN IMMEDIATE")
-            listing = await (await db.execute(
-                "SELECT id,name,type,enabled,price,price_diamonds,prestige_tier "
-                "FROM shop_items WHERE id=? AND guild_id=?",
-                (item_id, guild_id),
-            )).fetchone()
-            if not listing or listing["enabled"] != 1:
-                raise PrestigeError("Shop item not found or disabled on this server.")
-            if listing["type"] != "prestige":
-                raise PrestigeError("This listing is not a Prestige item.")
-            item_name = text(listing["name"], "Shop item name", required=True)
-            min_coins, tier = prestige_terms(
-                listing["price"], listing["prestige_tier"], listing["price_diamonds"])
-            if tier != BOOSTER_TIER:
-                raise PrestigeError("This listing is not Prestige VI.")
-            guild = bot.get_guild(guild_id) if bot is not None else None
-            if guild is not None:
-                member = guild.get_member(user_id) or member
-            if not (member is not None and getattr(member, "id", None) == user_id
-                    and getattr(member, "premium_since", None)):
-                raise PrestigeError("Prestige VI is a Booster-only tier.")
+    # Shared lifecycle order: member slot -> Discord observation -> SQLite writer.
+    # Never acquire the slot while holding a write transaction.
+    from utils.equip_engine import slot_lock
+    async with slot_lock(guild_id, user_id):
+        # Resolve external Discord state before taking SQLite's write lock. A
+        # caller-supplied boolean never authorizes a purchase, even with no bot.
+        member = await _resolve_member(bot, guild_id, user_id)
+        async with aiosqlite.connect(DB_PATH) as db:
+            db.row_factory = aiosqlite.Row
+            try:
+                await db.execute("BEGIN IMMEDIATE")
+                listing = await (await db.execute(
+                    "SELECT id,name,type,enabled,price,price_diamonds,prestige_tier "
+                    "FROM shop_items WHERE id=? AND guild_id=?",
+                    (item_id, guild_id),
+                )).fetchone()
+                if not listing or listing["enabled"] != 1:
+                    raise PrestigeError("Shop item not found or disabled on this server.")
+                if listing["type"] != "prestige":
+                    raise PrestigeError("This listing is not a Prestige item.")
+                item_name = text(listing["name"], "Shop item name", required=True)
+                min_coins, tier = prestige_terms(
+                    listing["price"], listing["prestige_tier"], listing["price_diamonds"])
+                if tier != BOOSTER_TIER:
+                    raise PrestigeError("This listing is not Prestige VI.")
+                guild = bot.get_guild(guild_id) if bot is not None else None
+                if guild is not None:
+                    member = guild.get_member(user_id) or member
+                if not (member is not None and getattr(member, "id", None) == user_id
+                        and getattr(member, "premium_since", None)):
+                    raise PrestigeError("Prestige VI is a Booster-only tier.")
 
-            cfg = await (await db.execute(
-                "SELECT enabled FROM prestige_config WHERE guild_id=?", (guild_id,),
-            )).fetchone()
-            if cfg is not None and cfg[0] == 0:
-                raise PrestigeError("Prestige is not enabled on this server.")
-            started = _utc_timestamp(member.premium_since)
-            now = datetime.now(timezone.utc)
-            if started is None or started > now:
-                raise PrestigeError("Current Booster status could not be verified.")
-            if await _reconcile_vi_activation(db, guild_id, user_id, member):
-                raise PrestigeError("Prestige VI is already activated on your account.")
-            await db.execute(
-                "INSERT INTO prestige_vi_activations (guild_id,user_id,activated_at) VALUES (?,?,?)",
-                (guild_id, user_id, now.isoformat(timespec="microseconds")))
-            await db.execute(
-                "INSERT INTO purchase_history (guild_id,user_id,user_display_name,"
-                "item_id,item_name,price_paid,currency_paid) VALUES (?,?,?,?,?,?,'balance')",
-                (guild_id, user_id, display_name or "", item_id, item_name, 0))
-            # Atomic VI ownership: unequipped prestige VI item in same TX.
-            canonical_vi = PRESTIGE_CANONICAL_NAMES.get(BOOSTER_TIER, "Prestige VI")
-            vi_meta = json.dumps({"prestige_tier": BOOSTER_TIER, "equipped": False})
-            await db.execute(
-                """
-                INSERT INTO inventory_items
-                    (guild_id, user_id, item_name, item_type, quantity, metadata, source, updated_at)
-                VALUES (?, ?, ?, ?, 1, ?, 'shop', CURRENT_TIMESTAMP)
-                ON CONFLICT(guild_id, user_id, item_name) DO UPDATE SET
-                    quantity = 1,
-                    item_type = excluded.item_type,
-                    metadata = excluded.metadata,
-                    updated_at = CURRENT_TIMESTAMP
-                """,
-                (guild_id, user_id, canonical_vi, PRESTIGE_ITEM_TYPE, vi_meta),
-            )
-            await db.commit()
-        except BaseException as exc:
-            await db.rollback()
-            if isinstance(exc, PrestigeError):
-                raise
-            if isinstance(exc, ShopValidationError):
-                raise PrestigeError(str(exc)) from exc
-            if isinstance(exc, Exception):
-                import logging
-                logging.getLogger(__name__).exception("VI purchase rolled back")
-                raise PrestigeError("Purchase could not be completed. No coins were spent. Please try again.") from exc
-            raise  # cancellation must also roll back, but must not be swallowed
+                cfg = await (await db.execute(
+                    "SELECT enabled FROM prestige_config WHERE guild_id=?", (guild_id,),
+                )).fetchone()
+                if cfg is not None and cfg[0] == 0:
+                    raise PrestigeError("Prestige is not enabled on this server.")
+                started = _utc_timestamp(member.premium_since)
+                now = datetime.now(timezone.utc)
+                if started is None or started > now:
+                    raise PrestigeError("Current Booster status could not be verified.")
+                if await _reconcile_vi_activation(db, guild_id, user_id, member):
+                    raise PrestigeError("Prestige VI is already activated on your account.")
+                await db.execute(
+                    "INSERT INTO prestige_vi_activations (guild_id,user_id,activated_at) VALUES (?,?,?)",
+                    (guild_id, user_id, now.isoformat(timespec="microseconds")))
+                await db.execute(
+                    "INSERT INTO purchase_history (guild_id,user_id,user_display_name,"
+                    "item_id,item_name,price_paid,currency_paid) VALUES (?,?,?,?,?,?,'balance')",
+                    (guild_id, user_id, display_name or "", item_id, item_name, 0))
+                # Atomic VI ownership: unequipped prestige VI item in same TX.
+                canonical_vi = PRESTIGE_CANONICAL_NAMES.get(BOOSTER_TIER, "Prestige VI")
+                vi_meta = json.dumps({"prestige_tier": BOOSTER_TIER, "equipped": False})
+                await db.execute(
+                    """
+                    INSERT INTO inventory_items
+                        (guild_id, user_id, item_name, item_type, quantity, metadata, source, updated_at)
+                    VALUES (?, ?, ?, ?, 1, ?, 'shop', CURRENT_TIMESTAMP)
+                    ON CONFLICT(guild_id, user_id, item_name) DO UPDATE SET
+                        quantity = 1,
+                        item_type = excluded.item_type,
+                        metadata = excluded.metadata,
+                        updated_at = CURRENT_TIMESTAMP
+                    """,
+                    (guild_id, user_id, canonical_vi, PRESTIGE_ITEM_TYPE, vi_meta),
+                )
+                await db.commit()
+            except BaseException as exc:
+                await db.rollback()
+                if isinstance(exc, PrestigeError):
+                    raise
+                if isinstance(exc, ShopValidationError):
+                    raise PrestigeError(str(exc)) from exc
+                if isinstance(exc, Exception):
+                    import logging
+                    logging.getLogger(__name__).exception("VI purchase rolled back")
+                    raise PrestigeError("Purchase could not be completed. No coins were spent. Please try again.") from exc
+                raise  # cancellation must also roll back, but must not be swallowed
 
-    return {"success": True, "new_tier": BOOSTER_TIER,
-            "price_paid": 0, "item_name": item_name}
-
+        return {"success": True, "new_tier": BOOSTER_TIER,
+                "price_paid": 0, "item_name": item_name}
 
 # ── Cosmetic roles (representation only, never the source of truth) ──────
 
@@ -1091,113 +1066,155 @@ async def unequip_prestige(bot, guild, member, tier: int) -> dict:
 
 
 async def handle_vi_full_unboost(bot, guild, member) -> dict:
-    """Confirmed full unboost (premium_since is None) removes VI ownership+activation+role.
-
-    Preserves other-system roles via role_removal_blocked. Partial reduction (level 2->1) is no-op.
-    Reboost never auto-recreates. Live verification via fetch_member.
-    Returns {removed, error}.
-    """
+    """Retire confirmed ended-session VI; report unresolved role removal honestly."""
     if guild is None or member is None:
         return {"removed": False, "error": "missing context"}
-    guild_id = int(guild.id)
-    user_id = int(member.id)
-    # Fail-safe: require authoritative live fetch confirming premium_since is None.
-    # Transient fetch/API failures must NEVER be interpreted as full unboosting.
-    fresh = None
-    if hasattr(guild, "fetch_member"):
-        try:
-            fresh = await guild.fetch_member(user_id)
-        except Exception as exc:
-            print(f"[PRESTIGE VI] transient fetch failed for {user_id}: {exc} — preserving VI")
-            return {"removed": False, "error": "transient fetch failure, preserved", "preserved": True}
-    if fresh is None:
-        # No authoritative confirmation — preserve VI (event snapshot alone is not sufficient)
-        print(f"[PRESTIGE VI] could not authoritatively resolve member {user_id} — preserving VI")
-        return {"removed": False, "error": "could not resolve member, preserved", "preserved": True}
-    live_premium = getattr(fresh, "premium_since", None)
-    member = fresh
-    if live_premium is not None:
-        return {"removed": False, "error": None}  # partial or still boosting — no trigger
+    # Record the cleanup boundary before waiting; never retire a later activation.
+    observed_at = datetime.now(timezone.utc)
     from utils.equip_engine import slot_lock
+    async with slot_lock(guild.id, member.id):
+        return await _handle_vi_full_unboost_locked(bot, guild, member, observed_at=observed_at)
+
+
+async def _handle_vi_full_unboost_locked(bot, guild, member, *, observed_at) -> dict:
+    """Caller owns slot_lock, also used by activation, equip and role sync.
+
+    Discord awaits are outside SQLite transactions. Inspection and conditional
+    deletion use one short writer reservation, including revalidation of row IDs.
+    """
     from utils.timed_ownership import role_removal_blocked
     from utils.permissions import check_bot_role_position
-    async with slot_lock(guild_id, user_id):
-        # Delete activation (confirmed)
-        async with aiosqlite.connect(DB_PATH) as db:
-            # Check if activation exists
-            row = await (await db.execute("SELECT activated_at FROM prestige_vi_activations WHERE guild_id=? AND user_id=?", (guild_id, user_id))).fetchone()
-            # Delete ownership inventory row for VI
-            rows = await (await db.execute("SELECT id, metadata FROM inventory_items WHERE guild_id=? AND user_id=? AND item_type=?", (guild_id, user_id, PRESTIGE_ITEM_TYPE))).fetchall()
-            vi_ids = []
-            for rid, meta_raw in rows:
-                try:
-                    meta = json.loads(meta_raw) if meta_raw else {}
-                    if int(meta.get("prestige_tier", 0)) == BOOSTER_TIER:
-                        vi_ids.append(rid)
-                except Exception:
-                    continue
-            has_vi_ownership = bool(vi_ids)
-            has_vi_activation = row is not None
-            if not has_vi_ownership and not has_vi_activation:
-                return {"removed": False, "error": None}
-            # Determine role to remove if present
-            roles = await get_prestige_roles(guild_id)
-            role_id = next((r["role_id"] for r in roles if int(r["tier"]) == BOOSTER_TIER), None)
-            role_obj = guild.get_role(int(role_id)) if role_id else None
-            # Check entitlement before removing (preserve other-system roles)
-            should_remove_role = False
-            if role_obj is not None:
-                # Fetch verified member for presence check
-                fetch = getattr(guild, "fetch_member", None)
-                verified = None
-                if callable(fetch):
-                    try:
-                        verified = await fetch(user_id)
-                    except Exception:
-                        verified = None
-                live_member = verified if verified is not None else member
-                if role_obj in (getattr(live_member, "roles", None) or ()):
-                    # Is role still entitled via other non-prestige entitlement? role_removal_blocked checks other systems
-                    kept = await role_removal_blocked(guild_id, user_id, int(role_id), retiring="prestige:6", bot=bot, member=live_member)
-                    if not kept:
-                        should_remove_role = True
-                    else:
-                        should_remove_role = False
-                # else not present — still delete DB but no Discord call
-            # Now perform DB deletions in same transaction
-            await db.execute("BEGIN IMMEDIATE")
+    guild_id, user_id = int(guild.id), int(member.id)
+    log = logging.getLogger(__name__)
+
+    async def live_member():
+        try:
+            fresh = await guild.fetch_member(user_id)
+            if fresh is not None and fresh.id == user_id and hasattr(fresh, "premium_since"):
+                return fresh
+        except Exception:
+            log.exception("VI cleanup member verification failed: guild=%s user=%s", guild_id, user_id)
+        return None
+
+    def preserved():
+        return {"removed": False, "preserved": True, "error": None}
+
+    def partial(reason):
+        log.warning("VI state retired but role unresolved: guild=%s user=%s role=%s: %s",
+                    guild_id, user_id, role_id, reason)
+        # Existing Boost.on_ready scans configured VI role holders, even when
+        # activation/ownership is gone. Do not invent an ownership retry marker.
+        return {"removed": False, "partial": True, "state_removed": True,
+                "role_error": reason, "stale_roles": [int(role_id)] if role_id else [],
+                "retry": "configured VI role-holder reconciliation"}
+
+    # This observation MUST happen after acquiring the member slot.
+    member = await live_member()
+    if member is None or member.premium_since is not None:
+        return preserved()
+    roles = await get_prestige_roles(guild_id)
+    duplicate = _detect_duplicate_prestige_roles(roles)
+    if duplicate:
+        return {"removed": False, "error": duplicate, "preserved": True}
+    role_id = next((r["role_id"] for r in roles if int(r["tier"]) == BOOSTER_TIER), None)
+    role_obj = guild.get_role(int(role_id)) if role_id else None
+    # Duplicate mappings were rejected above: no other Prestige tier can own
+    # this VI role. Exclude the Prestige family so the entitlement reader does
+    # not call get_effective_prestige and mutate activation before our guarded TX.
+    kept = None
+    if role_obj is not None and role_obj in (getattr(member, "roles", None) or ()):
+        kept = await role_removal_blocked(guild_id, user_id, int(role_id),
+                                          retiring="prestige", bot=bot, member=member)
+    # Entitlement checks may await external services. Revalidate before deletion,
+    # never falling back to a pre-lock or failed-fetch snapshot.
+    member = await live_member()
+    if member is None or member.premium_since is not None:
+        return preserved()
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        # Acquiring SQLite's writer can itself wait. A gateway reboost observed
+        # during that wait is a veto even before a replacement activation exists.
+        cached = guild.get_member(user_id)
+        if cached is not None and getattr(cached, "premium_since", None) is not None:
+            return preserved()
+        row = await (await db.execute(
+            "SELECT activated_at FROM prestige_vi_activations WHERE guild_id=? AND user_id=?",
+            (guild_id, user_id))).fetchone()
+        if row is not None:
+            stamp = _utc_timestamp(row[0])
+            if stamp is not None and stamp > observed_at:
+                return preserved()
+        rows = await (await db.execute(
+            "SELECT id,metadata,updated_at FROM inventory_items "
+            "WHERE guild_id=? AND user_id=? AND item_type=?",
+            (guild_id, user_id, PRESTIGE_ITEM_TYPE))).fetchall()
+        vi_rows = []
+        for rid, raw, updated in rows:
             try:
-                if has_vi_activation:
-                    await db.execute("DELETE FROM prestige_vi_activations WHERE guild_id=? AND user_id=?", (guild_id, user_id))
-                for rid in vi_ids:
-                    await db.execute("DELETE FROM inventory_items WHERE id=? AND guild_id=? AND user_id=?", (rid, guild_id, user_id))
-                await db.commit()
-            except Exception as e:
-                await db.execute("ROLLBACK")
-                return {"removed": False, "error": str(e)}
-        # Outside DB tx, attempt role removal if needed
-        if should_remove_role and role_obj is not None:
-            try:
-                # Re-resolve live member for removal actor
-                fetch = getattr(guild, "fetch_member", None)
-                verified2 = None
-                if callable(fetch):
-                    try:
-                        verified2 = await fetch(user_id)
-                    except Exception:
-                        verified2 = None
-                actor = verified2 if verified2 is not None and callable(getattr(verified2, "remove_roles", None)) else member
-                # Hierarchy check already implied? check again
-                can_rem, warn = check_bot_role_position(guild, role_obj)
-                if can_rem:
-                    await actor.remove_roles(role_obj, reason="Prestige VI expired — boost ended")
-                else:
-                    print(f"[PRESTIGE VI] Hierarchy blocks removal: {warn}")
-            except Exception as e:
-                print(f"[PRESTIGE VI] Failed to remove VI role on unboost: {e}")
-                # DB already deleted, role removal failure is non-fatal — log and return partial
-                return {"removed": True, "role_error": str(e)}
-        return {"removed": True}
+                tier = int(_parse_prestige_meta(raw).get("prestige_tier", 0))
+            except (AttributeError, TypeError, ValueError):
+                continue
+            if tier == BOOSTER_TIER:
+                # Also protect newer orphan ownership (e.g. backfilled state).
+                stamp = _utc_timestamp(updated)
+                if stamp is not None and stamp > observed_at:
+                    return preserved()
+                vi_rows.append((rid, raw, updated))
+        has_role = role_obj is not None and role_obj in (getattr(member, "roles", None) or ())
+        if row is None and not vi_rows and not has_role:
+            return {"removed": False, "error": None}
+        if row is not None:
+            cursor = await db.execute(
+                "DELETE FROM prestige_vi_activations WHERE guild_id=? AND user_id=? AND activated_at IS ?",
+                (guild_id, user_id, row[0]))
+            if cursor.rowcount != 1:
+                return preserved()
+        for rid, raw, updated in vi_rows:
+            # Revalidate the exact inventory identity under the writer lock, not
+            # just a cached item name or an ID obtained before Discord awaits.
+            await db.execute(
+                "DELETE FROM inventory_items WHERE id=? AND guild_id=? AND user_id=? "
+                "AND item_type=? AND metadata IS ? AND updated_at IS ?",
+                (rid, guild_id, user_id, PRESTIGE_ITEM_TYPE, raw, updated))
+        await db.commit()
+
+    if has_role and not kept:
+        actor = await live_member()
+        if actor is None:
+            return partial("member verification unavailable")
+        if actor.premium_since is not None:
+            return partial("member reboosted; role preserved")
+        # A different writer may have committed a new activation after cleanup.
+        if await has_vi_activation(guild_id, user_id):
+            return partial("new VI activation; role preserved")
+        if role_obj not in (getattr(actor, "roles", None) or ()):
+            return {"removed": True}
+        # Recheck independent entitlement immediately before the Discord mutation.
+        if await role_removal_blocked(guild_id, user_id, int(role_id),
+                                      retiring="prestige", bot=bot, member=actor):
+            return {"removed": True, "role_preserved": True}
+        # The entitlement check itself may have awaited Discord. Do not let a
+        # reboost during that await turn its earlier snapshot into removal authority.
+        actor = await live_member()
+        if actor is None or actor.premium_since is not None:
+            return partial("member changed or could not be verified; role preserved")
+        if await has_vi_activation(guild_id, user_id):
+            return partial("new VI activation; role preserved")
+        cached = guild.get_member(user_id)
+        if cached is not None and getattr(cached, "premium_since", None) is not None:
+            return partial("member reboosted; role preserved")
+        can_remove, warning = check_bot_role_position(guild, role_obj)
+        if not can_remove:
+            return partial(f"hierarchy blocks removal: {warning}")
+        try:
+            await actor.remove_roles(role_obj, reason="Prestige VI expired — boost ended")
+        except Exception:
+            log.exception("VI Discord role removal failed: guild=%s user=%s role=%s", guild_id, user_id, role_id)
+            return partial("Discord role removal failed")
+        verified = await live_member()
+        if verified is None or role_obj in (getattr(verified, "roles", None) or ()):
+            return partial("role removal could not be verified")
+    return {"removed": True, "role_preserved": bool(has_role and kept)}
 
 
 async def sync_prestige_roles(bot, guild, member, effective_tier=None) -> dict:
@@ -1222,16 +1239,15 @@ async def sync_prestige_roles(bot, guild, member, effective_tier=None) -> dict:
               f"(bot={bot is not None} guild={guild is not None} "
               f"member={member is not None})")
         return {"success": False, "error": "missing context", "desired_role_id": None, "preserved": True, "stale_roles": []}
+    observed_at = datetime.now(timezone.utc)
     from utils.equip_engine import slot_lock
     async with slot_lock(guild.id, member.id):
-        if effective_tier is None:
-            effective_tier = await get_effective_prestige(
-                guild.id, member.id, member=member)
-
+        # VI cleanup below makes its own live observation. A caller's effective
+        # tier or cached event snapshot must not reconcile away a new activation.
         # Inventory-mode detection: if any prestige inventory row exists, this guild/user
         # is on the new per-tier manual equip model (no auto-grant). Sync becomes
-        # VI-cleanup only: if VI inventory remains but effective !=6, it is stale (activation
-        # reconciled away) — remove VI inventory + VI role if not otherwise entitled.
+        # VI-cleanup only: a fresh full-unboost observation retires VI inventory
+        # and its role if not otherwise entitled; cached effective tier is not authority.
         # I–V are never auto-granted/removed here; equip/unequip via /inventory is the only path.
         try:
             prestige_rows = await _prestige_rows_for_user(guild.id, member.id)
@@ -1258,52 +1274,12 @@ async def sync_prestige_roles(bot, guild, member, effective_tier=None) -> dict:
         # confirmation that premium_since is None. Transient fetch/API failures
         # never delete. Partial boost changes (still premium_since set) preserve.
         vi_entries = [r for r in prestige_rows if _parse_prestige_meta(r[2]).get("prestige_tier") == BOOSTER_TIER and int(r[3] or 0) > 0]
-        if vi_entries and int(effective_tier) != BOOSTER_TIER:
-            fresh = None
-            try:
-                if hasattr(guild, "fetch_member"):
-                    fresh = await guild.fetch_member(member.id)
-            except Exception as exc:
-                print(f"[PRESTIGE] VI cleanup: transient fetch failed, preserving VI inventory for {member.id}: {exc}")
-                return {"success": True, "error": None, "desired_role_id": None, "preserved": True, "stale_roles": []}
-            if fresh is None:
-                print(f"[PRESTIGE] VI cleanup: could not authoritatively resolve member {member.id}, preserving VI")
-                return {"success": True, "error": None, "desired_role_id": None, "preserved": True, "stale_roles": []}
-            if getattr(fresh, "premium_since", None) is not None:
-                # Still boosting — not full unboost, preserve even though effective !=6
-                print(f"[PRESTIGE] VI cleanup: still boosting, preserving VI inventory for {member.id}")
-                return {"success": True, "error": None, "desired_role_id": None, "preserved": True, "stale_roles": []}
-            member = fresh
-            # Confirmed full unboost — proceed to delete VI inventory + activation + role
-            for rid, _, _, _ in vi_entries:
-                try:
-                    async with aiosqlite.connect(DB_PATH) as _db:
-                        await _db.execute("DELETE FROM inventory_items WHERE id=? AND guild_id=? AND user_id=?", (rid, guild.id, member.id))
-                        await _db.commit()
-                except Exception as _e:
-                    print(f"[PRESTIGE] Failed to clean stale VI inventory for {member.id}: {_e}")
-            # Also try to remove VI role if present and not otherwise entitled
-            try:
-                vi_role_id = next((r["role_id"] for r in roles_cfg_dup if int(r["tier"]) == BOOSTER_TIER), None)
-                if vi_role_id:
-                    from utils.timed_ownership import role_removal_blocked
-                    role_obj = guild.get_role(int(vi_role_id))
-                    if role_obj is not None and role_obj in (getattr(member, "roles", None) or ()):
-                        kept = await role_removal_blocked(guild.id, member.id, int(vi_role_id), retiring="prestige:6", bot=bot, member=member)
-                        if not kept:
-                            try:
-                                await member.remove_roles(role_obj, reason="Prestige VI expired")
-                            except Exception as _re:
-                                print(f"[PRESTIGE] Failed to remove stale VI role: {_re}")
-            except Exception as _e2:
-                print(f"[PRESTIGE] VI stale role cleanup failed: {_e2}")
-            # Activation table also cleaned via get_effective's reconcile, but ensure deleted
-            try:
-                async with aiosqlite.connect(DB_PATH) as _db2:
-                    await _db2.execute("DELETE FROM prestige_vi_activations WHERE guild_id=? AND user_id=?", (guild.id, member.id))
-                    await _db2.commit()
-            except Exception:
-                pass
-            return {"success": True, "error": None, "desired_role_id": None, "preserved": True, "stale_roles": []}
+        if vi_entries:
+            result = await _handle_vi_full_unboost_locked(
+                bot, guild, member, observed_at=observed_at)
+            stale = result.get("stale_roles", [])
+            return {"success": not bool(stale or result.get("error")),
+                    "error": result.get("error") or result.get("role_error"),
+                    "desired_role_id": None, "preserved": True, "stale_roles": stale}
         # No stale VI, no auto-grant for I–V in inventory mode — cosmetic-only
         return {"success": True, "error": None, "desired_role_id": None, "preserved": True, "stale_roles": []}
