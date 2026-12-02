@@ -128,15 +128,18 @@ class Boost(commands.Cog):
         return scan_result
 
     async def _reconcile_prestige(self, member):
-        from utils.prestige import sync_prestige_roles, get_effective_prestige, handle_vi_full_unboost
-        # Full unboost (premium_since -> None) removes VI ownership+activation+role atomically
+        from utils.prestige import sync_prestige_roles, handle_vi_full_unboost
+        # Core VI expiry is independent of optional boost/reaction/color roles.
         try:
             await handle_vi_full_unboost(self.bot, member.guild, member)
         except Exception as e:
             print(f"[BOOST] VI unboost handling failed: {e}")
-        # Core VI expiry is independent of optional boost/reaction/color roles.
-        effective = await get_effective_prestige(member.guild.id, member.id, member=member)
-        await sync_prestige_roles(self.bot, member.guild, member, effective_tier=effective)
+        # Sync performs its own locked, authoritative full-unboost check. It no
+        # longer consumes effective_tier. Do not call the cache-based getter here:
+        # it could undo the live verification above by deleting a valid activation
+        # using the original event snapshot / stale guild cache (REST does not
+        # update that cache). Failed live verification must also preserve state.
+        await sync_prestige_roles(self.bot, member.guild, member)
 
     @commands.Cog.listener()
     async def on_ready(self):

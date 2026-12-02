@@ -159,6 +159,8 @@ class FreeVITests(unittest.IsolatedAsyncioTestCase):
                          {(GUILD + 1, USER), (GUILD, USER + 1)})
 
     async def test_boost_listener_revokes_with_automation_disabled(self):
+        # Cleanup needs authoritative confirmation, not just the cached double.
+        self.person.guild.fetch_member = AsyncMock(return_value=self.person)
         for mode in ("missing", "disabled", "no_auto_remove"):
             with self.subTest(mode=mode):
                 execute("DELETE FROM boost_config")
@@ -176,6 +178,8 @@ class FreeVITests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await prestige.get_permanent_prestige(GUILD, USER), 3)
 
     async def test_reconnect_reconciles_expired_rows(self):
+        # The old cache-based getter masked this missing Discord double.
+        self.person.guild.fetch_member = AsyncMock(return_value=self.person)
         self.seed_activation()
         self.person.premium_since = None
         cog = Boost(self.bot)
