@@ -163,6 +163,22 @@ async def _move_items(db, guild_id: int, frm: int, to: int, items: dict[str, int
         """, (guild_id, to, name, item_type, qty, metadata, qty))
 
 
+def _is_prestige_record(item_type, metadata_raw) -> bool:
+    """M1 defense-in-depth: block trading a Prestige record even if it was
+    ever stored with a non-"prestige" item_type but a Prestige-shaped
+    metadata payload (legacy row, manual edit, or a future write-path bug).
+    The literal item_type check stays first since it's the normal case and
+    needs no parsing; this only adds a second, independent signal.
+    """
+    if item_type == "prestige":
+        return True
+    try:
+        meta = json.loads(metadata_raw) if metadata_raw else {}
+        return isinstance(meta, dict) and int(meta.get("prestige_tier", 0)) in range(1, 7)
+    except Exception:
+        return False
+
+
 async def _trade_item_conflict(db, guild_id: int, sender: int, receiver: int,
                                items: dict[str, int]) -> str | None:
     """Reject timed, equipped, or incompatible same-name inventory stacks."""
@@ -174,6 +190,8 @@ async def _trade_item_conflict(db, guild_id: int, sender: int, receiver: int,
         origin = await cursor.fetchone()
         if not origin:
             return f"{name} is no longer available."
+        if _is_prestige_record(origin[1], origin[2]):
+            return f"Prestige ownership ({name}) cannot be traded."
         if origin[1] == "temp_role":
             return f"Timed ownership ({name}) cannot be traded."
         cursor = await db.execute(

@@ -56,6 +56,40 @@ async def can_moderate(actor, target, guild_id: int) -> tuple[bool, str]:
     return check_hierarchy(actor, target)
 
 
+def _managed_role_reason(role) -> str:
+    """Describe which Discord-managed category `role` falls into.
+
+    `role.managed` only says Discord controls the role, not why — logs that
+    blame "an integration" send people chasing a third-party bot that may
+    not exist. `role.tags` (discord.py's RoleTags) names the actual source
+    when the installed version exposes it; this never guesses an owner it
+    cannot see in the tags.
+    """
+    tags = getattr(role, "tags", None)
+    name = getattr(role, "name", getattr(role, "id", "role"))
+    if tags is not None:
+        try:
+            if tags.is_premium_subscriber():
+                return (f"Role @{name} is Discord's Server Booster role and can "
+                        "never be assigned by a bot.")
+            if tags.is_bot_managed():
+                return (f"Role @{name} belongs to a bot/app "
+                        f"(bot_id={tags.bot_id}) and cannot be assigned by Nero.")
+            if tags.is_integration():
+                return (f"Role @{name} belongs to a server integration "
+                        f"(integration_id={tags.integration_id}) and cannot be "
+                        "assigned by Nero.")
+            if hasattr(tags, "is_guild_connection") and tags.is_guild_connection():
+                return (f"Role @{name} is a Linked Role managed by Discord's role "
+                        "connections and cannot be assigned by Nero.")
+            if getattr(tags, "subscription_listing_id", None):
+                return (f"Role @{name} is a paid role-subscription perk and cannot "
+                        "be assigned by Nero.")
+        except Exception:
+            pass  # Tags present but unreadable: fall through to the generic reason.
+    return f"Role @{name} is managed by Discord (no further detail available) and cannot be assigned."
+
+
 def check_bot_role_position(guild, role) -> tuple[bool, str]:
     """
     Validate whether Nero can assign or remove `role` in `guild`.
@@ -94,7 +128,7 @@ def check_bot_role_position(guild, role) -> tuple[bool, str]:
                     if hasattr(role, "is_default") and role.is_default():
                         return False, "⚠️ The @everyone role cannot be assigned."
                     if getattr(role, "managed", False):
-                        return False, f"⚠️ Role @{getattr(role, 'name', role.id)} is managed by an integration and cannot be assigned."
+                        return False, "⚠️ " + _managed_role_reason(role)
                     top_name = getattr(getattr(bot_member, "top_role", None), "name", "Nero's role")
                     return False, (
                         f"⚠️ Nero's role must be strictly above @{getattr(role, 'name', role.id)} to assign it. "
@@ -117,7 +151,7 @@ def check_bot_role_position(guild, role) -> tuple[bool, str]:
         return False, "⚠️ The @everyone role cannot be assigned."
 
     if getattr(role, "managed", False):
-        return False, f"⚠️ Role @{getattr(role, 'name', role_id)} is managed by an integration and cannot be assigned."
+        return False, "⚠️ " + _managed_role_reason(role)
 
     # Guild owner bypass
     if getattr(guild, "owner_id", None) and getattr(bot_member, "id", None) and guild.owner_id == bot_member.id:
@@ -178,6 +212,7 @@ PAGE_PERMISSIONS = {
     "shoppublisher":      LEVEL_OWNER,
 
     "reactionroles":      LEVEL_ADMIN,
+    "role_replacement":   LEVEL_ADMIN,
     "triggers":           LEVEL_ADMIN,
     "customcommands":     LEVEL_ADMIN,
 
