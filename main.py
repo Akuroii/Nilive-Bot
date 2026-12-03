@@ -179,18 +179,26 @@ class NeroCommandTree(discord.app_commands.CommandTree):
             return False
 
         return True
+# GUILD-INSTALL-ONLY: install the hooks BEFORE the client exists.
+#
+# `ConnectionState.__init__` captures a *bound* `dispatch` method when the
+# client is constructed (`Client._get_state`), and the gateway event loop calls
+# `state.dispatch` directly. A bound method keeps the `__func__` it was created
+# with, so patching the class afterwards does NOT reach an existing client — and
+# `commands.Bot` overrides `dispatch`, so `Client` alone is the wrong class for
+# this bot anyway. Installing here means the connection is built from an
+# already-gated class. `boot_guards` also calls `guard_client(bot)` immediately
+# after construction, so the property holds even if this ordering is ever
+# rearranged.
+from utils.security_gate import boot_guards
+boot_guards()
+
 # owner_ids makes bot.is_owner() follow OWNER_ID + DEV_ID (the same trust set the dashboard
 # uses) instead of whoever owns the application in the Discord Developer Portal.
 bot = commands.Bot(command_prefix="!", intents=intents, tree_cls=NeroCommandTree,
                    case_insensitive=True, owner_ids=set(TRUSTED_DISCORD_IDS))
+boot_guards(bot)
 bot.gateway_coordinator = GuildLifecycleCoordinator(bot)
-
-# GUILD-INSTALL-ONLY: gate the interaction paths the tree check cannot see —
-# autocomplete (which the tree dispatches before running any check), component
-# interactions and modal submissions. Installed before the client logs in so no
-# dispatch can slip through an unguarded window. Idempotent.
-from utils.security_gate import install_interaction_guards
-install_interaction_guards()
 
 _status_index = 0
 

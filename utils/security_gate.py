@@ -254,7 +254,22 @@ def log_rejection(interaction: Any, reason: str) -> None:
 
 
 async def _send_denial(interaction: Any) -> None:
-    """Best-effort ephemeral denial. A failure here never allows execution."""
+    """Best-effort ephemeral denial. A failure here never allows execution.
+
+    Two rules this function has to honour, both of which cost a real user
+    feedback when they are broken:
+
+    * **At most one reply.** Discord acknowledges an interaction exactly once,
+      so a second `send_message` fails with "already acknowledged" and the user
+      sees the generic "This interaction failed" instead of the explanation.
+      `is_done()` is the authoritative check, and it is re-read immediately
+      before sending rather than trusted from earlier in the call chain; any
+      accidental duplicate is caught and swallowed.
+
+    * **No reply where Discord forbids one.** Autocomplete (type 4) has no
+      message response at all — attempting one is an API error, not a denial —
+      so it is filtered out by type here rather than relying on callers.
+    """
     if _raw_type(interaction) not in _RESPONDABLE_TYPES:
         return  # autocomplete (4) and unknown types get no message
     response = getattr(interaction, "response", None)
@@ -268,12 +283,24 @@ async def _send_denial(interaction: Any) -> None:
         has_guild = isinstance(guild_id, int) and not isinstance(guild_id, bool) and guild_id > 0
         await response.send_message(DENIAL_GUILD if has_guild else DENIAL_DM, ephemeral=True)
     except Exception:
+        # Covers a lost race (someone answered between is_done() and send) and
+        # any transport failure. Never re-raised: a denial must not be able to
+        # turn into a crash on the rejection path.
         pass
 
 
 # Verdict memo, so one interaction travelling through several hooks is
 # evaluated once and produces one audit line / one reply.
 _verdicts: dict = {}
+
+# Interactions whose denial has already been attempted, so the reply is sent
+# exactly once no matter how many hooks see the interaction. This is tracked
+# separately from `_verdicts` on purpose: the verdict memo is a *cache*, and a
+# cached rejection must never be able to skip the denial. Before this existed,
+# the dispatch hook cached `False` first and every later hook returned early
+# without ever telling the user why — a blocked button click just showed the
+# generic "This interaction failed".
+_denied: "set[int]" = set()
 
 
 def _interaction_key(interaction: Any) -> Optional[int]:
@@ -282,13 +309,20 @@ def _interaction_key(interaction: Any) -> Optional[int]:
 
 
 def reset_verdict_cache() -> None:
-    """Clear the per-interaction verdict memo.
+    """Clear the per-interaction verdict memo and the denied-id set.
 
     Production never needs this — Discord interaction ids are globally unique,
     which is what makes the memo safe — but tests reuse ids and need a clean
     slate between cases.
     """
     _verdicts.clear()
+    _denied.clear()
+
+
+def denied_already(interaction: Any) -> bool:
+    """True when this interaction has already been answered with a denial."""
+    key = _interaction_key(interaction)
+    return key is not None and key in _denied
 
 
 async def enforce_interaction(interaction: Any) -> bool:
@@ -299,8 +333,21 @@ async def enforce_interaction(interaction: Any) -> bool:
     explanation, and returns False. Any internal error still returns False.
     """
     key = _interaction_key(interaction)
+
     if key is not None and key in _verdicts:
-        return _verdicts[key] is True
+        allowed = _verdicts[key] is True
+        if allowed:
+            return True
+        # A cached *rejection* must still guarantee the reply. The verdict and
+        # the denial were previously the same event, so a hook that cached the
+        # rejection (Client.dispatch, which runs first and cannot await) left
+        # every later hook returning False before it could answer. The user was
+        # told nothing. Denial delivery is now tracked independently, so it
+        # happens exactly once regardless of which hook gets here first.
+        if key not in _denied:
+            _denied.add(key)
+            await _send_denial(interaction)
+        return False
 
     try:
         allowed, reason = evaluate_interaction_context(interaction)
@@ -312,11 +359,14 @@ async def enforce_interaction(interaction: Any) -> bool:
             log_rejection(interaction, reason)
         except Exception:
             pass
+        if key is not None:
+            _denied.add(key)
         await _send_denial(interaction)
 
     if key is not None:
         if len(_verdicts) >= _VERDICT_CACHE_LIMIT:
             _verdicts.clear()
+            _denied.clear()
         _verdicts[key] = allowed
     return allowed
 
@@ -336,6 +386,176 @@ def _mark_gated(func):
     except Exception:  # pragma: no cover - builtins don't allow attributes
         pass
     return func
+
+
+def _dispatch_classes() -> tuple:
+    """Every class that *owns* a `dispatch` in the client hierarchy.
+
+    Discovered from the MRO rather than hardcoded, because the owning class is
+    not the obvious one: for `commands.Bot` the MRO is
+    ``Bot -> BotBase -> GroupMixin -> Generic -> Client``, `Bot` does **not**
+    define `dispatch`, and `BotBase` does. `ConnectionState.__init__` captured
+    `BotBase.dispatch`, so patching only `Client` — or only `Bot` — leaves the
+    production connection untouched.
+
+    Base classes come first so that wrapping a subclass never has to guess
+    whether its `super()` was already patched; each wrapper closes over the
+    exact function it replaced.
+    """
+    import discord
+    import discord.ext.commands
+
+    roots = [discord.Client]
+    for name in ("Bot", "AutoShardedBot"):
+        cls = getattr(discord.ext.commands, name, None)
+        if cls is not None:
+            roots.append(cls)
+
+    owners: list = []
+    for root in roots:
+        for cls in getattr(root, "__mro__", ()):
+            if "dispatch" in cls.__dict__ and cls not in owners:
+                owners.append(cls)
+    # Base-first: a later (more derived) wrapper's super() lands on an already
+    # gated method, which the memo makes cheap and the `_denied` set keeps from
+    # replying twice.
+    owners.reverse()
+    return tuple(owners)
+
+
+def _gate_dispatch_event(event: str, args: tuple) -> bool:
+    """Sync pre-check for the `interaction` event.
+
+    Returns True when the event may proceed. On rejection the verdict is
+    memoised and the audit line printed; the caller drops the event. The
+    denial *reply* cannot happen on this stack (it needs a coroutine and this
+    hook runs inside the library's synchronous dispatch), which is exactly why
+    `enforce_interaction` owns denial delivery and `_denied` guarantees it
+    happens once no matter which hook gets there first.
+    """
+    if event != "interaction" or not args:
+        return True
+    interaction = args[0]
+    try:
+        allowed, reason = evaluate_interaction_context(interaction)
+    except Exception as exc:
+        allowed, reason = False, "gate_error:%s" % type(exc).__name__
+    if allowed:
+        return True
+    key = _interaction_key(interaction)
+    if key is not None:
+        _verdicts[key] = False
+    print(
+        "[SECURITY] suppressed on_interaction"
+        f" user={getattr(getattr(interaction, 'user', None), 'id', '?')}"
+        f" guild={getattr(interaction, 'guild_id', None)}"
+        f" reason={reason}",
+        flush=True,
+    )
+    return False
+
+
+def _make_dispatch_wrapper(original_dispatch):
+    """One gate wrapper around a class-level `original_dispatch`.
+
+    Built once per class so each wrapper closes over the exact function it
+    replaced; a single shared wrapper would make `Client.dispatch` and
+    `BotBase.dispatch` shadow one another.
+    """
+
+    def dispatch(self, event, /, *args, **kwargs):
+        if not _gate_dispatch_event(event, args):
+            return
+        return original_dispatch(self, event, *args, **kwargs)
+
+    return dispatch
+
+
+def _make_connection_wrapper(original_dispatch):
+    """Gate wrapper for a *bound* `ConnectionState.dispatch`.
+
+    No `self` parameter: it replaces an instance attribute that the library
+    calls as `state.dispatch(event, ...)`, so a method-style signature would
+    shift every argument by one.
+    """
+
+    def dispatch(event, /, *args, **kwargs):
+        if not _gate_dispatch_event(event, args):
+            return
+        return original_dispatch(event, *args, **kwargs)
+
+    return dispatch
+
+
+def _is_bound_dispatch_gated(method) -> bool:
+    """True when a *bound* `dispatch` already routes into the gate."""
+    func = getattr(method, "__func__", None)
+    if _is_gated(func):
+        return True
+    # A bound method built before the class was patched still points at the
+    # original function; compare by identity against every patched class.
+    for cls in _dispatch_classes():
+        patched = cls.__dict__.get("dispatch")
+        if patched is None or not _is_gated(patched):
+            continue
+        if func is getattr(patched, "__wrapped_original__", None):
+            return True
+    # A connection rebound by `guard_client` holds a plain function, not a
+    # class attribute, so identity against the classes above never matches;
+    # its marker is the reliable signal.
+    return (getattr(method, "is_gate_wrapper", False) is True
+            or getattr(func, "is_gate_wrapper", False) is True)
+
+
+def guard_client(client) -> bool:
+    """Gate a client that was constructed BEFORE the hooks were installed.
+
+    The class-level patch cannot reach it: `ConnectionState.__init__` captured
+    a bound method at construction time and `application/client.py` calls
+    `state.dispatch` directly. Rebinding that one instance attribute is the
+    only way to cover such a client, and it is done on the instance only — no
+    class, no schema, no lifecycle state is touched.
+
+    Idempotent: a connection whose dispatch already routes into the gate is
+    left alone, so repeated calls never stack wrappers.
+    """
+    if client is None:
+        return False
+    state = getattr(client, "_connection", None)
+    if state is None:
+        return False
+    current = getattr(state, "dispatch", None)
+    if not callable(current):
+        return False
+    if getattr(current, "is_gate_wrapper", False) is True:
+        return True  # already rebinds into the gate
+    try:
+        if _is_bound_dispatch_gated(current):
+            return True
+    except Exception:
+        pass
+    gate = _make_connection_wrapper(current)
+    gate.is_gate_wrapper = True
+    try:
+        state.dispatch = gate
+    except Exception:
+        return False
+    return True
+
+
+def boot_guards(client=None) -> bool:
+    """Entry point used by `main.py` at startup.
+
+    Kept as one call so the two halves cannot drift apart in the boot path:
+    class-level hooks (which must run before any client is constructed) plus a
+    rebind of an already-built connection, if one is passed. Both halves are
+    idempotent, so calling this more than once — or calling it before and
+    after construction, which is what `main.py` does — never stacks wrappers.
+    """
+    ok = install_interaction_guards()
+    if client is not None:
+        ok = guard_client(client) and ok
+    return ok
 
 
 def install_interaction_guards() -> bool:
@@ -393,39 +613,39 @@ def install_interaction_guards() -> bool:
         discord.ui.Modal._scheduled_task = _mark_gated(modal_task)
 
     # (3) The public `on_interaction` event (custom-id fallback listeners).
-    #     The ConnectionState gets this exact bound method at construction
-    #     time, so wrapping the class method here is what makes the filter
-    #     effective for a live client (see `guard_client` for an already-built
-    #     connection).
-    current_dispatch = discord.Client.dispatch
-    original_dispatch = current_dispatch
-
-    def dispatch(self, event, /, *args, **kwargs):
-        if event == "interaction" and args:
-            interaction = args[0]
-            # Synchronous hook: evaluate only the pure part here. A rejection
-            # still reaches any awaiting hook (which sends the denial), so the
-            # event alone is suppressed rather than answered twice.
-            try:
-                allowed, reason = evaluate_interaction_context(interaction)
-            except Exception as exc:
-                allowed, reason = False, "gate_error:%s" % type(exc).__name__
-            if not allowed:
-                key = _interaction_key(interaction)
-                if key is not None:
-                    _verdicts[key] = False
-                print(
-                    "[SECURITY] suppressed on_interaction"
-                    f" user={getattr(getattr(interaction, 'user', None), 'id', '?')}"
-                    f" guild={getattr(interaction, 'guild_id', None)}"
-                    f" reason={reason}",
-                    flush=True,
-                )
-                return
-        return original_dispatch(self, event, *args, **kwargs)
-
-    if not _is_gated(current_dispatch):
-        discord.Client.dispatch = _mark_gated(dispatch)
+    #
+    #     Patching `discord.Client.dispatch` is NOT sufficient, and assuming it
+    #     is was a real bypass. `ConnectionState.__init__` captures a *bound
+    #     method* (`ConnectionState(dispatch=self.dispatch, ...)` in
+    #     `Client._get_state`) at client-construction time, and
+    #     `application/client.py` then reads `state.dispatch` directly. A bound
+    #     method holds its `__func__` from the moment it was created, so a
+    #     later class-level assignment never changes what an already-built
+    #     connection calls.
+    #
+    #     The exact class also matters, and not in the obvious way. For the
+    #     production client `commands.Bot` the MRO is
+    #     ``Bot -> BotBase -> GroupMixin -> Generic -> Client``: `Bot` does NOT
+    #     define `dispatch`, `BotBase` does, so the connection holds
+    #     `BotBase.dispatch.__func__`. Patching only `Client` — the natural
+    #     guess — leaves the real bot unguarded even when the client is built
+    #     afterwards. Hence `_dispatch_classes()` walks the MRO.
+    #
+    #     So every class that can supply the dispatch method is patched, and
+    #     each is patched *before* any client is constructed (`main.py` installs
+    #     before `commands.Bot(...)` runs). `guard_client` covers a client that
+    #     already exists.
+    for cls in _dispatch_classes():
+        current_dispatch = cls.__dict__.get("dispatch")
+        if current_dispatch is None:
+            # Inherits its dispatch from a class already handled above; wrapping
+            # it here would double-gate the same call.
+            continue
+        if _is_gated(current_dispatch):
+            continue
+        wrapper = _mark_gated(_make_dispatch_wrapper(current_dispatch))
+        setattr(wrapper, "__wrapped_original__", current_dispatch)
+        cls.dispatch = wrapper
     return True
 
 
@@ -444,6 +664,9 @@ __all__ = (
     "REASON_MEMBERSHIP_UNVERIFIABLE",
     "evaluate_interaction_context",
     "enforce_interaction",
+    "boot_guards",
+    "denied_already",
+    "guard_client",
     "install_interaction_guards",
     "installation_context",
     "log_rejection",
