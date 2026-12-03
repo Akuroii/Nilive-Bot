@@ -1517,20 +1517,61 @@ def _is_emoji_rejection(exc: BaseException) -> bool:
     return "invalid emoji" in text or "10014" in text
 
 
-def _strip_view_emoji(view, only=None) -> bool:
-    """Remove emoji from `view`'s children; True if anything was removed.
+def _strip_select_options(view, only=None) -> bool:
+    """Remove custom emoji from every `SelectOption`; True if any went.
 
-    `only` narrows it to one button class, so the first retry drops just the
-    tab glyphs (the usual suspect) and keeps every item/currency icon.
+    A select keeps its options as plain data, so `child.emoji` is only the
+    placeholder glyph — stripping `view.children` left a deleted emoji sitting
+    inside the option list and the retry failed for exactly the same reason,
+    with the same `Invalid emoji` (10014).
+
+    Only id-bearing glyphs are removed: a unicode emoji such as "⭐" cannot be
+    deleted from the application and always renders, so flattening it would be
+    destroying valid content.
     """
     removed = False
     for child in view.children:
         if only is not None and not isinstance(child, only):
             continue
-        if getattr(child, "emoji", None) is None:
+        options = getattr(child, "options", None)
+        if not isinstance(options, (list, tuple)):
             continue
-        child.emoji = None
-        removed = True
+        for option in options:
+            if getattr(getattr(option, "emoji", None), "id", None) is None:
+                continue
+            try:
+                # SelectOption is a dataclass; mutate the public field only so
+                # label, value and callback identity are all preserved.
+                option.emoji = None
+            except Exception:
+                continue
+            removed = True
+    return removed
+
+
+def _strip_view_emoji(view, only=None) -> bool:
+    """Remove custom emoji from a view so it can render; True if any went.
+
+    Only *custom* (id-bearing) glyphs are removed. A unicode emoji cannot be
+    "deleted from the app" and always renders, so it is left alone — the point
+    of the fallback is to remove what Discord actually refused, not to flatten
+    the panel into plain text.
+
+    Select options are handled by :func:`_strip_select_options`; this function
+    covers the components' own `emoji` attribute (buttons, and a select's
+    placeholder icon).
+    """
+    def _is_custom(glyph) -> bool:
+        return getattr(glyph, "id", None) is not None
+
+    removed = False
+    for child in view.children:
+        if only is not None and not isinstance(child, only):
+            continue
+        glyph = getattr(child, "emoji", None)
+        if glyph is not None and _is_custom(glyph):
+            child.emoji = None
+            removed = True
     return removed
 
 
@@ -1560,8 +1601,12 @@ async def _send_inventory_payload(interaction: discord.Interaction, *,
         if not _is_emoji_rejection(exc):
             raise
         refusal = exc
-    # Stage 1 — tab glyphs only (the panel's own chrome).
-    if not _strip_view_emoji(view, only=InventoryTabButton):
+    # Stage 1 — the panel's own chrome: tab glyphs and the icon inside every
+    # SelectOption. Both are bot-supplied decoration, and both are the usual
+    # suspects, so they go first and the item/currency icons survive.
+    stripped = _strip_view_emoji(view, only=InventoryTabButton)
+    stripped = _strip_select_options(view) or stripped
+    if not stripped:
         raise refusal
     try:
         await _attempt()
@@ -1569,7 +1614,7 @@ async def _send_inventory_payload(interaction: discord.Interaction, *,
     except Exception as exc:
         if not _is_emoji_rejection(exc):
             raise
-    # Stage 2 — every custom glyph left (item, currency, receipt icons).
+    # Stage 2 — every custom glyph left on a component.
     if not _strip_view_emoji(view):
         raise refusal
     await _attempt()

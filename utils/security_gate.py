@@ -34,10 +34,19 @@ that a guild authorization for *this* guild exists.
 
 Runtime facts this module relies on (verified against discord.py 2.7.1)
 ----------------------------------------------------------------------
-1. **Autocomplete never reaches ``CommandTree.interaction_check``.** In
-   ``app_commands/tree.py`` the autocomplete branch (type 4) returns before any
-   check runs, so a gate installed only on the tree check would leave
-   autocomplete — which performs database reads — ungated.
+1. **Autocomplete is *not* exempt from ``interaction_check``, but it is not
+   safe to rely on it alone.** In ``app_commands/tree.py``, ``_call`` awaits
+   ``self.interaction_check(...)`` and only then branches on
+   ``interaction.type is InteractionType.autocomplete``, so autocomplete does
+   pass through the check. The reason the gate is installed on
+   ``CommandTree._call`` rather than on that method is different and simpler:
+   ``interaction_check`` is *this bot's own override* (see ``main.py``), a
+   per-tree method that subclasses, tests and future code can replace wholesale
+   — and a replaced check silently removes the gate. ``_call`` is the single
+   coroutine every application command, context menu and autocomplete goes
+   through (``_from_interaction`` -> ``wrapper`` -> ``_call``), so wrapping it
+   is what makes the gate structural rather than dependent on a method that is
+   meant to be overridden.
 2. Component and modal interactions are routed to a stored view/modal from
    ``ConnectionState.parse_interaction_create`` *before* the ``on_interaction``
    event fires, and there is no public extension point on ``Interaction``
@@ -50,10 +59,16 @@ Runtime facts this module relies on (verified against discord.py 2.7.1)
      ``cogs/reactionroles.py``) without touching the already-scheduled view
      task.
    * ``View._scheduled_task`` / ``Modal._scheduled_task`` — the coroutines that
-     actually execute the component callback. They run the item's
-     ``interaction_check`` and then **ignore the result and call the callback
-     regardless**, so a check that merely returns ``False`` does not stop a
-     button. The guard has to sit in the task itself.
+     actually execute the component callback. Both **do** honour the check
+     result in 2.7.1 (``allow = await item._run_checks(...) and await
+     self.interaction_check(...)``, then ``if not allow: return``; the modal
+     does the same with its own check). The gate lives here for a different
+     reason: ``interaction_check`` is a *view*/\ *modal* method owned by each
+     panel, so it is per-instance code that any cog can override — and
+     overriding it, or a view that simply never defines one, would drop the
+     gate. The task itself is the one coroutine every component callback must
+     pass through, so the guard cannot be overridden out of existence by a
+     view author.
 
 3. ``Interaction`` uses ``__slots__`` and is neither weak-referenceable nor
    extensible, so the verdict is memoised by interaction id with a bounded map
@@ -303,6 +318,37 @@ _verdicts: dict = {}
 _denied: "set[int]" = set()
 
 
+def _record_verdict(key: Optional[int], allowed: bool, *, denied: bool) -> None:
+    """Memoise one verdict, keeping BOTH caches bounded.
+
+    Every write goes through here so the limit cannot be bypassed by a path
+    that forgets it. The synchronous dispatch hook writes to the memo too (it
+    has no alternative — it cannot await), and before this existed it was the
+    one writer that ignored `_VERDICT_CACHE_LIMIT`: a flood of rejected
+    interactions that never reached an awaiting hook — autocomplete, and any
+    component whose view had gone away — grew the dict without bound.
+
+    Eviction clears both caches together. That is safe in the only direction
+    that matters:
+
+    * a dropped `_verdicts` entry means the next hook re-evaluates, which is
+      the conservative answer (the policy is pure and idempotent);
+    * a dropped `_denied` entry could allow a second reply, but only for an
+      interaction that was evicted, i.e. one of several thousand older than
+      the limit — by then its 3-second acknowledgement window is long gone and
+      `is_done()`/the swallowed send failure still prevents a duplicate from
+      surfacing.
+    """
+    if key is None:
+        return
+    if len(_verdicts) >= _VERDICT_CACHE_LIMIT:
+        _verdicts.clear()
+        _denied.clear()
+    _verdicts[key] = allowed
+    if not allowed and denied:
+        _denied.add(key)
+
+
 def _interaction_key(interaction: Any) -> Optional[int]:
     iid = getattr(interaction, "id", None)
     return iid if isinstance(iid, int) and not isinstance(iid, bool) else None
@@ -363,11 +409,7 @@ async def enforce_interaction(interaction: Any) -> bool:
             _denied.add(key)
         await _send_denial(interaction)
 
-    if key is not None:
-        if len(_verdicts) >= _VERDICT_CACHE_LIMIT:
-            _verdicts.clear()
-            _denied.clear()
-        _verdicts[key] = allowed
+    _record_verdict(key, allowed, denied=not allowed)
     return allowed
 
 
@@ -442,9 +484,10 @@ def _gate_dispatch_event(event: str, args: tuple) -> bool:
         allowed, reason = False, "gate_error:%s" % type(exc).__name__
     if allowed:
         return True
-    key = _interaction_key(interaction)
-    if key is not None:
-        _verdicts[key] = False
+    # A dispatch-only rejection is recorded only so a later hook that *does*
+    # run does not re-decide. It is NOT marked denied: the reply is still owed
+    # to the awaiting hook. Bounded exactly like every other write.
+    _record_verdict(_interaction_key(interaction), False, denied=False)
     print(
         "[SECURITY] suppressed on_interaction"
         f" user={getattr(getattr(interaction, 'user', None), 'id', '?')}"
@@ -488,21 +531,26 @@ def _make_connection_wrapper(original_dispatch):
 
 
 def _is_bound_dispatch_gated(method) -> bool:
-    """True when a *bound* `dispatch` already routes into the gate."""
+    """True when a *bound* `dispatch` already routes into the gate.
+
+    Only two things count as evidence:
+
+    * the method's own `__func__` is a gated wrapper, or
+    * it was rebound by :func:`guard_client` (an instance attribute, so it is
+      a plain function carrying `is_gate_wrapper`).
+
+    A captured function that merely *matches* `__wrapped_original__` is **not**
+    evidence, and treating it as such was a real bypass. `ConnectionState`
+    captures a bound method at construction time; after the classes are patched
+    that bound method still points at the original `BotBase.dispatch`, and the
+    original is exactly what our new wrapper stores as `__wrapped_original__`.
+    Matching on it therefore reports "already gated" for a connection that is
+    still running the ungated original — so `guard_client` returned early and
+    never rebound anything.
+    """
     func = getattr(method, "__func__", None)
     if _is_gated(func):
         return True
-    # A bound method built before the class was patched still points at the
-    # original function; compare by identity against every patched class.
-    for cls in _dispatch_classes():
-        patched = cls.__dict__.get("dispatch")
-        if patched is None or not _is_gated(patched):
-            continue
-        if func is getattr(patched, "__wrapped_original__", None):
-            return True
-    # A connection rebound by `guard_client` holds a plain function, not a
-    # class attribute, so identity against the classes above never matches;
-    # its marker is the reliable signal.
     return (getattr(method, "is_gate_wrapper", False) is True
             or getattr(func, "is_gate_wrapper", False) is True)
 
@@ -574,9 +622,11 @@ def install_interaction_guards() -> bool:
 
     # (1) Application commands, context-menu commands *and* autocomplete.
     #     `CommandTree._call` is the one coroutine every one of them goes
-    #     through (`_from_interaction` -> wrapper -> `_call`, which dispatches
-    #     autocomplete after the tree's own `interaction_check` has already
-    #     been skipped). Gating here covers the case the tree check cannot.
+    #     through (`_from_interaction` -> `wrapper` -> `_call`). The tree's own
+    #     `interaction_check` is *not* skipped — `_call` awaits it before
+    #     branching on autocomplete — but it is an overridable per-tree method,
+    #     so anything that replaces it would drop the gate. `_call` cannot be
+    #     bypassed that way.
     current_call = discord.app_commands.CommandTree._call
     if not _is_gated(current_call):
         original_call = current_call
@@ -590,6 +640,9 @@ def install_interaction_guards() -> bool:
         discord.app_commands.CommandTree._call = _mark_gated(_call)
 
     # (2) Component callbacks and modal submissions, where they actually run.
+    #     `_scheduled_task` DOES honour `interaction_check` in 2.7.1; the gate
+    #     is here because that check is per-view/per-modal code a cog can
+    #     override, while the task itself cannot be bypassed.
     current_view_task = discord.ui.View._scheduled_task
     if not _is_gated(current_view_task):
         original_view_task = current_view_task

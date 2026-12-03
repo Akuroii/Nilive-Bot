@@ -137,6 +137,74 @@ class EmbedTests(unittest.TestCase):
         wallet._brand_inventory(embed, interaction, wallet.TAB_TITLES)
         self.assertEqual(embed.author.icon_url, wallet.INVENTORY_AUTHOR_ICON)
 
+    def test_deleted_custom_emoji_on_a_select_option_degrades(self):
+        """A select keeps its options as plain data.
+
+        Stripping only `view.children` left a deleted emoji sitting inside the
+        option list, so the retry was rejected for exactly the same reason.
+        """
+        import asyncio as _asyncio
+
+        refusal = discord.HTTPException(
+            type("R", (), {"status": 400, "reason": "Bad Request"})(),
+            {"code": 10014, "message": "Invalid emoji"})
+        dead = "<:dead:1576417106386485358>"
+
+        class _Response:
+            def __init__(self):
+                self.attempts = 0
+                self.payload = None
+
+            async def send_message(self, **kwargs):
+                self.attempts += 1
+                if self.attempts == 1:
+                    raise refusal
+                self.payload = kwargs
+
+        def _entry():
+            return {"item_name": "Dead", "entry_key": "k1", "app_emoji": dead,
+                    "rarity": "common", "item_type": "custom",
+                    "quantity": 1, "metadata": {}}
+
+        async def _run():
+            response = _Response()
+            view = wallet.InventoryView(1, 42, wallet.TAB_ITEMS, [],
+                                        None, None, 0, 1)
+            select = wallet.InventoryItemSelect(
+                1, 42, wallet.TAB_ITEMS, [_entry()], None, None, 0)
+            view.add_item(select)
+            labels = [o.label for o in list(select.options)]
+            values = [o.value for o in list(select.options)]
+            await wallet._send_inventory_payload(
+                SimpleNamespace(response=response),
+                embed=discord.Embed(), view=view, first=True)
+            return response, select, labels, values
+
+        response, select, labels, values = _asyncio.run(_run())
+        self.assertEqual(response.attempts, 2)
+        self.assertIsNotNone(response.payload, "the panel was never delivered")
+        options = list(select.options)
+        self.assertTrue(options)
+        self.assertTrue(all(o.emoji is None for o in options),
+                        "the dead select-option emoji survived the retry")
+        self.assertEqual([o.label for o in options], labels,
+                         "labels were not preserved")
+        self.assertEqual([o.value for o in options], values,
+                         "values (and therefore callbacks) were not preserved")
+        self.assertTrue(callable(select.callback))
+
+    def test_unicode_emoji_is_not_stripped(self):
+        """The fallback removes what Discord refused, not valid decoration."""
+        view = wallet.InventoryView(1, 42, wallet.TAB_ITEMS, [],
+                                    None, None, 0, 1)
+        star = next(c for c in view.children
+                    if isinstance(c, wallet.InventoryTabButton)
+                    and c.tab == wallet.TAB_PRESTIGE)
+        self.assertEqual(str(star.emoji), "⭐")
+        wallet._strip_view_emoji(view)
+        self.assertEqual(str(star.emoji), "⭐",
+                         "a unicode emoji was destroyed by the fallback")
+
     def test_deleted_custom_emoji_does_not_break_the_panel(self):
         """Discord rejects a well-formed token for a deleted emoji (10014).
 
@@ -174,8 +242,15 @@ class EmbedTests(unittest.TestCase):
         tabs = [c for c in view.children
                 if isinstance(c, wallet.InventoryTabButton)]
         self.assertTrue(tabs)
-        self.assertTrue(all(c.emoji is None for c in tabs),
-                        "unusable glyphs are dropped")
+        # Custom (id-bearing) glyphs are the only thing Discord can refuse, so
+        # they are what gets dropped. A unicode glyph such as "⭐" always
+        # renders and is deliberately left alone — see
+        # test_unicode_emoji_is_not_stripped.
+        self.assertTrue(
+            all(getattr(c.emoji, "id", None) is None for c in tabs),
+            "an unusable custom glyph survived the retry")
+        self.assertTrue(any(str(c.emoji) in ("⭐", "✨", "📜") for c in tabs),
+                        "valid unicode decoration was destroyed too")
         self.assertTrue(all(c.label for c in tabs), "labels survive")
 
     def test_panel_does_not_swallow_unrelated_discord_errors(self):

@@ -433,17 +433,30 @@ async def _reconcile_vi_activation(db, guild_id, user_id, member, *,
         (guild_id, user_id))).fetchone()
     if row is None:
         return False
-    # The cache may have advanced while SQLite was being awaited. `guild` is
-    # the client guild the caller resolved (preferred); `member.guild` is the
-    # fallback for callers that only have the member.
+    # `guild` is the client guild the caller resolved (preferred);
+    # `member.guild` is the fallback for callers that only have the member.
     if guild is None:
         guild = getattr(member, "guild", None)
-    if guild is not None:
-        if getattr(guild, "id", None) != guild_id:
-            return False
-        member = guild.get_member(user_id) or member
-    if getattr(member, "id", None) != user_id:
+    if guild is not None and getattr(guild, "id", None) != guild_id:
         return False
+    if verified:
+        # D2: this member came from a fetch taken on THIS call. Never replace
+        # it with `guild.get_member()` — that is the gateway cache, and it is
+        # routinely stale in the direction that matters here. A cache entry
+        # still showing `premium_since=None` for a member who has just started
+        # boosting made this function report "stale", delete a live activation
+        # and let the caller re-insert it, writing a second purchase receipt
+        # for the same boost session.
+        if getattr(member, "id", None) != user_id:
+            return False
+    else:
+        # Cache reads are fine for *granting* (a stale "boosting" can only
+        # hand back a tier the member held moments ago) but never for a delete,
+        # which is why the destructive path below insists on a fetch.
+        if guild is not None:
+            member = guild.get_member(user_id) or member
+        if getattr(member, "id", None) != user_id:
+            return False
     # N1: an unreadable or unverifiable snapshot is NOT evidence of expiry.
     # Only a positively confirmed "not boosting" (premium_since present and
     # None) may ever delete an activation; anything undetermined is preserved

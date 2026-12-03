@@ -30,6 +30,16 @@ from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+# Self-contained: this suite must run with no production secrets and no
+# externally configured owner/developer IDs. `database.py` refuses to import
+# without OWNER_ID (a deliberate security change — there is no hardcoded
+# fallback), and the side-effect test imports it transitively through
+# `reward_engine`. These are throwaway values that exist only inside this
+# process; `setdefault` means a real environment is never overridden.
+os.environ.setdefault("OWNER_ID", "1")
+os.environ.setdefault("SECRET_KEY",
+                      "testsecretkey0123456789abcdef0123456789")
+
 import discord  # noqa: E402
 
 from utils.security_gate import (  # noqa: E402
@@ -843,7 +853,17 @@ class RealConnectionDispatchTests(unittest.IsolatedAsyncioTestCase):
 
 
 class AlreadyBuiltClientTests(unittest.IsolatedAsyncioTestCase):
-    """A client constructed BEFORE installation must still be gated."""
+    """A client constructed BEFORE installation must still be gated.
+
+    This is the exact sequence the independent audit reproduced, and the one
+    the earlier version of this class missed: it called `guard_client` and
+    asserted the listener was not reached, but never asserted the connection
+    had actually been *rebound*. `_is_bound_dispatch_gated` used to treat a
+    captured function matching `__wrapped_original__` as proof of gating —
+    which is precisely what an ungated connection holds after the classes are
+    patched — so `guard_client` returned early and the original `BotBase.dispatch`
+    kept delivering User-Install events to cog and extra-event listeners.
+    """
 
     def setUp(self):
         _reset()
@@ -864,6 +884,8 @@ class AlreadyBuiltClientTests(unittest.IsolatedAsyncioTestCase):
         async def _listen(interaction):
             bot.seen.append(interaction.id)
 
+        # add_listener is exactly the extra_events path a cog listener uses;
+        # cogs/shop.py and cogs/reactionroles.py both register this way.
         bot.add_listener(_listen, "on_interaction")
         return bot
 
@@ -872,7 +894,7 @@ class AlreadyBuiltClientTests(unittest.IsolatedAsyncioTestCase):
         bot._connection.dispatch("interaction", it)
 
     async def _with_pristine_classes(self, body):
-        """Rebuild a genuinely ungated client, then restore the global hooks."""
+        """Run `body` with genuinely ungated library classes."""
         import utils.security_gate as sg
 
         install_interaction_guards()
@@ -889,42 +911,93 @@ class AlreadyBuiltClientTests(unittest.IsolatedAsyncioTestCase):
                 cls.dispatch = original
             sg.boot_guards()
 
-    async def test_guard_client_covers_an_already_built_connection(self):
+    async def test_boot_guards_rebinds_a_pre_existing_connection(self):
+        """Construct first, then boot_guards(existing_bot) — the audited path."""
         async def body(sg):
             bot = self._bot()
-            # The bypass, demonstrated: an ungated connection delivers.
-            self._dispatch(bot, USER_ONLY, 910)
+            held = bot._connection.dispatch
+            self.assertFalse(
+                sg._is_bound_dispatch_gated(held),
+                "the fixture is not reproducing the bug: the connection is "
+                "already gated before the guards were installed")
+
+            # The bypass, demonstrated before the fix is applied.
+            self._dispatch(bot, USER_ONLY, 905)
             await asyncio.sleep(0.02)
-            self.assertEqual(bot.seen, [910],
+            self.assertEqual(bot.seen, [905],
                              "expected the ungated connection to deliver")
 
             bot.seen.clear()
             sg.reset_verdict_cache()
-            sg.guard_client(bot)
-            self._dispatch(bot, USER_ONLY, 911)
+            sg.boot_guards(bot)
+
+            # The correction: the connection must be *rebound*, not merely
+            # reported as gated.
+            rebound = bot._connection.dispatch
+            self.assertIsNot(rebound, held,
+                             "boot_guards did not rebind the live connection")
+            self.assertTrue(sg._is_bound_dispatch_gated(rebound),
+                            "rebound dispatch is not a gate wrapper")
+
+            self._dispatch(bot, USER_ONLY, 906)
             await asyncio.sleep(0.02)
             self.assertEqual(bot.seen, [],
-                             "guard_client did not close the bypass")
+                             "User-Install still reached an extra_event listener")
 
             sg.reset_verdict_cache()
-            self._dispatch(bot, BOTH, 912)
+            self._dispatch(bot, BOTH, 907)
             await asyncio.sleep(0.02)
-            self.assertEqual(bot.seen, [912],
-                             "guard_client broke valid Guild Install traffic")
+            self.assertEqual(bot.seen, [907],
+                             "valid Guild Install stopped working")
 
         await self._with_pristine_classes(body)
 
-    async def test_guard_client_is_idempotent(self):
+    async def test_guard_client_rebinds_directly(self):
         async def body(sg):
             bot = self._bot()
+            held = bot._connection.dispatch
             sg.guard_client(bot)
-            first = bot._connection.dispatch
-            for _ in range(5):
-                sg.guard_client(bot)
-            self.assertIs(bot._connection.dispatch, first,
-                          "guard_client stacked a second wrapper")
+            self.assertIsNot(bot._connection.dispatch, held,
+                             "guard_client did not rebind the connection")
+            self._dispatch(bot, USER_ONLY, 910)
+            await asyncio.sleep(0.02)
+            self.assertEqual(bot.seen, [])
 
         await self._with_pristine_classes(body)
+
+    async def test_rebinding_does_not_stack(self):
+        async def body(sg):
+            bot = self._bot()
+            sg.boot_guards(bot)
+            first = bot._connection.dispatch
+            for _ in range(5):
+                sg.boot_guards(bot)
+                sg.guard_client(bot)
+            self.assertIs(bot._connection.dispatch, first,
+                          "repeated installation stacked a second wrapper")
+            # ...and it still enforces after all of that.
+            sg.reset_verdict_cache()
+            self._dispatch(bot, USER_ONLY, 920)
+            await asyncio.sleep(0.02)
+            self.assertEqual(bot.seen, [])
+
+        await self._with_pristine_classes(body)
+
+    async def test_a_captured_original_is_not_mistaken_for_a_gate(self):
+        """The precise identity bug, at the function that had it."""
+        import utils.security_gate as sg
+
+        install_interaction_guards()
+        gated_cls = next(cls for cls in sg._dispatch_classes()
+                         if sg._is_gated(cls.__dict__.get("dispatch")))
+        captured = getattr(gated_cls.__dict__["dispatch"], "__wrapped_original__")
+        self.assertIsNotNone(captured)
+        # A bound method over the *original* is what an ungated connection
+        # holds; it must never be reported as gated.
+        bound_original = SimpleNamespace(
+            __func__=captured, is_gate_wrapper=False)
+        self.assertFalse(sg._is_bound_dispatch_gated(bound_original),
+                         "an ungated connection was reported as gated")
 
 
 # ─── 10. denial delivery ────────────────────────────────────────────────────
@@ -1026,6 +1099,73 @@ class DenialDeliveryTests(unittest.IsolatedAsyncioTestCase):
         it = Interaction(USER_ONLY, iid=960, itype=3)
         it._response_obj = Exploding()  # fixture's backing attribute
         self.assertFalse(await sg.enforce_interaction(it))
+
+
+# ─── 11. bounded verdict memory ─────────────────────────────────────────────
+
+class VerdictCacheBoundTests(unittest.IsolatedAsyncioTestCase):
+    """The dispatch hook is the one writer that cannot await — and it used to
+    be the one writer that ignored `_VERDICT_CACHE_LIMIT`. A flood of
+    dispatch-only rejections (autocomplete, and any component whose view has
+    already gone away) grew the dict without bound."""
+
+    def setUp(self):
+        _reset()
+
+    async def asyncSetUp(self):
+        _reset()
+        import utils.security_gate as sg
+        sg.boot_guards()
+        self.bot = _RealBot()
+        self.bot._connection._guilds = {
+            GUILD: SimpleNamespace(id=GUILD, unavailable=False, roles=[1])}
+
+    def _reject(self, iid):
+        it = _BotInteraction(self.bot, USER_ONLY, iid=iid)
+        self.bot._connection.dispatch("interaction", it)
+
+    async def test_five_thousand_dispatch_only_rejections_stay_bounded(self):
+        import utils.security_gate as sg
+
+        limit = sg._VERDICT_CACHE_LIMIT
+        for n in range(5000):
+            self._reject(50_000_000 + n)
+        self.assertLessEqual(
+            len(sg._verdicts), limit,
+            f"verdict cache grew past its limit: {len(sg._verdicts)} > {limit}")
+        self.assertLessEqual(len(sg._denied), limit,
+                             "denied set grew past the limit")
+
+    async def test_eviction_never_lets_a_rejected_callback_through(self):
+        seen = []
+
+        async def _listen(interaction):
+            seen.append(interaction.id)
+
+        self.bot.add_listener(_listen, "on_interaction")
+        for n in range(5000):
+            self._reject(60_000_000 + n)
+        await asyncio.sleep(0.05)
+        self.assertEqual(seen, [],
+                         "a rejected interaction reached a listener")
+
+    async def test_still_rejects_after_eviction_churn(self):
+        import utils.security_gate as sg
+
+        for n in range(5000):
+            self._reject(70_000_000 + n)
+        it = _BotInteraction(self.bot, USER_ONLY, iid=999_001)
+        self.assertFalse(await sg.enforce_interaction(it))
+
+
+def _RealBot():
+    """A real `commands.Bot` wired for the dispatch path in tests."""
+    import discord.ext.commands as dcommands
+
+    bot = dcommands.Bot(command_prefix="!", intents=discord.Intents.none())
+    bot.loop = asyncio.get_running_loop()
+    bot._connection.loop = bot.loop
+    return bot
 
 
 if __name__ == "__main__":

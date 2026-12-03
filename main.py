@@ -182,14 +182,21 @@ class NeroCommandTree(discord.app_commands.CommandTree):
 # GUILD-INSTALL-ONLY: install the hooks BEFORE the client exists.
 #
 # `ConnectionState.__init__` captures a *bound* `dispatch` method when the
-# client is constructed (`Client._get_state`), and the gateway event loop calls
-# `state.dispatch` directly. A bound method keeps the `__func__` it was created
-# with, so patching the class afterwards does NOT reach an existing client — and
-# `commands.Bot` overrides `dispatch`, so `Client` alone is the wrong class for
-# this bot anyway. Installing here means the connection is built from an
-# already-gated class. `boot_guards` also calls `guard_client(bot)` immediately
-# after construction, so the property holds even if this ordering is ever
-# rearranged.
+# client is constructed (`Client._get_state` passes `self.dispatch`), and the
+# gateway event loop calls `state.dispatch` directly. A bound method keeps the
+# `__func__` it was created with, so patching the class afterwards does NOT
+# reach an existing client.
+#
+# The class matters, and not the obvious one: for `commands.Bot` the MRO is
+# Bot -> BotBase -> GroupMixin -> Generic -> Client. `Bot` does not define
+# `dispatch`; `BotBase` does. `_dispatch_classes()` therefore walks the MRO and
+# gates every class that owns one.
+#
+# Installing before construction means the connection is built from an
+# already-gated class and needs no rebinding at all. The `boot_guards(bot)` call
+# after construction is defence in depth, not the mechanism: it rebinds the
+# connection only if it is somehow still ungated. Both calls are idempotent, so
+# they cannot stack wrappers.
 from utils.security_gate import boot_guards
 boot_guards()
 
