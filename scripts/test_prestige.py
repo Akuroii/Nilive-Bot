@@ -116,9 +116,30 @@ def vi_listing(price=0):
     return sql_query("SELECT MAX(id) FROM shop_items")[0][0]
 
 
-def vi_bot(user_id=U, boosting=True):
+def vi_bot(user_id=U, boosting=True, fetch_raises=False):
+    """A bot whose guild answers both a cache read AND an authoritative fetch.
+
+    Prestige VI activation requires a just-fetched member (the gateway cache is
+    never accepted as Booster evidence), so the fixture must provide
+    `fetch_member` — otherwise it is testing a client that cannot verify
+    anything, not one that can. `fetch_raises=True` models a failed fetch.
+    """
     person = SimpleNamespace(id=user_id, premium_since="2026-01-01" if boosting else None, roles=[])
-    guild = SimpleNamespace(id=G, get_member=lambda uid: person if uid == user_id else None)
+
+    async def _fetch_member(uid):
+        if fetch_raises:
+            raise RuntimeError("discord fetch failed")
+        if uid != user_id:
+            raise LookupError("unknown member")
+        return person
+
+    guild = SimpleNamespace(id=G,
+                            get_member=lambda uid: person if uid == user_id else None,
+                            fetch_member=_fetch_member)
+    # A real `discord.Member` always carries `.guild`; the effective-tier path
+    # uses it to locate the guild when it needs an authoritative confirmation.
+    person.guild = guild
+    person.premium_since = person.premium_since
     return SimpleNamespace(get_guild=lambda gid: guild if gid == G else None)
 
 
@@ -346,11 +367,22 @@ async def main():
         def __init__(self, premium_since=None):
             self.id = U
             self.premium_since = premium_since
+            self.guild = None
 
     class FakeGuild:
+        """Cache read + authoritative fetch, like a real `discord.Guild`.
+
+        `fetch_member` matters: the effective-tier path will not remove a VI
+        activation on a cache read alone, it confirms with a fetch first. A
+        fixture without one models a client that cannot verify anything.
+        """
+        id = G
         def __init__(self, member):
             self._member = member
+            member.guild = self
         def get_member(self, user_id):
+            return self._member
+        async def fetch_member(self, user_id):
             return self._member
 
     class FakeBot:
@@ -475,8 +507,10 @@ async def main():
     # fetch_member().
 
     class _NotCachedGuild:
+        id = G  # a real discord.Guild always carries its id
         def __init__(self, member):
             self._member = member
+            member.guild = self
         def get_member(self, user_id):
             return None  # not in the local cache
         async def fetch_member(self, user_id):

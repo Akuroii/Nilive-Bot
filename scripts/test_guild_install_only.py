@@ -1,0 +1,747 @@
+#!/usr/bin/env python3
+"""Guild-Install-only enforcement — regression tests.
+
+Verifies that a User Install (personal-account installation) can never reach
+Nero's server features, while legitimate Guild Install traffic keeps working,
+across *every* interaction entry point:
+
+  * slash commands and context-menu commands
+  * autocomplete (which never reaches ``CommandTree.interaction_check``)
+  * buttons and select menus
+  * modal submissions
+  * raw ``on_interaction`` listeners (custom-id fallback dispatchers)
+
+and that blocked interactions produce no side effects.
+
+The interaction doubles subclass the real :class:`discord.Interaction` so that
+``isinstance`` checks and ``__slots__`` behave exactly as in production, and
+they override only the read-only properties (``client``/``response``) that a
+live gateway payload would fill in. The dispatch hooks under test are the real
+ones installed by ``utils.security_gate.install_interaction_guards()``.
+
+Run directly:  python scripts/test_guild_install_only.py
+Or with pytest: pytest -q scripts/test_guild_install_only.py
+"""
+import asyncio
+import os
+import sys
+import unittest
+from types import SimpleNamespace
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import discord  # noqa: E402
+
+from utils.security_gate import (  # noqa: E402
+    DENIAL_DM,
+    DENIAL_GUILD,
+    REASON_CONTEXT_MALFORMED,
+    REASON_CONTEXT_MISSING,
+    REASON_FOREIGN_GUILD,
+    REASON_MEMBERSHIP_UNVERIFIABLE,
+    REASON_NO_GUILD,
+    REASON_NOT_MEMBER,
+    REASON_USER_INSTALL_ONLY,
+    enforce_interaction,
+    evaluate_interaction_context,
+    install_interaction_guards,
+    installation_context,
+    reset_verdict_cache,
+)
+
+GUILD = 900001
+OTHER_GUILD = 900002
+USER = 500001
+BOT_ID = 1234567890
+
+# What Discord actually sends in `authorizing_integration_owners`.
+GUILD_ONLY = {"0": str(GUILD)}
+USER_ONLY = {"1": str(USER)}
+BOTH = {"0": str(GUILD), "1": str(USER)}
+FOREIGN = {"0": str(OTHER_GUILD), "1": str(USER)}
+
+
+# ─── doubles ────────────────────────────────────────────────────────────────
+
+_MALFORMED = "malformed"
+
+
+def _normalise(raw):
+    """Mimic discord.py's `_from_data` normalisation, plus a sign for junk.
+
+    `Interaction._integration_owners` is built with
+    ``{int(k): int(v) for ...}``, so a non-numeric value raises *inside
+    discord.py* and the interaction never reaches application code at all.
+    Production therefore never sees that shape; to test our own reader's
+    fail-closed branch we hand it the same junk with a marker instead.
+    """
+    try:
+        return {int(k): int(v) for k, v in raw.items()}
+    except (TypeError, ValueError):
+        return _MALFORMED
+
+class _Response:
+    def __init__(self):
+        self.sent = []
+        self._done = False
+
+    def is_done(self):
+        return self._done
+
+    async def send_message(self, content, ephemeral=False, **kwargs):
+        self.sent.append({"content": content, "ephemeral": ephemeral})
+        self._done = True
+
+    async def defer(self, **kwargs):
+        self._done = True
+
+
+class Interaction(discord.Interaction):
+    """Real Interaction subclass; read-only properties filled in like a payload."""
+
+    def __init__(self, owners=GUILD_ONLY, *, guild_id=GUILD, iid=None, itype=2,
+                 member=True, unavailable=False, roles=(1,), client=True):
+        self.id = _new_id() if iid is None else iid
+        self.type = discord.InteractionType(itype)
+        self.guild_id = guild_id
+        self.user = SimpleNamespace(id=USER, bot=False)
+        self.data = {"name": "shop"}
+        self.command = None
+        self.command_failed = False
+        # discord.py normalises the wire payload to `{int: int}` in
+        # `_from_data`; mirror that exactly so the doubles exercise the real
+        # reader rather than a JSON-shaped stand-in.
+        if isinstance(owners, dict):
+            self._owners = _normalise(owners)
+        else:
+            self._owners = owners
+        guild = SimpleNamespace(id=guild_id, unavailable=unavailable, roles=list(roles))
+        self._guild_obj = guild if member else None
+        self._client_ok = client
+        self._response_obj = _Response()
+
+    @property
+    def _integration_owners(self):
+        return self._owners
+
+    @property
+    def client(self):
+        if not self._client_ok:
+            return None
+        guild = self._guild_obj
+        return SimpleNamespace(
+            get_guild=lambda gid, _g=guild: _g if (guild is not None and gid == _g.id) else None
+        )
+
+    @property
+    def response(self):
+        return self._response_obj
+
+    # convenience
+    @property
+    def replies(self):
+        return self._response_obj.sent
+
+
+# Side-effect sentinel: any callback that runs appends here.
+SIDE_EFFECTS = []
+
+
+_NEXT_ID = 1000
+
+
+def _new_id():
+    """A fresh id per double — Discord interaction ids are globally unique, so
+    reusing one in a test would (correctly) hit the one-interaction memo."""
+    global _NEXT_ID
+    _NEXT_ID += 1
+    return _NEXT_ID
+
+
+def _reset():
+    SIDE_EFFECTS.clear()
+    reset_verdict_cache()
+
+
+install_interaction_guards()
+
+
+# ─── 1. the policy itself ───────────────────────────────────────────────────
+
+class PolicyTests(unittest.TestCase):
+    """`evaluate_interaction_context` — the pure decision."""
+
+    def setUp(self):
+        _reset()
+
+    def test_user_install_only_with_guild_id_is_rejected(self):
+        # The incident: a user-installed app invoked in a server Nero was never
+        # added to. A guild_id is present, but only a USER authorization is.
+        allowed, reason = evaluate_interaction_context(
+            Interaction(USER_ONLY, member=False))
+        self.assertFalse(allowed)
+        self.assertEqual(reason, REASON_USER_INSTALL_ONLY)
+
+    def test_user_install_only_even_where_bot_is_a_member(self):
+        # Even if Nero happens to be in the guild, a User-Install authorization
+        # is not a Guild Install and must not be treated as one.
+        allowed, reason = evaluate_interaction_context(Interaction(USER_ONLY, member=True))
+        self.assertFalse(allowed)
+        self.assertEqual(reason, REASON_USER_INSTALL_ONLY)
+
+    def test_valid_guild_install_and_member_is_allowed(self):
+        allowed, reason = evaluate_interaction_context(Interaction(GUILD_ONLY))
+        self.assertTrue(allowed, reason)
+        self.assertEqual(reason, "ok")
+
+    def test_both_installations_uses_the_guild_authorization(self):
+        # Regression guard for the exclusivity mistake: `is_user_integration()`
+        # is True here too, but a valid GUILD authorization exists and wins.
+        it = Interaction(BOTH)
+        self.assertTrue(it.is_user_integration())
+        self.assertTrue(it.is_guild_integration())
+        allowed, reason = evaluate_interaction_context(it)
+        self.assertTrue(allowed, f"a valid Guild Install must not be rejected: {reason}")
+
+    def test_guild_authorization_for_another_guild_is_rejected(self):
+        allowed, reason = evaluate_interaction_context(Interaction(FOREIGN))
+        self.assertFalse(allowed)
+        self.assertEqual(reason, REASON_FOREIGN_GUILD)
+
+    def test_missing_authorization_metadata_is_rejected(self):
+        allowed, reason = evaluate_interaction_context(Interaction(None))
+        self.assertFalse(allowed)
+        self.assertEqual(reason, REASON_CONTEXT_MISSING)
+
+    def test_empty_authorization_metadata_is_rejected(self):
+        allowed, reason = evaluate_interaction_context(Interaction({}))
+        self.assertFalse(allowed)
+        self.assertEqual(reason, REASON_CONTEXT_MALFORMED)
+
+    def test_malformed_authorization_metadata_is_rejected(self):
+        for bad in (
+            {"x": "y"},                 # unknown installation type
+            {"0": "not-a-number"},      # unparseable owner
+            {"0": "0"},                 # zero/negative owner id
+            {"0": None},
+            "not-a-dict",
+            [("0", GUILD)],
+        ):
+            with self.subTest(bad=bad):
+                allowed, reason = evaluate_interaction_context(Interaction(bad))
+                self.assertFalse(allowed)
+                self.assertEqual(reason, REASON_CONTEXT_MALFORMED)
+
+    def test_dm_context_is_rejected(self):
+        it = Interaction(BOTH, guild_id=None)
+        it.guild_id = None
+        allowed, reason = evaluate_interaction_context(it)
+        self.assertFalse(allowed)
+        self.assertEqual(reason, REASON_NO_GUILD)
+
+    def test_zero_or_negative_or_bool_guild_id_is_rejected(self):
+        for gid in (0, -1, True):
+            with self.subTest(guild_id=gid):
+                it = Interaction({"0": GUILD if gid is True else gid}, guild_id=gid)
+                allowed, _ = evaluate_interaction_context(it)
+                self.assertFalse(allowed)
+
+    def test_bot_not_a_member_is_rejected(self):
+        allowed, reason = evaluate_interaction_context(Interaction(GUILD_ONLY, member=False))
+        self.assertFalse(allowed)
+        self.assertEqual(reason, REASON_NOT_MEMBER)
+
+    def test_unavailable_guild_is_rejected(self):
+        allowed, reason = evaluate_interaction_context(
+            Interaction(GUILD_ONLY, unavailable=True))
+        self.assertFalse(allowed)
+        self.assertEqual(reason, REASON_MEMBERSHIP_UNVERIFIABLE)
+
+    def test_stub_guild_without_roles_is_rejected(self):
+        allowed, reason = evaluate_interaction_context(Interaction(GUILD_ONLY, roles=()))
+        self.assertFalse(allowed)
+        self.assertEqual(reason, REASON_MEMBERSHIP_UNVERIFIABLE)
+
+    def test_no_client_is_rejected(self):
+        allowed, _ = evaluate_interaction_context(Interaction(GUILD_ONLY, client=False))
+        self.assertFalse(allowed)
+
+    def test_audit_label_never_raises(self):
+        for owners in (GUILD_ONLY, USER_ONLY, BOTH, FOREIGN, None, {}, "junk"):
+            with self.subTest(owners=owners):
+                self.assertIsInstance(installation_context(Interaction(owners)), str)
+
+
+# ─── 2. the single choke point ──────────────────────────────────────────────
+
+class EnforceTests(unittest.IsolatedAsyncioTestCase):
+    """`enforce_interaction` — denial message, memoisation, fail-closed."""
+
+    def setUp(self):
+        _reset()
+
+    async def test_allowed_interaction_gets_no_reply(self):
+        it = Interaction(GUILD_ONLY)
+        self.assertTrue(await enforce_interaction(it))
+        self.assertEqual(it.replies, [])
+
+    async def test_rejection_sends_one_ephemeral_explanation(self):
+        it = Interaction(USER_ONLY, member=False)
+        self.assertFalse(await enforce_interaction(it))
+        self.assertEqual(len(it.replies), 1)
+        self.assertTrue(it.replies[0]["ephemeral"])
+        self.assertEqual(it.replies[0]["content"], DENIAL_GUILD)
+        self.assertIn("administrator", it.replies[0]["content"])
+
+    async def test_dm_rejection_explains_dm_restriction(self):
+        it = Interaction(BOTH, guild_id=None)
+        it.guild_id = None
+        self.assertFalse(await enforce_interaction(it))
+        self.assertEqual(it.replies[0]["content"], DENIAL_DM)
+
+    async def test_one_interaction_is_evaluated_and_answered_once(self):
+        # The same interaction travels through several hooks in production; it
+        # must not produce several audit lines or several replies.
+        it = Interaction(USER_ONLY, iid=777, member=False)
+        first = await enforce_interaction(it)
+        second = await enforce_interaction(it)
+        self.assertFalse(first)
+        self.assertFalse(second)
+        self.assertEqual(len(it.replies), 1)
+
+    async def test_autocomplete_rejection_sends_no_message(self):
+        it = Interaction(USER_ONLY, itype=4, member=False)
+        self.assertFalse(await enforce_interaction(it))
+        self.assertEqual(it.replies, [], "autocomplete cannot receive a message reply")
+
+    async def test_broken_response_does_not_allow_execution(self):
+        it = Interaction(USER_ONLY, member=False)
+
+        def boom():
+            raise RuntimeError("response destroyed")
+
+        class BadResponse:
+            is_done = staticmethod(boom)
+
+            async def send_message(self, *a, **k):
+                raise RuntimeError("cannot respond")
+
+        it._response_obj = BadResponse()
+        self.assertFalse(await enforce_interaction(it))
+
+    async def test_gate_internal_error_fails_closed(self):
+        class Exploding(Interaction):
+            @property
+            def _integration_owners(self):
+                raise RuntimeError("corrupt payload")
+
+        it = Exploding(GUILD_ONLY)
+        self.assertFalse(await enforce_interaction(it))
+
+
+# ─── 3. slash + context-menu + autocomplete ─────────────────────────────────
+
+class ApplicationCommandTests(unittest.IsolatedAsyncioTestCase):
+    """`CommandTree._call` — the seam every app command goes through.
+
+    A stand-in for the real dispatch is installed *before* the guards so the
+    wrapper under test wraps it; nothing here is a mock of the gate.
+    """
+
+    def setUp(self):
+        _reset()
+
+    async def asyncSetUp(self):
+        _reset()
+        self._original = discord.app_commands.CommandTree._call
+
+        async def inner(self, interaction, /):
+            SIDE_EFFECTS.append("dispatched")
+
+        discord.app_commands.CommandTree._call = inner
+        install_interaction_guards()
+        self._wrapped = discord.app_commands.CommandTree._call
+
+    async def asyncTearDown(self):
+        discord.app_commands.CommandTree._call = self._original
+
+    async def _run(self, interaction):
+        await self._wrapped(None, interaction)
+
+    async def test_slash_user_install_only_blocked(self):
+        it = Interaction(USER_ONLY, itype=2, member=False)
+        it.command = SimpleNamespace(qualified_name="shop")
+        await self._run(it)
+        self.assertEqual(SIDE_EFFECTS, [], "a User-Install slash command reached the callback")
+        self.assertTrue(it.command_failed)
+        self.assertEqual(it.replies[0]["content"], DENIAL_GUILD)
+
+    async def test_slash_guild_install_allowed(self):
+        it = Interaction(GUILD_ONLY, itype=2)
+        it.command = SimpleNamespace(qualified_name="shop")
+        await self._run(it)
+        self.assertEqual(SIDE_EFFECTS, ["dispatched"])
+        self.assertFalse(it.command_failed)
+        self.assertEqual(it.replies, [])
+
+    async def test_context_menu_user_install_only_blocked(self):
+        it = Interaction(USER_ONLY, itype=2, member=False)
+        it.command = SimpleNamespace(qualified_name="Give Coins")
+        it.data = {"name": "Give Coins", "type": 2}
+        await self._run(it)
+        self.assertEqual(SIDE_EFFECTS, [])
+        self.assertTrue(it.command_failed)
+
+    async def test_autocomplete_user_install_only_blocked(self):
+        # Regression guard: autocomplete returns before the tree's own
+        # interaction_check, so the gate must cover this seam independently.
+        it = Interaction(USER_ONLY, itype=4, member=False)
+        it.command = SimpleNamespace(qualified_name="shop")
+        await self._run(it)
+        self.assertEqual(SIDE_EFFECTS, [], "autocomplete reached its DB-backed callback")
+        self.assertTrue(it.command_failed)
+        self.assertEqual(it.replies, [], "autocomplete must not be answered with a message")
+
+    async def test_autocomplete_guild_install_allowed(self):
+        it = Interaction(GUILD_ONLY, itype=4)
+        it.command = SimpleNamespace(qualified_name="shop")
+        await self._run(it)
+        self.assertEqual(SIDE_EFFECTS, ["dispatched"])
+
+    async def test_both_installations_dispatch_once(self):
+        it = Interaction(BOTH, itype=2)
+        it.command = SimpleNamespace(qualified_name="inventory")
+        await self._run(it)
+        self.assertEqual(SIDE_EFFECTS, ["dispatched"], "must dispatch exactly once")
+
+
+# ─── 4. buttons, selects, modals ────────────────────────────────────────────
+
+class _CountingView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="A", custom_id="gated_btn")
+    async def a_button(self, interaction, button):
+        SIDE_EFFECTS.append("button")
+
+
+class _CountingSelect(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.select(
+        custom_id="gated_select",
+        placeholder="pick",
+        options=[discord.SelectOption(label="one", value="1")],
+    )
+    async def a_select(self, interaction, select):
+        SIDE_EFFECTS.append("select")
+
+
+class _CountingModal(discord.ui.Modal):
+    def __init__(self):
+        super().__init__(title="t", timeout=None)
+        self.submitted = False
+
+    async def on_submit(self, interaction):
+        SIDE_EFFECTS.append("modal")
+        self.submitted = True
+
+
+class ComponentTests(unittest.IsolatedAsyncioTestCase):
+    """The `_scheduled_task` coroutines that actually run the callbacks."""
+
+    def setUp(self):
+        _reset()
+
+    async def asyncSetUp(self):
+        _reset()
+
+    async def _click(self, view, interaction, component_type):
+        item = next(c for c in view.children
+                    if isinstance(c, component_type))
+        await view._scheduled_task(item, interaction)
+
+    async def test_button_user_install_only_blocked(self):
+        view = _CountingView()
+        it = Interaction(USER_ONLY, itype=3, member=False)
+        await self._click(view, it, discord.ui.Button)
+        self.assertEqual(SIDE_EFFECTS, [], "a User-Install button ran its callback")
+        self.assertEqual(it.replies[0]["content"], DENIAL_GUILD)
+
+    async def test_button_guild_install_allowed(self):
+        view = _CountingView()
+        it = Interaction(GUILD_ONLY, itype=3)
+        await self._click(view, it, discord.ui.Button)
+        self.assertEqual(SIDE_EFFECTS, ["button"])
+        self.assertEqual(it.replies, [])
+
+    async def test_select_user_install_only_blocked(self):
+        view = _CountingSelect()
+        it = Interaction(USER_ONLY, itype=3, member=False)
+        it.data = {"custom_id": "gated_select", "values": ["1"]}
+        await self._click(view, it, discord.ui.Select)
+        self.assertEqual(SIDE_EFFECTS, [])
+
+    async def test_select_guild_install_allowed(self):
+        view = _CountingSelect()
+        it = Interaction(GUILD_ONLY, itype=3)
+        it.data = {"custom_id": "gated_select", "values": ["1"]}
+        await self._click(view, it, discord.ui.Select)
+        self.assertEqual(SIDE_EFFECTS, ["select"])
+
+    async def test_modal_user_install_only_blocked(self):
+        modal = _CountingModal()
+        it = Interaction(USER_ONLY, itype=5, member=False)
+        await modal._scheduled_task(it, [], SimpleNamespace())
+        self.assertEqual(SIDE_EFFECTS, [], "a User-Install modal submission was processed")
+        self.assertFalse(modal.submitted)
+        self.assertEqual(it.replies[0]["content"], DENIAL_GUILD)
+
+    async def test_modal_guild_install_allowed(self):
+        modal = _CountingModal()
+        it = Interaction(GUILD_ONLY, itype=5)
+        await modal._scheduled_task(it, [], SimpleNamespace())
+        self.assertEqual(SIDE_EFFECTS, ["modal"])
+        self.assertTrue(modal.submitted)
+
+    async def test_view_override_cannot_bypass(self):
+        """A view whose own interaction_check returns True can't reopen the gate."""
+        class Permissive(discord.ui.View):
+            def __init__(self):
+                super().__init__(timeout=None)
+
+            async def interaction_check(self, interaction, /):
+                return True
+
+            @discord.ui.button(label="B", custom_id="permissive_btn")
+            async def b(self, interaction, button):
+                SIDE_EFFECTS.append("bypass")
+
+        view = Permissive()
+        it = Interaction(USER_ONLY, itype=3, member=False)
+        await self._click(view, it, discord.ui.Button)
+        self.assertEqual(SIDE_EFFECTS, [], "a permissive interaction_check bypassed the gate")
+
+
+# ─── 5. raw on_interaction listeners ────────────────────────────────────────
+
+class _ListenerClient(discord.Client):
+    def __init__(self):
+        super().__init__(intents=discord.Intents.none())
+        self.seen = []
+
+    async def on_interaction(self, interaction):
+        self.seen.append(interaction.id)
+        SIDE_EFFECTS.append("listener")
+
+
+class DispatchListenerTests(unittest.IsolatedAsyncioTestCase):
+    """The `on_interaction` event used by the custom-id fallback dispatchers."""
+
+    def setUp(self):
+        _reset()
+
+    async def asyncSetUp(self):
+        _reset()
+        self.client = _ListenerClient()
+        self.client.loop = asyncio.get_running_loop()
+        # Nero really is a member of GUILD.
+        self.client._connection._guilds = {
+            GUILD: SimpleNamespace(id=GUILD, unavailable=False, roles=[1])
+        }
+
+    def _interaction(self, owners, iid):
+        it = Interaction(owners, iid=iid)
+        it._client = self.client
+        return it
+
+    async def _dispatch(self, it):
+        # What ConnectionState captured at construction time.
+        self.client.dispatch("interaction", it)
+        await asyncio.sleep(0.01)
+
+    async def test_user_install_only_listener_suppressed(self):
+        await self._dispatch(self._interaction(USER_ONLY, 11))
+        self.assertEqual(self.client.seen, [])
+        self.assertEqual(SIDE_EFFECTS, [])
+
+    async def test_guild_install_listener_runs(self):
+        await self._dispatch(self._interaction(BOTH, 12))
+        self.assertEqual(self.client.seen, [12])
+
+    async def test_missing_metadata_listener_suppressed(self):
+        await self._dispatch(self._interaction(None, 13))
+        self.assertEqual(self.client.seen, [])
+
+    async def test_other_events_are_unaffected(self):
+        fired = []
+
+        class Other(discord.Client):
+            def __init__(self):
+                super().__init__(intents=discord.Intents.none())
+
+            async def on_message(self, message):
+                fired.append(message)
+
+        client = Other()
+        client.loop = asyncio.get_running_loop()
+        client.dispatch("message", SimpleNamespace(id=1))
+        await asyncio.sleep(0.01)
+        self.assertEqual(len(fired), 1, "the dispatch filter must only touch 'interaction'")
+
+
+# ─── 6. no side effects on rejection ────────────────────────────────────────
+
+class NoSideEffectTests(unittest.IsolatedAsyncioTestCase):
+    """A blocked interaction must not write anything, anywhere."""
+
+    def setUp(self):
+        _reset()
+
+    async def test_blocked_interaction_performs_no_database_or_role_work(self):
+        import importlib
+
+        calls = []
+
+        class Recorder:
+            """Stands in for the data layer; any call is a side effect."""
+
+            def __getattr__(self, name):
+                def record(*args, **kwargs):
+                    calls.append(name)
+                    return None
+                return record
+
+        # Patch the modules a callback would plausibly touch. The gate runs
+        # before any of them, so none may be called.
+        touched = {}
+        from utils import reward_engine, timed_ownership
+
+        for mod_name, attr in (
+            ("utils.timed_ownership", "reconcile_role_retentions"),
+            ("utils.timed_ownership", "cleanup_expired_holdings"),
+            ("utils.reward_engine", "give_reward"),
+        ):
+            mod = importlib.import_module(mod_name)
+            touched[(mod, attr)] = getattr(mod, attr)
+            setattr(mod, attr, Recorder())
+        try:
+            it = Interaction(USER_ONLY, iid=4242, member=False)
+            self.assertFalse(await enforce_interaction(it))
+            self.assertEqual(calls, [], f"a blocked interaction performed work: {calls}")
+            self.assertEqual(len(it.replies), 1)
+        finally:
+            for (mod, attr), original in touched.items():
+                setattr(mod, attr, original)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
+
+
+# ─── 7. the synced command payload ──────────────────────────────────────────
+
+class SyncedPayloadTests(unittest.TestCase):
+    """Second, independent layer: the command definitions Nero publishes.
+
+    The runtime gate is what refuses a User-Install invocation; this layer
+    stops the option being offered at all. Both are needed, so both are tested.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        import ast
+        import inspect
+
+        # Load `NeroCommandTree` from main.py without importing main.py (it
+        # validates DISCORD_TOKEN and starts a bot at module scope).
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "main.py")
+        source = open(path, encoding="utf-8").read()
+        tree_ast = ast.parse(source)
+        node = next(n for n in tree_ast.body
+                    if isinstance(n, ast.ClassDef) and n.name == "NeroCommandTree")
+        module = ast.Module(body=[node], type_ignores=[])
+        namespace = {"discord": discord}
+        exec(compile(module, path, "exec"), namespace)
+        cls.Tree = namespace["NeroCommandTree"]
+
+        client = SimpleNamespace(
+            http=object(),
+            _connection=SimpleNamespace(_command_tree=None),
+        )
+        cls.tree = cls.Tree(client)
+
+    def test_tree_pins_guild_install_only(self):
+        installs = self.tree.allowed_installs
+        self.assertTrue(installs.guild)
+        self.assertFalse(installs.user, "User Install must not be offered")
+
+    def test_tree_pins_guild_contexts_only(self):
+        contexts = self.tree.allowed_contexts
+        self.assertTrue(contexts.guild)
+        self.assertFalse(contexts.dm_channel)
+        self.assertFalse(contexts.private_channel)
+
+    def test_synced_payload_serialises_guild_only(self):
+        import discord.app_commands as ac
+
+        command = ac.Command(name="shop_probe", description="probe", callback=lambda i: None)
+        payload = command.to_dict(self.tree)
+        # Discord's wire enum: 0 = GUILD install / GUILD context.
+        self.assertEqual(payload.get("integration_types"), [0])
+        self.assertEqual(payload.get("contexts"), [0])
+
+    def test_every_command_in_the_codebase_inherits_the_default(self):
+        """No cog overrides integration_types/contexts, so the tree default rules."""
+        import re
+
+        offender = []
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        pattern = re.compile(r"allowed_(installs|contexts)\s*=")
+        for dirpath, dirnames, filenames in os.walk(os.path.join(root, "cogs")):
+            dirnames[:] = [d for d in dirnames if d != "__pycache__"]
+            for name in filenames:
+                if not name.endswith(".py"):
+                    continue
+                full = os.path.join(dirpath, name)
+                text = open(full, encoding="utf-8").read()
+                for match in pattern.finditer(text):
+                    offender.append(f"{os.path.relpath(full, root)}:{match.group(0)}")
+        self.assertEqual(
+            offender, [],
+            "a command overrides the guild-install default and would be published "
+            f"with a wider integration scope: {offender}")
+
+
+# ─── 8. install idempotency ─────────────────────────────────────────────────
+
+class GuardInstallationTests(unittest.TestCase):
+    """`install_interaction_guards` must be safe to call from several entrypoints."""
+
+    def test_repeated_calls_do_not_stack_wrappers(self):
+        import utils.security_gate as sg
+
+        before = discord.app_commands.CommandTree._call
+        for _ in range(5):
+            self.assertTrue(install_interaction_guards())
+        after = discord.app_commands.CommandTree._call
+        self.assertIs(before, after, "the gate was wrapped more than once")
+        self.assertTrue(sg._is_gated(after))
+
+    def test_a_replaced_hook_is_gated_again(self):
+        """If something swaps the hook out, a later install must re-wrap it."""
+        import utils.security_gate as sg
+
+        original = discord.app_commands.CommandTree._call
+        try:
+            async def replacement(self, interaction, /):
+                return None
+
+            discord.app_commands.CommandTree._call = replacement
+            self.assertFalse(sg._is_gated(replacement))
+            install_interaction_guards()
+            self.assertTrue(sg._is_gated(discord.app_commands.CommandTree._call))
+        finally:
+            discord.app_commands.CommandTree._call = original

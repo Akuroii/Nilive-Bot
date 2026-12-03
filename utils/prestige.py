@@ -185,6 +185,27 @@ async def _resolve_booster(bot, guild_id: int, user_id: int) -> bool:
     return is_booster(await _resolve_member(bot, guild_id, user_id))
 
 
+async def _fetch_authoritative_member(bot, guild_id: int, user_id: int):
+    """A member fetched *now*, or None. Never falls back to the gateway cache.
+
+    Used where cached state is not acceptable evidence (Booster-gated grants).
+    Returns None — never raises — so the caller can fail closed with its own
+    domain error instead of surfacing a discord.py exception.
+    """
+    if bot is None:
+        return None
+    guild = bot.get_guild(guild_id)
+    if guild is None:
+        return None
+    fetch = getattr(guild, "fetch_member", None)
+    if not callable(fetch):
+        return None  # cannot verify -> caller fails closed
+    try:
+        return await fetch(user_id)
+    except Exception:
+        return None
+
+
 # ── Config ──────────────────────────────────────────────────────────────
 
 async def _seed_tier_rows(db, guild_id: int) -> None:
@@ -317,7 +338,91 @@ async def has_vi_activation(guild_id: int, user_id: int) -> bool:
     return row is not None
 
 
-async def _reconcile_vi_activation(db, guild_id, user_id, member, *, observed_at=None):
+# Sentinel for "this evidence cannot settle the question either way".
+UNDETERMINED = "undetermined"
+
+
+def booster_evidence(member) -> tuple:
+    """Classify a member snapshot's boost evidence. Returns ``(is_boosting, timestamp)``.
+
+    Never raises, and never mistakes "no evidence" for "not boosting" — that
+    distinction is the whole point:
+
+      * ``(None, None)``  the snapshot carries no readable ``premium_since``
+        attribute at all (a partial payload, a stale object built before the
+        field existed, or a test double). We cannot say either way.
+      * ``(False, None)`` the attribute is present and ``None`` — Discord's own
+        representation of "not currently boosting this guild".
+      * ``(True, ts)``    present, set, and a usable timestamp.
+      * ``(UNDETERMINED, None)`` present and set, but unparseable or in the
+        future — never treat that as proof of anything.
+
+    ``discord.Member`` always has the attribute (it is assigned unconditionally
+    in ``Member.__init__``), so for real gateway memberships the middle two
+    cases are the only ones that occur. The first case exists for the partial
+    payloads and event snapshots above.
+    """
+    if member is None or not hasattr(member, "premium_since"):
+        return None, None
+    raw = member.premium_since
+    if raw is None:
+        return False, None
+    stamp = _utc_timestamp(raw)
+    now = datetime.now(timezone.utc)
+    if stamp is None or stamp > now:
+        return UNDETERMINED, None
+    return True, stamp
+
+
+async def _fetch_member_from_guild(guild, guild_id: int, user_id: int):
+    """Fetch `user_id` from `guild` now. Returns None when that is impossible."""
+    if guild is None or getattr(guild, "id", None) != guild_id:
+        return None
+    fetch = getattr(guild, "fetch_member", None)
+    if not callable(fetch):
+        return None
+    try:
+        fresh = await fetch(user_id)
+    except Exception:
+        return None
+    if fresh is None or getattr(fresh, "id", None) != user_id:
+        return None
+    return fresh
+
+
+def _session_verdict(evidence, activated, now):
+    """Classify a boost snapshot against a stored activation.
+
+    Returns ``"current"`` (this activation belongs to the live session),
+    ``"stale"`` (the snapshot positively proves a different/no session) or
+    ``"unknown"`` (the snapshot cannot decide, e.g. no `premium_since`
+    attribute or an unparseable value). Only ``"stale"`` may delete.
+    """
+    boosting, started = evidence
+    if boosting is None or boosting is UNDETERMINED:
+        return "unknown"
+    if boosting is False:
+        return "stale" if activated is not None else "unknown"
+    if started is None or activated is None:
+        return "unknown"
+    if started <= activated <= now:
+        return "current"
+    if started > activated:
+        return "stale"
+    return "unknown"
+
+
+async def _reconcile_vi_activation(db, guild_id, user_id, member, *,
+                                   observed_at=None, verified=False, guild=None):
+    """Return "activation is current", deleting it only on authoritative proof.
+
+    A decision to *delete* is never taken from ``member`` alone: that argument
+    is routinely a gateway cache read, and the cache keeps the last payload it
+    received (a member who started boosting seconds ago still reads as
+    non-boosting; one whose boost just ended still reads as boosting). Deletion
+    therefore requires an authoritative fetch taken on this call. If the guild
+    cannot be fetched from, the row is preserved for a later pass.
+    """
     # Missing context/fetch failure is NOT evidence of expiry. A bare boolean
     # cannot prove that this is the same boost session as the activation.
     if member is None or getattr(member, "id", None) != user_id:
@@ -328,27 +433,56 @@ async def _reconcile_vi_activation(db, guild_id, user_id, member, *, observed_at
         (guild_id, user_id))).fetchone()
     if row is None:
         return False
-    # The cache may have advanced while SQLite was being awaited.
-    guild = getattr(member, "guild", None)
+    # The cache may have advanced while SQLite was being awaited. `guild` is
+    # the client guild the caller resolved (preferred); `member.guild` is the
+    # fallback for callers that only have the member.
+    if guild is None:
+        guild = getattr(member, "guild", None)
     if guild is not None:
-        if guild.id != guild_id:
+        if getattr(guild, "id", None) != guild_id:
             return False
         member = guild.get_member(user_id) or member
-    if getattr(member, "id", None) != user_id or not hasattr(member, "premium_since"):
+    if getattr(member, "id", None) != user_id:
         return False
-    started = _utc_timestamp(member.premium_since)
+    # N1: an unreadable or unverifiable snapshot is NOT evidence of expiry.
+    # Only a positively confirmed "not boosting" (premium_since present and
+    # None) may ever delete an activation; anything undetermined is preserved
+    # for a later, better-informed pass.
     now = datetime.now(timezone.utc)
-    if member.premium_since is not None and (started is None or started > now):
-        return False  # malformed/unverifiable context is not confirmed expiry
     activated = _utc_timestamp(row[0])
-    if (started is not None and activated is not None
-            and started <= activated <= now):
-        return True
-    # Preserve a cycle created after this observation began, even if it was
-    # committed before SELECT. A later fresh lookup can reconcile it. Invalid
-    # future timestamps are not legitimate cycles.
-    if activated is not None and observed_at < activated <= now:
+    # A row whose timestamp cannot be parsed, or that claims to have been
+    # created in the future, can never certify the current session. It is
+    # invalid on its own terms, independent of boost state, so removing it is
+    # not a destructive decision about a live activation: the member can
+    # re-activate for free. This is the only deletion not gated by a fetch.
+    if activated is None or activated > now:
+        await db.execute(
+            "DELETE FROM prestige_vi_activations WHERE guild_id=? AND user_id=? AND activated_at IS ?",
+            (guild_id, user_id, row[0]))
         return False
+    # Preserve a cycle created after this observation began, even if it was
+    # committed before SELECT. A later fresh lookup can reconcile it.
+    if observed_at < activated <= now:
+        return False
+    verdict = _session_verdict(booster_evidence(member), activated, now)
+    if verdict == "current":
+        # Granting on a cache read is safe: a stale "boosting" can only ever
+        # hand the member the tier they had a moment ago.
+        return True
+    if verdict == "unknown":
+        return False
+    # N1: `member` was a cache read, and a cache read may not authorize a
+    # delete. Confirm with a fetch taken now; delete only if that new evidence
+    # independently proves the activation belongs to a different session.
+    if not verified:
+        fresh = await _fetch_member_from_guild(guild, guild_id, user_id)
+        if fresh is None:
+            return False  # cannot confirm -> never destroy
+        confirmed = _session_verdict(booster_evidence(fresh), activated, now)
+        if confirmed == "current":
+            return True  # the fetch proved this activation is the live session
+        if confirmed != "stale":
+            return False
     # Compare-and-delete also protects replacement between SELECT and DELETE.
     await db.execute(
         "DELETE FROM prestige_vi_activations WHERE guild_id=? AND user_id=? AND activated_at IS ?",
@@ -425,6 +559,12 @@ async def get_effective_prestige(guild_id: int, user_id: int,
     """
     observed_at = datetime.now(timezone.utc)
     permanent = await get_permanent_prestige(guild_id, user_id)
+    resolved_guild = None
+    if bot is not None:
+        try:
+            resolved_guild = bot.get_guild(guild_id)
+        except Exception:
+            resolved_guild = None
     if member is None:
         member = await _resolve_member(bot, guild_id, user_id)
     else:
@@ -441,8 +581,14 @@ async def get_effective_prestige(guild_id: int, user_id: int,
                 except Exception:
                     return permanent  # unknown: neither grant nor erase VI
             member = current
+    # NOTE: `member` here may be a plain cache read, and that is fine for
+    # *granting* VI. `_reconcile_vi_activation` will not delete the activation
+    # on cache evidence alone (N1) — it confirms with a fetch first, and only
+    # that path pays for one, so hot earn paths stay cache-only.
     async with aiosqlite.connect(DB_PATH) as db:
-        active = await _reconcile_vi_activation(db, guild_id, user_id, member, observed_at=observed_at)
+        active = await _reconcile_vi_activation(
+            db, guild_id, user_id, member, observed_at=observed_at,
+            guild=resolved_guild)
         await db.commit()
     return BOOSTER_TIER if active else permanent
 
@@ -687,9 +833,17 @@ async def activate_booster_prestige(guild_id: int, user_id: int,
     except ShopValidationError as exc:
         raise PrestigeError(str(exc)) from exc
 
-    # Resolve external Discord state before taking SQLite's write lock. A
-    # caller-supplied boolean never authorizes a purchase, even with no bot.
-    member = await _resolve_member(bot, guild_id, user_id)
+    # Resolve external Discord state before taking SQLite's write lock.
+    #
+    # N2: Booster status gates a free, irrevocable-looking grant, so the gateway
+    # cache is never consulted — not even as a fallback. `guild.get_member` can
+    # still report "boosting" after the boost was removed, and can still report
+    # "not boosting" for a member who just started, because the cache only
+    # advances when the gateway delivers the update. Only a member fetched *now*
+    # is authoritative. A fetch failure (or a client that cannot fetch at all)
+    # fails closed: no activation, no charge, no receipt. A caller-supplied
+    # boolean never authorizes a purchase, even with no bot.
+    member = await _fetch_authoritative_member(bot, guild_id, user_id)
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
         try:
@@ -708,9 +862,8 @@ async def activate_booster_prestige(guild_id: int, user_id: int,
                 listing["price"], listing["prestige_tier"], listing["price_diamonds"])
             if tier != BOOSTER_TIER:
                 raise PrestigeError("This listing is not Prestige VI.")
-            guild = bot.get_guild(guild_id) if bot is not None else None
-            if guild is not None:
-                member = guild.get_member(user_id) or member
+            # Deliberately no `guild.get_member` re-read here: `member` is the
+            # authoritative fetch taken above, and the cache is not evidence.
             if not (member is not None and getattr(member, "id", None) == user_id
                     and getattr(member, "premium_since", None)):
                 raise PrestigeError("Prestige VI is a Booster-only tier.")
@@ -724,7 +877,9 @@ async def activate_booster_prestige(guild_id: int, user_id: int,
             now = datetime.now(timezone.utc)
             if started is None or started > now:
                 raise PrestigeError("Current Booster status could not be verified.")
-            if await _reconcile_vi_activation(db, guild_id, user_id, member):
+            # `member` here is the authoritative fetch taken before the lock,
+            # so a stale-cache deletion check is unnecessary and unsafe.
+            if await _reconcile_vi_activation(db, guild_id, user_id, member, verified=True):
                 raise PrestigeError("Prestige VI is already activated on your account.")
             await db.execute(
                 "INSERT INTO prestige_vi_activations (guild_id,user_id,activated_at) VALUES (?,?,?)",

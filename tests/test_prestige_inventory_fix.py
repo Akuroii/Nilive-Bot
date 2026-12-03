@@ -477,7 +477,7 @@ class PrestigeInventoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(wallet.TAB_PRESTIGE, wallet.TAB_ORDER)
         self.assertEqual(len(wallet.TAB_ORDER),7)
         self.assertEqual(wallet.TAB_META[wallet.TAB_ITEMS]["emoji"], "<:Teko_Item:1570928394454040597>")
-        self.assertEqual(wallet.TAB_META[wallet.TAB_COLORS]["emoji"], "<:colorsbuttnonero:1576417106386485358>")
+        self.assertEqual(wallet.TAB_META[wallet.TAB_COLORS]["emoji"], "<:colorsbuttnonero:1577807407646507038>")
         self.assertEqual(wallet.TAB_META[wallet.TAB_POTIONS]["emoji"], "<:xp_potion:1576417373206872065>")
         self.assertEqual(wallet.TAB_META[wallet.TAB_TITLES]["emoji"], "<:NameTag:1562903247998427156>")
         self.assertEqual(wallet.TAB_META[wallet.TAB_PRESTIGE]["emoji"], "⭐")

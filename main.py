@@ -109,7 +109,37 @@ class NeroCommandTree(discord.app_commands.CommandTree):
     restrictions, cooldowns) is unchanged from the old function.
     """
 
+    def __init__(self, client):
+        # GUILD-INSTALL-ONLY, layer 2 of 2. The runtime gate below is what
+        # actually refuses a User-Install invocation; this stops the command
+        # definitions from ever being published to User-Install clients in the
+        # first place, so the option is not offered to begin with.
+        #
+        # `allowed_installs`/`allowed_contexts` are merged into every command
+        # payload the tree syncs. Both must be declared together: Discord
+        # rejects a USER_INSTALL command restricted to guild contexts, so the
+        # default must be `contexts=[guild]` for `integration_types` to be
+        # narrowed to guild_install at all. No command in this repository sets
+        # its own allowed_installs/allowed_contexts, so this covers them all.
+        super().__init__(
+            client,
+            allowed_installs=discord.app_commands.AppInstallationType(guild=True, user=False),
+            allowed_contexts=discord.app_commands.AppCommandContext(
+                guild=True, dm_channel=False, private_channel=False),
+        )
+
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        # GUILD-INSTALL-ONLY: every application command (and autocomplete that
+        # reaches here) is authorized against its installation context before
+        # any command-specific gating, database read or callback runs. The
+        # same check is installed on the dispatch paths this method never sees
+        # (autocomplete, buttons, selects, modals) by
+        # utils.security_gate.install_interaction_guards().
+        from utils.security_gate import enforce_interaction
+
+        if not await enforce_interaction(interaction):
+            return False
+
         if interaction.guild is None or interaction.command is None:
             return True
 
@@ -154,6 +184,13 @@ class NeroCommandTree(discord.app_commands.CommandTree):
 bot = commands.Bot(command_prefix="!", intents=intents, tree_cls=NeroCommandTree,
                    case_insensitive=True, owner_ids=set(TRUSTED_DISCORD_IDS))
 bot.gateway_coordinator = GuildLifecycleCoordinator(bot)
+
+# GUILD-INSTALL-ONLY: gate the interaction paths the tree check cannot see —
+# autocomplete (which the tree dispatches before running any check), component
+# interactions and modal submissions. Installed before the client logs in so no
+# dispatch can slip through an unguarded window. Idempotent.
+from utils.security_gate import install_interaction_guards
+install_interaction_guards()
 
 _status_index = 0
 
