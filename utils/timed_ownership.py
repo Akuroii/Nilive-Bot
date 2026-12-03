@@ -1009,7 +1009,7 @@ async def prestige_role_entitled_ids(guild_id: int, user_id: int, *,
     entitled: set[int] = set()
     member = _resolve_member_from_bot(bot, guild_id, user_id, member)
     try:
-        from utils.prestige import get_effective_prestige
+        from utils.prestige import BOOSTER_TIER, get_effective_prestige
         prestige_enabled = True
         async with aiosqlite.connect(DB_PATH) as db:
             row = (await (await db.execute(
@@ -1020,6 +1020,21 @@ async def prestige_role_entitled_ids(guild_id: int, user_id: int, *,
         if prestige_enabled:
             effective_tier = await get_effective_prestige(
                 guild_id, user_id, bot=bot, member=member)
+            if int(effective_tier or 0) != BOOSTER_TIER:
+                # N1: get_effective_prestige already protects the VI
+                # activation row itself from deletion on uncertain evidence,
+                # but it still collapses "uncertain" into a plain integer
+                # (permanent tier) here — which a caller deciding whether to
+                # REMOVE a role cannot tell apart from a confirmed "no VI".
+                # Re-check explicitly before letting that silence stand in
+                # for confirmed non-entitlement.
+                from utils.prestige import vi_status_uncertain
+                async with aiosqlite.connect(DB_PATH) as _db:
+                    uncertain = await vi_status_uncertain(_db, guild_id, user_id, member)
+                if uncertain:
+                    raise EntitlementCheckError(
+                        "Prestige VI boost status could not be determined "
+                        "for this member (uncertain, not confirmed absent).")
             if int(effective_tier or 0) > 0:
                 async with aiosqlite.connect(DB_PATH) as db:
                     cursor = await db.execute(
@@ -1067,7 +1082,17 @@ async def booster_role_entitlements(guild_id: int, user_id: int, *,
         except (TypeError, ValueError):
             continue
     try:
+        from utils.boost_ledger import get_session_boost_count
         async with aiosqlite.connect(DB_PATH) as db:
+            if not boost_count_known:
+                ledger_lvl, ledger_confirmed = await get_session_boost_count(
+                    int(guild_id), int(user_id),
+                    getattr(member, "premium_since", None), db=db,
+                )
+                if ledger_lvl > boost_level:
+                    boost_level = ledger_lvl
+                if ledger_confirmed:
+                    boost_count_known = True
             boost_enabled = True
             cursor = await db.execute(
                 "SELECT enabled, boost1_role_id, boost2_role_id "
@@ -1649,11 +1674,13 @@ GRANT_TOKENS = frozenset({
 FAMILY_TOKENS = frozenset({"level", "prestige", "booster"})
 
 #: Sources whose retiring grant is already invisible by the time the removal
-#: runs: the Twitch poller writes `is_live = 0` before `_go_offline`, and the MVP
-#: rollover writes the new winner's `mvp_history` row first. Excluding them would
-#: hide a SECOND live configuration of the same source that still grants the
-#: role, so they exclude nothing.
-PASS_THROUGH_TOKENS = frozenset({"twitch", "mvp"})
+#: runs: the Twitch poller writes `is_live = 0` before `_go_offline`, the MVP
+#: rollover writes the new winner's `mvp_history` row first, and ReactionRoles
+#: or CustomCommands removals ask whether Shop, Level, Prestige, Booster,
+#: Twitch or MVP still justifies the role. Excluding them would hide a SECOND
+#: live configuration of the same source that still grants the role, so they
+#: exclude nothing.
+PASS_THROUGH_TOKENS = frozenset({"twitch", "mvp", "reaction_role", "custom_command"})
 
 
 def _retiring_tokens(retiring) -> frozenset[str]:

@@ -77,8 +77,20 @@ def member(booster=False, user=USER):
 
 
 def bot_for(person, guild=GUILD):
-    server = SimpleNamespace(id=guild, owner_id=99, get_role=lambda _id: None,
-                             get_member=lambda uid: person if uid == person.id else None)
+    # fetch_member mirrors a live Discord fetch for the same person by
+    # default (member still present) — code that requires an authoritative,
+    # just-fetched member (e.g. N2: Booster VI activation) exercises the
+    # same path it does against the real gateway. A test for a stale/removed
+    # member can replace server.fetch_member with its own AsyncMock/raiser.
+    async def _fetch_member(uid, _person=person):
+        if uid == _person.id:
+            return _person
+        raise LookupError(f"member {uid} not found")
+
+    server = SimpleNamespace(
+        id=guild, owner_id=99, get_role=lambda _id: None,
+        get_member=lambda uid: person if uid == person.id else None,
+        fetch_member=AsyncMock(side_effect=_fetch_member))
     return SimpleNamespace(get_guild=lambda gid: server if gid == guild else None)
 
 
