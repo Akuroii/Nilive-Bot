@@ -109,6 +109,24 @@ class NeroCommandTree(discord.app_commands.CommandTree):
     restrictions, cooldowns) is unchanged from the old function.
     """
 
+    # Exact allowlist of standalone CHAT_INPUT Slash Commands visible to
+    # ordinary members by default. Every other Slash Command (and any future
+    # command group) receives discord.Permissions() (value 0 -> admin-only by
+    # default in Discord's UI) at registration time. ContextMenu commands are
+    # intentionally untouched. Kept inside NeroCommandTree so AST-isolated
+    # tests (scripts/test_guild_install_only.py) execute with only `discord`.
+    PUBLIC_SLASH_COMMANDS = frozenset({
+        "streak",
+        "rank",
+        "level",
+        "leaderboard",
+        "give",
+        "inventory",
+        "wallet",
+        "missions",
+        "richest",
+    })
+
     def __init__(self, client):
         # GUILD-INSTALL-ONLY, layer 2 of 2. The runtime gate below is what
         # actually refuses a User-Install invocation; this stops the command
@@ -127,6 +145,24 @@ class NeroCommandTree(discord.app_commands.CommandTree):
             allowed_contexts=discord.app_commands.AppCommandContext(
                 guild=True, dm_channel=False, private_channel=False),
         )
+
+    def add_command(
+        self,
+        command,
+        /,
+        *,
+        guild=discord.utils.MISSING,
+        guilds=discord.utils.MISSING,
+        override: bool = False,
+    ):
+        if isinstance(command, (discord.app_commands.Command, discord.app_commands.Group)):
+            root = command.root_parent or command
+            if (
+                isinstance(root, discord.app_commands.Group)
+                or root.name not in self.PUBLIC_SLASH_COMMANDS
+            ):
+                root.default_permissions = discord.Permissions()
+        return super().add_command(command, guild=guild, guilds=guilds, override=override)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         # GUILD-INSTALL-ONLY: every application command (and autocomplete that
