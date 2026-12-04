@@ -144,9 +144,19 @@
                     <select id="sd-action-option-root" class="form-input"></select>
                     <span class="sd-muted">Options are loaded from this root’s direct family and the root itself is never a choice.</span>
                 </div>
-                <div id="sd-action-select-settings" class="sd-action-add-row" hidden>
-                    <label class="sd-filter-label" for="sd-action-placeholder">Select placeholder</label>
-                    <input id="sd-action-placeholder" class="form-input" type="text" maxlength="150" placeholder="Select…">
+                <div id="sd-action-select-settings" class="sd-action-select-settings" hidden>
+                    <div class="sd-action-add-row sd-action-menu-toolbar">
+                        <strong>Select Menus</strong>
+                        <span id="sd-action-menu-count" class="sd-muted">1 of 5 Select Menus</span>
+                        <button id="sd-action-add-menu" class="btn btn-secondary" type="button">Add Select Menu</button>
+                    </div>
+                    <ol id="sd-action-menus" class="sd-action-menu-list" aria-label="Ordered Select Menus"></ol>
+                    <div id="sd-action-menu-target-row" class="sd-action-add-row" hidden>
+                        <label class="sd-filter-label" for="sd-action-menu-target">Add new choice to</label>
+                        <select id="sd-action-menu-target" class="form-input"></select>
+                        <span id="sd-action-menu-hint" class="sd-muted">Each menu accepts 1–25 choices; Discord allows up to five component rows.</span>
+                    </div>
+                    <p class="sd-muted">Each Select Menu accepts one choice at a time; selecting from any menu routes only that choice to the existing Shop purchase flow. Discord allows 1–25 options per menu and up to five component rows per message.</p>
                 </div>
                 <ol id="sd-action-entries" class="sd-action-list" aria-label="Ordered purchase action entries"></ol>
                 <div class="sd-action-footer">

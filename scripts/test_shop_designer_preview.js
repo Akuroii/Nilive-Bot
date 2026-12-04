@@ -18,6 +18,11 @@ function deepText(node) {
     return (node._text || '') + ' ' + (node._html || '') + ' ' + (node.children || []).map(deepText).join(' ');
 }
 async function tick() { await new Promise(resolve => setTimeout(resolve, 0)); }
+function selectPlaceholder(root, index) {
+    return root.querySelector('#sd-action-menus').querySelectorAll('input').find(function (input) {
+        return input.getAttribute('data-menu-index') === String(index || 0);
+    });
+}
 
 const rootDir = path.join(__dirname, '..');
 const js = (...parts) => path.join(rootDir, 'dashboard', 'static', 'js', ...parts);
@@ -83,6 +88,48 @@ async function main() {
         js('embed/views/inspector.js'), js('shop-publisher.js'), js('shop-designer.js'),
     ].forEach(file => vm.runInContext(fs.readFileSync(file, 'utf8'), sandbox, { filename: path.basename(file) }));
     const shared = window.NERO.shopPublisherPreview;
+
+    const selectEmojiPreview = dom.document.createElement('div');
+    const familyEmoji = '👨‍👩‍👧‍👦';
+    shared.renderPurchase(dom.document, selectEmojiPreview, {
+        kind: 'product_select',
+        entries: [
+            { product_id: 7, label: 'Family choice', emoji: familyEmoji },
+            { product_id: 5, label: 'Static choice', emoji: '<:coin:123456789012345678>' },
+            { product_id: 8, label: 'Animated choice', emoji: '<a:loading:123456789012345679>' },
+            { product_id: 10, label: 'Malformed choice', emoji: '<:coin:bad-id>' },
+            { product_id: 11, label: 'Empty choice', emoji: '' },
+        ],
+        menus: [{
+            placeholder: 'Choose an option',
+            entries: [
+                { product_id: 7, label: 'Family choice', emoji: familyEmoji },
+                { product_id: 5, label: 'Static choice', emoji: '<:coin:123456789012345678>' },
+                { product_id: 8, label: 'Animated choice', emoji: '<a:loading:123456789012345679>' },
+                { product_id: 10, label: 'Malformed choice', emoji: '<:coin:bad-id>' },
+                { product_id: 11, label: 'Empty choice', emoji: '' },
+            ],
+        }],
+    });
+    const selectEmojiOptions = selectEmojiPreview.querySelectorAll('.sp-select-option');
+    assert(selectEmojiOptions.length === 5 && deepText(selectEmojiOptions[0]).includes(familyEmoji) &&
+        deepText(selectEmojiOptions[0]).includes('Family choice') &&
+        selectEmojiOptions[0].querySelectorAll('img').length === 0,
+        'Select Option Preview keeps a composed Unicode emoji and its label as text');
+    assert(selectEmojiOptions[1].querySelectorAll('img')[0].getAttribute('src') ===
+        'https://cdn.discordapp.com/emojis/123456789012345678.png?size=32&quality=lossless' &&
+        deepText(selectEmojiOptions[1]).includes('Static choice'),
+        'Select Option Preview renders static custom emoji as an image without losing the label');
+    assert(selectEmojiOptions[2].querySelectorAll('img')[0].getAttribute('src') ===
+        'https://cdn.discordapp.com/emojis/123456789012345679.gif?size=32&quality=lossless' &&
+        deepText(selectEmojiOptions[2]).includes('Animated choice'),
+        'Select Option Preview renders animated custom emoji as a GIF without losing the label');
+    assert(!deepText(selectEmojiOptions[3]).includes('<:coin:bad-id>') &&
+        deepText(selectEmojiOptions[3]).includes('Malformed choice') &&
+        selectEmojiOptions[3].querySelectorAll('img').length === 0 &&
+        selectEmojiOptions[4].querySelectorAll('img').length === 0,
+        'invalid and empty Select Option emoji values are omitted without breaking their labels');
+
     let purchaseHelperCalls = 0;
     const originalPurchase = shared.renderPurchase;
     shared.renderPurchase = function () { purchaseHelperCalls += 1; return originalPurchase.apply(this, arguments); };
@@ -179,8 +226,9 @@ async function main() {
     alphaLabel.value = 'Alpha choice'; productSelectEntries.dispatch('input', { target: alphaLabel });
     alphaDescription.value = 'Choose Alpha'; productSelectEntries.dispatch('input', { target: alphaDescription });
     alphaEmoji.value = '⚔️'; productSelectEntries.dispatch('input', { target: alphaEmoji });
-    root.querySelector('#sd-action-placeholder').value = 'Pick one';
-    root.querySelector('#sd-action-placeholder').dispatch('input');
+    const productSelectPlaceholder = selectPlaceholder(root, 0);
+    productSelectPlaceholder.value = 'Pick one';
+    root.querySelector('#sd-action-menus').dispatch('input', { target: productSelectPlaceholder });
     root.querySelector('#sd-action-validate').dispatch('click');
     assert(pendingPreviews.length === 3, 'Product Select validation makes one request to the existing Preview endpoint');
     const selectBody = pendingPreviews[2].body;
@@ -204,8 +252,9 @@ async function main() {
     const optionEntries = root.querySelector('#sd-action-entries');
     const optionBody = optionEntries.children.map(entry => entry.getAttribute('data-action-product-id')).join(',');
     assert(optionBody === '8,10', 'Option Select entries are direct options in their configured order');
-    root.querySelector('#sd-action-placeholder').value = 'Choose duration';
-    root.querySelector('#sd-action-placeholder').dispatch('input');
+    const optionSelectPlaceholder = selectPlaceholder(root, 0);
+    optionSelectPlaceholder.value = 'Choose duration';
+    root.querySelector('#sd-action-menus').dispatch('input', { target: optionSelectPlaceholder });
     root.querySelector('#sd-action-validate').dispatch('click');
     assert(pendingPreviews.length === 4, 'Option Select validation uses the existing Preview endpoint');
     const optionRequest = pendingPreviews[3].body;

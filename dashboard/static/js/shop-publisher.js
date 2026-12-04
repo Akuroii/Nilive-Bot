@@ -66,6 +66,27 @@ window.NERO = window.NERO || {};
         while (node.firstChild) node.removeChild(node.firstChild);
     }
 
+    function appendComponentEmoji(doc, container, raw) {
+        raw = String(raw || '').trim();
+        if (!raw) return false;
+        var match = /^<(a?):([A-Za-z0-9_]{2,32}):(\d+)>$/.exec(raw);
+        if (match) {
+            var image = el(doc, 'img', 'sp-buy-emoji sp-buy-custom-emoji');
+            image.setAttribute('src', 'https://cdn.discordapp.com/emojis/' + match[3] +
+                (match[1] ? '.gif' : '.png') + '?size=32&quality=lossless');
+            image.setAttribute('alt', ':' + match[2] + ':');
+            image.setAttribute('title', ':' + match[2] + ':');
+            image.setAttribute('draggable', 'false');
+            container.appendChild(image);
+            return true;
+        }
+        // Custom-token-like input that failed the exact parser is omitted just
+        // as the publication serializer omits it; never expose broken markup.
+        if (raw.indexOf('<') !== -1 || raw.indexOf('>') !== -1) return false;
+        container.appendChild(el(doc, 'span', 'sp-buy-emoji', raw));
+        return true;
+    }
+
     // ── Pickers ─────────────────────────────────────────────────
     // Template picker: plain options, template names (embed_templates) —
     // names-only catalog (explicit final Step 0 contract, Q2#12 closed
@@ -233,24 +254,38 @@ window.NERO = window.NERO || {};
             action.entries.forEach(function (entry) {
                 var button = el(doc, 'span', 'sp-buy-button');
                 if (entry.free) button.className += ' sp-buy-free';
-                if (entry.emoji) button.appendChild(el(doc, 'span', 'sp-buy-emoji', entry.emoji));
-                button.appendChild(el(doc, 'span', 'sp-buy-text', entry.label || ''));
+                var hasEmoji = appendComponentEmoji(doc, button, entry.emoji);
+                if (entry.label) button.appendChild(el(doc, 'span', 'sp-buy-text', entry.label));
+                else if (!hasEmoji) button.appendChild(el(doc, 'span', 'sp-buy-text', 'Buy'));
                 row.appendChild(button);
             });
         } else {
-            var select = el(doc, 'div', 'sp-select-mock');
-            select.appendChild(el(doc, 'div', 'sp-select-placeholder',
-                (action.placeholder || 'Select…') + ' ▾'));
-            action.entries.forEach(function (entry) {
-                var option = el(doc, 'div', 'sp-select-option');
-                option.appendChild(el(doc, 'span', 'sp-buy-text',
-                    (entry.emoji ? entry.emoji + ' ' : '') + (entry.label || '')));
-                if (entry.description) {
-                    option.appendChild(el(doc, 'span', 'sp-select-desc', entry.description));
-                }
-                select.appendChild(option);
+            var menus = Array.isArray(action.menus) && action.menus.length
+                ? action.menus
+                : [{
+                    placeholder: action.placeholder,
+                    component_custom_id: action.component_custom_id,
+                    entries: action.entries,
+                }];
+            menus.forEach(function (menu, index) {
+                menu = menu || {};
+                var group = el(doc, 'div', 'sp-select-group');
+                if (menus.length > 1) group.appendChild(el(doc, 'div', 'sp-select-title', 'Select Menu ' + (index + 1)));
+                var select = el(doc, 'div', 'sp-select-mock');
+                select.appendChild(el(doc, 'div', 'sp-select-placeholder',
+                    (menu.placeholder || ('Select Menu ' + (index + 1) + '…')) + ' ▾'));
+                (menu.entries || []).forEach(function (entry) {
+                    var option = el(doc, 'div', 'sp-select-option');
+                    appendComponentEmoji(doc, option, entry.emoji);
+                    if (entry.label) option.appendChild(el(doc, 'span', 'sp-buy-text', entry.label));
+                    if (entry.description) {
+                        option.appendChild(el(doc, 'span', 'sp-select-desc', entry.description));
+                    }
+                    select.appendChild(option);
+                });
+                group.appendChild(select);
+                row.appendChild(group);
             });
-            row.appendChild(select);
         }
         container.appendChild(row);
 
@@ -264,6 +299,18 @@ window.NERO = window.NERO || {};
             });
             meta.appendChild(doc.createTextNode(
                 ' — green buttons handled by the existing shop purchase mechanism.'));
+        } else if (Array.isArray(action.menus) && action.menus.length) {
+            action.menus.forEach(function (menu, index) {
+                if (index) meta.appendChild(doc.createTextNode(' · '));
+                meta.appendChild(el(doc, 'code', '', 'Menu ' + (index + 1) + ' custom_id: ' + (menu.component_custom_id || '')));
+                meta.appendChild(doc.createTextNode(' · values '));
+                (menu.entries || []).forEach(function (entry, entryIndex) {
+                    if (entryIndex) meta.appendChild(doc.createTextNode(', '));
+                    meta.appendChild(el(doc, 'code', '', entry.custom_id || ''));
+                });
+            });
+            meta.appendChild(doc.createTextNode(
+                ' — selecting one option from any configured menu routes to the existing Shop purchase mechanism.'));
         } else {
             meta.appendChild(el(doc, 'code', '', 'custom_id: ' + (action.component_custom_id || '')));
             meta.appendChild(doc.createTextNode(' with option values '));

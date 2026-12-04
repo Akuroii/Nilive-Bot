@@ -27,6 +27,11 @@ function canonical(value) {
 }
 function equal(a, b) { return JSON.stringify(canonical(a)) === JSON.stringify(canonical(b)); }
 function tick() { return new Promise(resolve => setTimeout(resolve, 0)); }
+function selectPlaceholder(app, index) {
+    return app.root.querySelector('#sd-action-menus').querySelectorAll('input').find(function (input) {
+        return input.getAttribute('data-menu-index') === String(index || 0);
+    });
+}
 const rootDir = path.join(__dirname, '..');
 const js = (...parts) => path.join(rootDir, 'dashboard', 'static', 'js', ...parts);
 const PRODUCTS = [
@@ -405,8 +410,8 @@ async function main() {
     setActionField(app, 1, 'label', 'Second root');
     setActionField(app, 1, 'description', 'Second choice');
     setActionField(app, 1, 'emoji', '⭐');
-    const placeholder = app.root.querySelector('#sd-action-placeholder');
-    placeholder.value = 'Choose a product'; placeholder.dispatch('input');
+    let placeholder = selectPlaceholder(app, 0);
+    placeholder.value = 'Choose a product'; app.root.querySelector('#sd-action-menus').dispatch('input', { target: placeholder });
     assert(app.root.querySelector('#sd-dirty').hidden === false, 'editing a loaded record marks it dirty');
     const oldSnapshot = json(app.records[0].design);
     app.setFailSave();
@@ -435,7 +440,8 @@ async function main() {
     setActionField(app, 0, 'description', 'Short term');
     setActionField(app, 0, 'emoji', '📅');
     setActionField(app, 1, 'label', 'Long term');
-    placeholder.value = 'Choose a term'; placeholder.dispatch('input');
+    placeholder = selectPlaceholder(app, 0);
+    placeholder.value = 'Choose a term'; app.root.querySelector('#sd-action-menus').dispatch('input', { target: placeholder });
     await save(app);
     const optionCall = lastCall(app, 'POST', '/api/shop-publisher/designs');
     assert(equal(optionCall.body.design.products, [7, 2]) && optionCall.body.design.action.kind === 'option_select', 'Option Select keeps root products separate from its action choices');
@@ -450,7 +456,8 @@ async function main() {
 
     // Browser unload and HTMX in-page navigation guards; the decline branch
     // cancels navigation while the confirmed branch allows it.
-    placeholder.value = 'Unsaved placeholder'; placeholder.dispatch('input');
+    placeholder = selectPlaceholder(app, 0);
+    placeholder.value = 'Unsaved placeholder'; app.root.querySelector('#sd-action-menus').dispatch('input', { target: placeholder });
     let unloadPrevented = false;
     const unloadEvent = { preventDefault() { unloadPrevented = true; }, returnValue: undefined };
     app.window.listeners.filter(item => item.type === 'beforeunload').forEach(item => item.handler(unloadEvent));
@@ -470,7 +477,7 @@ async function main() {
     options.confirmAnswers.push(true);
     clickButton(app, '#sd-design-load');
     await tick(); await tick();
-    assert(app.root.querySelector('#sd-dirty').hidden === true && app.root.querySelector('#sd-action-placeholder').value === 'Choose a term', 'confirmed Load discards draft edits and restores the saved record');
+    assert(app.root.querySelector('#sd-dirty').hidden === true && selectPlaceholder(app, 0).value === 'Choose a term', 'confirmed Load discards draft edits and restores the saved record');
 
     options.confirmAnswers.push(false);
     clickButton(app, '#sd-design-delete');

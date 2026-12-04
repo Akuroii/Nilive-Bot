@@ -266,7 +266,7 @@ def api_shop_designs_save():
     if isinstance(entries, list):
         stored_entries = [
             ({key: entry[key] for key in ("product_id", "label", "description",
-                                          "emoji", "style") if key in entry}
+                                          "emoji", "style", "menu_index") if key in entry}
              if isinstance(entry, dict) else entry)
             for entry in entries
         ]
@@ -279,6 +279,16 @@ def api_shop_designs_save():
     for key in ("placeholder",):
         if key in action:
             stored_action[key] = action[key]
+    if "menus" in action:
+        menus = action.get("menus")
+        if isinstance(menus, list):
+            stored_action["menus"] = [
+                ({key: menu[key] for key in ("placeholder",) if key in menu}
+                 if isinstance(menu, dict) else menu)
+                for menu in menus
+            ]
+        else:
+            stored_action["menus"] = menus
     draft = {
         "presentation": normalized,
         "products": design.get("products"),

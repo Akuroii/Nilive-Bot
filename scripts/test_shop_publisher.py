@@ -290,6 +290,90 @@ def purchase_action_tests():
     check(entry["emoji"] == "⚔️" and entry["style"] == "blue",
           "per-entry emoji and style pass through")
 
+    static_button = SP.build_purchase_action({
+        "kind": "buttons", "entries": [{
+            "product_id": 12, "label": "Purchase <:coin:123456789012345678>",
+        }],
+    }, rows, CURRENCY)["entries"][0]
+    check(static_button["label"] == "Purchase" and
+          static_button["emoji"] == "<:coin:123456789012345678>",
+          "a static custom emoji in Button label becomes a separate component emoji")
+    repeated_emoji_warnings = []
+    repeated_emoji_button = SP.build_purchase_action({
+        "kind": "buttons", "entries": [{
+            "product_id": 12,
+            "label": "Buy <:coin:123456789012345678> now <:other:123456789012345679>",
+        }],
+    }, rows, CURRENCY, action_warnings=repeated_emoji_warnings)["entries"][0]
+    check(repeated_emoji_button["label"] == "Buy now" and
+          repeated_emoji_button["emoji"] == "<:coin:123456789012345678>" and
+          repeated_emoji_warnings[0]["code"] == "invalid_button_emoji",
+          "the first valid emoji is extracted while extra custom-emoji markup is removed with a warning")
+    duplicate_field_warnings = []
+    duplicate_field_button = SP.build_purchase_action({
+        "kind": "buttons", "entries": [{
+            "product_id": 12, "label": "Buy <:coin:123456789012345678>",
+            "emoji": "🪙",
+        }],
+    }, rows, CURRENCY, action_warnings=duplicate_field_warnings)["entries"][0]
+    check(duplicate_field_button["label"] == "Buy" and
+          duplicate_field_button["emoji"] == "<:coin:123456789012345678>" and
+          any(warning["path"] == "action.entries.0.emoji"
+              for warning in duplicate_field_warnings),
+          "a label token takes precedence over a second emoji field and reports the discarded input")
+    animated_button = SP.build_purchase_action({
+        "kind": "buttons", "entries": [{
+            "product_id": 12, "label": "<a:loading:123456789012345678>",
+        }],
+    }, rows, CURRENCY)["entries"][0]
+    check(animated_button["label"] == "" and
+          animated_button["emoji"] == "<a:loading:123456789012345678>",
+          "an animated custom emoji token can form an emoji-only Button")
+    unicode_label_button = SP.build_purchase_action({
+        "kind": "buttons", "entries": [{"product_id": 12, "label": "🛒 Buy VIP"}],
+    }, rows, CURRENCY)["entries"][0]
+    check(unicode_label_button["label"] == "🛒 Buy VIP" and not unicode_label_button["emoji"],
+          "ordinary Unicode emoji and text remain unchanged in Button labels")
+    invalid_button_warnings = []
+    invalid_button = SP.build_purchase_action({
+        "kind": "buttons", "entries": [{
+            "product_id": 12, "label": "Buy <:coin:not-a-snowflake>",
+        }],
+    }, rows, CURRENCY, action_warnings=invalid_button_warnings)["entries"][0]
+    check(invalid_button["label"] == "Buy" and not invalid_button["emoji"] and
+          invalid_button_warnings[0]["code"] == "invalid_button_emoji",
+          "an invalid custom token is stripped from label text and reported")
+    token_only_invalid_warnings = []
+    token_only_invalid = SP.build_purchase_action({
+        "kind": "buttons", "entries": [{
+            "product_id": 12, "label": "<:coin:bad-id>",
+        }],
+    }, rows, CURRENCY, action_warnings=token_only_invalid_warnings)["entries"][0]
+    check(token_only_invalid["label"] == "Buy VIP Role" and token_only_invalid_warnings,
+          "an invalid emoji-only token falls back to a safe normal button label")
+
+    composed_unicode = ("❤️", "👨‍👩‍👧‍👦", "🧑🏽‍🚀", "1️⃣", "🏳️‍🌈")
+    check(all(SP._button_emoji_field(value) == (value, "") for value in composed_unicode),
+          "Unicode validation accepts variation selectors, modifiers, keycaps, flags, and ZWJ sequences")
+    check(SP._button_emoji_field("plain words") == ("", "plain words"),
+          "ordinary text is rejected as an Emoji field value")
+    check(SP._button_emoji_field("   ") == ("", ""),
+          "an empty Emoji field remains a valid no-emoji value")
+    check(SP._button_emoji_field("<:coin:123456789012345678>") ==
+          ("<:coin:123456789012345678>", "") and
+          SP._button_emoji_field("<a:loading:123456789012345679>") ==
+          ("<a:loading:123456789012345679>", ""),
+          "static and animated Discord custom tokens remain valid")
+    invalid_field_warnings = []
+    invalid_field_button = SP.build_purchase_action({
+        "kind": "buttons", "entries": [{
+            "product_id": 12, "label": "Buy VIP", "emoji": "plain words",
+        }],
+    }, rows, CURRENCY, action_warnings=invalid_field_warnings)["entries"][0]
+    check(invalid_field_button["label"] == "Buy VIP" and not invalid_field_button["emoji"] and
+          invalid_field_warnings[0]["code"] == "invalid_button_emoji",
+          "invalid Emoji field text warns and is removed without changing the button label")
+
     # Select kinds: one renderer, option VALUES in the shop_buy_ family.
     family = {
         101: product(id=101, name="Health Potion", price=1500, duration_hours=None),
@@ -309,6 +393,90 @@ def purchase_action_tests():
     check([e["custom_id"] for e in action["entries"]] == ["shop_buy_102", "shop_buy_103"],
           "every option VALUE is an existing shop_buy_<id> purchase handle")
     check(action["placeholder"] == "Select duration", "the placeholder passes through")
+
+    # Discord allows 1–25 options per Select, with one Select per Action Row
+    # and at most five component rows per message.
+    color_rows = {
+        item_id: product(id=item_id, name=f"Color {item_id:02d}", type="color",
+                         price=item_id * 100, option_of_id=None)
+        for item_id in range(1, 21)
+    }
+    color_design = {
+        "presentation": {"mode": "frame", "content": "", "embeds": []},
+        "products": list(color_rows),
+        "action": {
+            "kind": "product_select",
+            "menus": [{"placeholder": "Colors 1–10"}, {"placeholder": "Colors 11–20"}],
+            "entries": [
+                {"product_id": item_id, "menu_index": 0 if item_id <= 10 else 1}
+                for item_id in color_rows
+            ],
+        },
+    }
+    check(SP.validate_design(color_design, color_rows) == [],
+          "20 distinct color products validate across two Select Menus")
+    color_preview = SP.preview_design(color_design, color_rows, CURRENCY)
+    color_menus = color_preview["action"]["menus"]
+    check([len(menu["entries"]) for menu in color_menus] == [10, 10],
+          "the current two-menu distribution is preserved without a ten-choice rule")
+    check([entry["product_id"] for entry in color_menus[0]["entries"]] == list(range(1, 11)) and
+          [entry["product_id"] for entry in color_menus[1]["entries"]] == list(range(11, 21)),
+          "first ten colors and remaining ten retain their original IDs and order")
+    check([menu["component_custom_id"] for menu in color_menus] ==
+          ["shop_buy_sel_0_0", "shop_buy_sel_0_1"],
+          "two Select Menus get distinct callback IDs under the same design context")
+    check([entry["custom_id"] for entry in color_preview["action"]["entries"]] ==
+          [f"shop_buy_{item_id}" for item_id in range(1, 21)],
+          "each choice retains its existing shop_buy_<product_id> purchase handle")
+    single_twenty = SP.validate_action_entries({
+        "kind": "product_select", "entries": [{"product_id": item_id} for item_id in color_rows]
+    }, color_rows, set(color_rows))
+    check(single_twenty == [],
+          "a single existing menu also accepts 20 choices because the real cap is 25")
+    single_one = SP.validate_action_entries({
+        "kind": "product_select", "entries": [{"product_id": 1}]
+    }, color_rows, set(color_rows))
+    check(single_one == [], "a Select Menu with Discord's minimum one option is valid")
+    imbalanced = {**color_design, "action": {
+        **color_design["action"],
+        "entries": [
+            {**entry, "menu_index": 1} if index == 9 else entry
+            for index, entry in enumerate(color_design["action"]["entries"])
+        ],
+    }}
+    imbalanced_codes = {problem["code"] for problem in SP.validate_design(imbalanced, color_rows)}
+    check(not imbalanced_codes,
+          "a two-menu 9/11 distribution is valid because Discord has no equal-size rule",
+          str(imbalanced_codes))
+    three_menu_design = {**color_design, "action": {
+        "kind": "product_select",
+        "menus": [{"placeholder": f"Group {index + 1}"} for index in range(3)],
+        "entries": [
+            {"product_id": item_id, "menu_index": 0 if index < 6 else (1 if index < 13 else 2)}
+            for index, item_id in enumerate(color_rows)
+        ],
+    }}
+    check(SP.validate_design(three_menu_design, color_rows) == [],
+          "one, two, and three Select Menus can each have independent valid choice counts")
+    three_menu_preview = SP.preview_design(three_menu_design, color_rows, CURRENCY)
+    three_menus = three_menu_preview["action"]["menus"]
+    check([len(menu["entries"]) for menu in three_menus] == [6, 7, 7],
+          "three Select Menus retain their 6/7/7 option distribution")
+    check([menu["component_custom_id"] for menu in three_menus] ==
+          ["shop_buy_sel_0_0", "shop_buy_sel_0_1", "shop_buy_sel_0_2"],
+          "each of three menus receives a distinct dispatch suffix")
+    single_twenty_five_rows = {
+        **color_rows,
+        **{item_id: product(id=item_id, name=f"Color {item_id:02d}", type="color",
+                            price=item_id * 100, option_of_id=None)
+           for item_id in range(21, 26)},
+    }
+    single_twenty_five = SP.validate_action_entries({
+        "kind": "product_select",
+        "entries": [{"product_id": item_id} for item_id in single_twenty_five_rows],
+    }, single_twenty_five_rows, set(single_twenty_five_rows))
+    check(single_twenty_five == [] and SP.SELECT_OPTIONS_MAX == 25,
+          "a legacy single Select retains Discord's full 25-option platform limit")
 
     action = SP.build_purchase_action({
         "kind": "product_select",

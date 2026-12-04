@@ -34,6 +34,7 @@
 .sp-preview-frame { display: flex; flex-direction: column; gap: 12px; }
 .sp-preview-mount { min-height: 60px; }
 
+.sp-purchase[hidden] { display: none; }
 .sp-purchase {
     display: flex;
     flex-direction: column;
@@ -44,7 +45,9 @@
 }
 .sp-purchase-label { font-size: 11px; font-weight: 600; letter-spacing: .04em;
                      text-transform: uppercase; color: var(--text3); }
-.sp-purchase-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.sp-purchase-row { display: flex; align-items: flex-start; gap: 10px; flex-wrap: wrap; }
+.sp-select-group { display: grid; gap: 5px; }
+.sp-select-title { font-size: 11px; font-weight: 600; color: var(--text3); text-transform: uppercase; letter-spacing: .04em; }
 
 /* The published button, styled as the Discord button it will be. */
 .sp-buy-button {
@@ -62,7 +65,8 @@
     line-height: 1;
     cursor: default;
 }
-.sp-buy-button .sp-buy-emoji { font-size: 16px; line-height: 1; }
+.sp-buy-button .sp-buy-emoji, .sp-select-option .sp-buy-emoji { font-size: 16px; line-height: 1; }
+.sp-buy-custom-emoji { width: 18px; height: 18px; object-fit: contain; vertical-align: middle; }
 /* A free entry is published with the exact 𝐅𝐫𝐞𝐞 label (locked spelling). */
 .sp-buy-button.sp-buy-free { background: #4e5058; }
 

@@ -82,12 +82,13 @@ EMBED_COLOR_MAX = 0xFFFFFF
 # identical urls within one message — both worth knowing before Phase 2.
 EMBED_URL_MAX = 2048
 
-# ── Components (documented now, enforced in Phase 3) ───────────────────
+# ── Message Components (shared by publishers and interaction surfaces) ──
 COMPONENT_ROWS_MAX = 5
 BUTTONS_PER_ROW_MAX = 5
 BUTTON_LABEL_MAX = 80
 BUTTON_URL_MAX = 512
 CUSTOM_ID_MAX = 100
+SELECT_OPTIONS_MIN = 1
 SELECT_OPTIONS_MAX = 25
 SELECT_OPTION_LABEL_MAX = 100
 SELECT_OPTION_VALUE_MAX = 100
@@ -160,6 +161,7 @@ def limits_payload() -> dict:
             "button_label_max": BUTTON_LABEL_MAX,
             "button_url_max": BUTTON_URL_MAX,
             "custom_id_max": CUSTOM_ID_MAX,
+            "select_options_min": SELECT_OPTIONS_MIN,
             "select_options_max": SELECT_OPTIONS_MAX,
             "select_option_label_max": SELECT_OPTION_LABEL_MAX,
             "select_option_description_max": SELECT_OPTION_DESCRIPTION_MAX,

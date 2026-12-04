@@ -355,14 +355,18 @@ def require_warning_ack(prepared, supplied_token):
 
 
 def _emoji_component(raw):
-    raw = (raw or "").strip()
-    if not raw: return None
-    if raw.startswith("<") and raw.endswith(">"):
+    """Serialize only the same validated emoji forms exposed by Preview."""
+    raw, invalid = SP._button_emoji_field(raw)
+    if invalid or not raw:
+        return None
+    if raw.startswith("<") or raw.endswith(">"):
         import re
-        match = re.fullmatch(r"<(a?):([A-Za-z0-9_]{2,32}):(\d+)>", raw)
-        if not match: return None
+        match = re.fullmatch(r"<(a?):([A-Za-z0-9_]{2,32}):([0-9]+)>", raw)
+        if not match:
+            return None
         result = {"id": match.group(3), "name": match.group(2)}
-        if match.group(1): result["animated"] = True
+        if match.group(1):
+            result["animated"] = True
         return result
     return {"name": raw}
 
@@ -375,12 +379,41 @@ def action_components(action):
         for start in range(0, len(entries), 5):
             buttons = []
             for entry in entries[start:start + 5]:
-                button = {"type": 2, "style": 3, "custom_id": entry["custom_id"], "label": entry.get("label") or "Buy"}
+                button = {"type": 2, "style": 3, "custom_id": entry["custom_id"]}
+                label = entry.get("label") or ""
                 emoji = _emoji_component(entry.get("emoji") or "")
-                if emoji: button["emoji"] = emoji
+                if label:
+                    button["label"] = label
+                if emoji:
+                    button["emoji"] = emoji
+                if not label and not emoji:
+                    button["label"] = "Buy"
                 buttons.append(button)
             rows.append({"type": 1, "components": buttons})
         return rows
+
+    def select_component(menu, fallback_custom_id, fallback_placeholder):
+        component = {"type": 3,
+                     "custom_id": menu.get("component_custom_id") or fallback_custom_id,
+                     "placeholder": menu.get("placeholder") or fallback_placeholder,
+                     "min_values": 1, "max_values": 1, "options": []}
+        for entry in menu.get("entries") or []:
+            option = {"label": entry.get("label") or "Option", "value": entry["custom_id"]}
+            if entry.get("description"): option["description"] = entry["description"]
+            emoji = _emoji_component(entry.get("emoji") or "")
+            if emoji: option["emoji"] = emoji
+            component["options"].append(option)
+        return {"type": 1, "components": [component]}
+
+    menus = action.get("menus")
+    if isinstance(menus, list) and menus:
+        rows = []
+        for index, menu in enumerate(menus):
+            menu = menu if isinstance(menu, dict) else {}
+            rows.append(select_component(
+                menu, f"shop_buy_sel_0_{index}", f"Select Menu {index + 1}…"))
+        return rows
+
     component = {"type": 3, "custom_id": action["component_custom_id"],
                  "placeholder": action.get("placeholder") or "Select…", "min_values": 1,
                  "max_values": 1, "options": []}

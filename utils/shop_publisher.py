@@ -12,10 +12,11 @@ THE TOKEN RESOLVER IS FIXED, DETERMINISTIC AND NON-PROGRAMMABLE (locked):
     The user-facing short spellings ({{name}}, {{price}}, ...) are a FIXED
     alias table (TOKEN_ALIASES) over the collision-safe canonical namespace
     ({{product.name}} ...) — still just lookups, never a language.
-  * DETERMINISTIC: pure functions, no clock, no randomness, no IO, no imports
-    beyond the standard library + the read-only validators/labels it reuses.
-    The same design draft + rows + currency always produce byte-identical
-    output, and repeated resolution never differs.
+  * DETERMINISTIC: pure functions, no clock, no randomness, no IO. Unicode
+    Emoji validation uses the pinned `emoji` package's fixed sequence table;
+    all other resolution is standard-library code plus the read-only
+    validators/labels it reuses. The same inputs always produce byte-identical
+    output.
   * NON-PROGRAMMABLE: the syntax is a bare lookup `{{product.name}}` /
     `{{name}}` (optional inner whitespace). There are no expressions, no
     nesting, no conditions, no filters, no pipes, no arithmetic, no function
@@ -54,9 +55,10 @@ so a missing column simply means "every row is a root"):
 PURCHASE ACTIONS resolve to the EXISTING purchase mechanism — never a second
 engine. Every entry's custom_id is `shop_buy_<row_id>` — the family
 cogs/shop.py's on_interaction already dispatches to process_purchase(). A
-select control carries `shop_buy_sel_<context_id>` and puts `shop_buy_<row_id>`
-in its option values; the dispatch extension that reads those values lands
-with the select-enablement step and routes into the SAME process_purchase().
+legacy single Select carries `shop_buy_sel_<context_id>`; each configurable
+menu carries a unique `shop_buy_sel_<context_id>_<menu_index>`. Both keep
+`shop_buy_<row_id>` in each option value, and cogs/shop.py routes either
+component ID into the SAME process_purchase() mechanism.
 
 FREE rendering is presentation-only (locked): a free row (zero price, no
 diamond price — e.g. Prestige VI) renders its price slot as FREE_LABEL
@@ -77,15 +79,22 @@ scripts/test_shop_publisher.py both exercise this module directly.
 import re
 from copy import deepcopy
 
+import emoji as unicode_emoji
+
 from utils.embed_schema import validate_message
 from utils.discord_limits import (
     BUTTON_LABEL_MAX,
+    COMPONENT_ROWS_MAX,
     CUSTOM_ID_MAX,
     SELECT_OPTION_DESCRIPTION_MAX,
     SELECT_OPTION_LABEL_MAX,
+    SELECT_OPTIONS_MIN,
     SELECT_OPTIONS_MAX,
     SELECT_PLACEHOLDER_MAX,
 )
+
+# A String Select consumes one Action Row; the shared Discord limits table is
+# the sole source for its option-count and Action Row caps.
 
 # The exact Free glyphs (mathematical bold): U+1D405 U+1D42B U+1D41E U+1D41E
 # (𝐅𝐫𝐞𝐞). ONE constant — the purchase-action label rule and the
@@ -482,6 +491,80 @@ DEFAULT_PLACEHOLDERS = {
     "option_select": "Select…",
 }
 
+_CUSTOM_EMOJI_RE = re.compile(r"<(a?):([A-Za-z0-9_]{2,32}):([0-9]+)>")
+_CUSTOM_EMOJI_CANDIDATE_RE = re.compile(r"<a?:[^<>]*(?:>|$)")
+
+
+def _remove_custom_emoji_candidates(label: str, matches: list) -> str:
+    """Remove attempted custom-emoji markup without disturbing other text."""
+    cleaned = label
+    for match in reversed(matches):
+        before, after = cleaned[:match.start()], cleaned[match.end():]
+        if before and after and before[-1].isspace() and after[0].isspace():
+            before = before.rstrip() + " "
+            after = after.lstrip()
+        cleaned = before + after
+    return cleaned.strip()
+
+
+def _button_label_emoji(label: str) -> tuple[str, str, list]:
+    """Extract one Discord custom-emoji token from a Button label.
+
+    Button labels are plain text at Discord's API boundary. A `<:name:id>` or
+    `<a:name:id>` embedded in one therefore has to become the component's
+    separate `emoji` property. When more than one token is attempted, keep the
+    first valid token and strip the extras; malformed markup is also stripped.
+    Every discarded token is reported so invalid or duplicate input is never
+    silently sent as literal text.
+    """
+    matches = list(_CUSTOM_EMOJI_CANDIDATE_RE.finditer(label))
+    if not matches:
+        return label, "", []
+
+    parsed = [_CUSTOM_EMOJI_RE.fullmatch(match.group(0)) for match in matches]
+    valid_index = next((index for index, match in enumerate(parsed) if match), None)
+    if valid_index is not None:
+        selected = matches[valid_index]
+        discarded = [match for index, match in enumerate(matches) if index != valid_index]
+        warnings = []
+        if discarded:
+            warnings.append({
+                "token": " ".join(match.group(0) for match in discarded),
+                "message": ("A Button can contain only one custom emoji. Extra or "
+                            "invalid custom-emoji markup was removed; the first valid "
+                            "token was kept."),
+            })
+        # The selected token is removed from the label too: its markup is
+        # represented only by the Discord component emoji field.
+        return (_remove_custom_emoji_candidates(label, matches),
+                selected.group(0), warnings)
+
+    return _remove_custom_emoji_candidates(label, matches), "", [{
+        "token": " ".join(match.group(0) for match in matches),
+        "message": ("This is not a valid Discord custom emoji token. It was "
+                    "removed from the Button label instead of being sent as text."),
+    }]
+
+
+def _button_emoji_field(raw: str) -> tuple[str, str]:
+    """Return a real Unicode Emoji or valid Discord custom token.
+
+    Shared by Button and Select-option Emoji fields. `emoji.is_emoji` checks
+    complete RGI sequences rather than individual code points, so variation
+    selectors, modifiers, flags, keycaps and ZWJ families are accepted without
+    allowing ordinary text through as a component emoji name.
+    """
+    raw = str(raw or "").strip()
+    if not raw:
+        return "", ""
+    if raw.startswith("<") or raw.endswith(">"):
+        if _CUSTOM_EMOJI_RE.fullmatch(raw):
+            return raw, ""
+        return "", raw
+    if unicode_emoji.is_emoji(raw):
+        return raw, ""
+    return "", raw
+
 
 def root_of(row: dict) -> int:
     """The root product id of a row: its parent when it is a purchase-option
@@ -520,26 +603,39 @@ def _detect_raw_product_emoji(text: str, path: str, used: list) -> None:
 
 
 def build_purchase_action(action_cfg: dict, rows_by_id: dict, currency: dict,
-                          context_id: int = 0, used: list = None) -> dict:
+                          context_id: int = 0, used: list = None,
+                          action_warnings: list = None) -> dict:
     """Action config + rows -> THE purchase action Phase 2+ publishes.
 
-    Every entry resolves to the EXISTING `shop_buy_<row_id>` mechanism; a
-    select control additionally carries `shop_buy_sel_<context_id>` as its
-    component custom_id (its option values carry the row custom_ids). Labels
-    and descriptions run through the same fixed resolver against the ENTRY's
-    product (so `{{product.duration}} — {{product.price}} {{product.currency}}`
-    is truthful per option).
+    Every entry resolves to the EXISTING `shop_buy_<row_id>` mechanism. A
+    legacy single Select keeps `shop_buy_sel_<context_id>`; a configurable
+    menu layout uses one unique `shop_buy_sel_<context_id>_<menu_index>` per
+    menu. Each menu accepts Discord's actual 1–25 option range, and the layout
+    may use up to the platform's five Action Rows. Option values remain the
+    same `shop_buy_<row_id>` purchase handles in every menu.
+
+    Button labels may include one Discord custom emoji token. The token is
+    moved into the separate component emoji field; the remaining label text
+    (if any) is resolved against that entry's product. Malformed or repeated
+    emoji markup is removed and reported as a preview warning, never passed
+    to Discord as literal label text.
 
     Free rows (locked presentation rule): an empty BUTTON label becomes
     exactly FREE_LABEL; an empty select label/description gets FREE_LABEL in
     the price slot (description). Token labels that use
     {{product.price_display}} render the same glyphs.
 
-    Pass `used` to collect label occurrences into the shared token report.
+    Pass `used` to collect label occurrences into the shared token report and
+    `action_warnings` to collect recoverable Button or Select-option Emoji
+    field warnings.
     """
     cfg = action_cfg or {}
     kind = cfg.get("kind") if cfg.get("kind") in ACTION_KINDS else "buttons"
     entries_out = []
+    menu_cfgs = cfg.get("menus") if kind != "buttons" else None
+    multi_menu = isinstance(menu_cfgs, list) and bool(menu_cfgs)
+    grouped_entries = [[] for _ in menu_cfgs] if multi_menu else None
+    warning_sink = action_warnings if isinstance(action_warnings, list) else []
 
     for i, entry in enumerate(cfg.get("entries") or []):
         entry = entry if isinstance(entry, dict) else {}
@@ -551,10 +647,44 @@ def build_purchase_action(action_cfg: dict, rows_by_id: dict, currency: dict,
         values = product_token_values(row, currency)
         free = is_free(row)
 
-        label_tpl = entry.get("label") or ""
-        if not label_tpl:
-            label_tpl = FREE_LABEL if (free and kind == "buttons") \
-                else DEFAULT_ENTRY_LABELS[kind]
+        raw_label = entry.get("label") or ""
+        has_label = bool(raw_label)
+        label_tpl = str(raw_label) if has_label else ""
+        raw_emoji = str(entry.get("emoji") or "")
+        raw_emoji, invalid_field_emoji = _button_emoji_field(raw_emoji)
+        if invalid_field_emoji:
+            warning_sink.append({
+                "code": "invalid_button_emoji" if kind == "buttons" else "invalid_select_emoji",
+                "path": f"action.entries.{i}.emoji",
+                "message": (f"{invalid_field_emoji} is not a valid Unicode emoji or "
+                            "Discord custom emoji token; the Emoji field was ignored."),
+            })
+        if kind == "buttons":
+            if has_label:
+                label_tpl, label_emoji, invalid_label_emojis = _button_label_emoji(label_tpl)
+                if label_emoji:
+                    if raw_emoji:
+                        warning_sink.append({
+                            "code": "invalid_button_emoji",
+                            "path": f"action.entries.{i}.emoji",
+                            "message": ("The Button label and Emoji field both specify an "
+                                        "emoji. The custom emoji in the label was kept and "
+                                        "the Emoji field value was removed."),
+                        })
+                    raw_emoji = label_emoji
+                for issue in invalid_label_emojis:
+                    warning_sink.append({
+                        "code": "invalid_button_emoji",
+                        "path": f"action.entries.{i}.label",
+                        "message": f"{issue['message']} ({issue['token']}).",
+                    })
+            # A label consisting only of a valid custom emoji is a valid
+            # emoji-only button; do not synthesize the normal Buy label.
+            if not has_label or (not label_tpl and not raw_emoji):
+                label_tpl = FREE_LABEL if free else DEFAULT_ENTRY_LABELS[kind]
+        elif not label_tpl:
+            label_tpl = DEFAULT_ENTRY_LABELS[kind]
+
         desc_tpl = entry.get("description") or ""
         if not desc_tpl and free and kind != "buttons":
             desc_tpl = FREE_LABEL
@@ -573,15 +703,42 @@ def build_purchase_action(action_cfg: dict, rows_by_id: dict, currency: dict,
             "custom_id": entry_custom_id(row),
             "label": label,
             "description": description,
-            "emoji": str(entry.get("emoji") or ""),
+            "emoji": raw_emoji,
             "style": str(entry.get("style") or ("green" if kind == "buttons" else "")),
             "free": free,
         }
+        if multi_menu:
+            raw_menu_index = entry.get("menu_index")
+            menu_index = (raw_menu_index if type(raw_menu_index) is int
+                          and 0 <= raw_menu_index < len(menu_cfgs) else 0)
+            built["menu_index"] = menu_index
+            grouped_entries[menu_index].append(built)
         entries_out.append(built)
 
     action = {"kind": kind, "entries": entries_out}
     if kind == "buttons":
         action["style"] = "green"   # /shop's existing button convention
+    elif multi_menu:
+        built_menus = []
+        for menu_index, menu_cfg in enumerate(menu_cfgs):
+            menu_cfg = menu_cfg if isinstance(menu_cfg, dict) else {}
+            placeholder_tpl = menu_cfg.get("placeholder") or f"Select Menu {menu_index + 1}…"
+            if not isinstance(placeholder_tpl, str):
+                placeholder_tpl = f"Select Menu {menu_index + 1}…"
+            placeholder = resolve_string(
+                placeholder_tpl, f"action.menus.{menu_index}.placeholder", {},
+                used if used is not None else [])
+            built_menus.append({
+                "component_custom_id": f"shop_buy_sel_{int(context_id or 0)}_{menu_index}",
+                "placeholder": placeholder,
+                "entries": grouped_entries[menu_index],
+            })
+        action["menus"] = built_menus
+        # Keep the first-menu aliases for existing preview consumers. Publication
+        # uses `menus` whenever it is present, so these aliases do not duplicate
+        # a component or allow cross-menu interaction.
+        action["component_custom_id"] = built_menus[0]["component_custom_id"]
+        action["placeholder"] = built_menus[0]["placeholder"]
     else:
         action["component_custom_id"] = f"shop_buy_sel_{int(context_id or 0)}"
         placeholder_tpl = cfg.get("placeholder") or DEFAULT_PLACEHOLDERS[kind]
@@ -589,13 +746,13 @@ def build_purchase_action(action_cfg: dict, rows_by_id: dict, currency: dict,
             placeholder_tpl, "action.placeholder", {}, used if used is not None else [])
     return action
 
-
 def validate_action_entries(action_cfg: dict, rows_by_id: dict,
                             roster_ids=None) -> list:
     """Structural + locked-invariant checks for one action config.
 
     Returns a list of {"code", "path", "message"} problems (empty = valid):
-      unknown_action_kind, action_entry_count, invalid_product_ref,
+      unknown_action_kind, action_entry_count, action_menu_count,
+      action_menu_entry_count, invalid_menu_index, invalid_product_ref,
       unknown_product, duplicate_entry, option_outside_roster,
       entry_not_in_roster, option_in_product_select, orphan_option,
       option_chain, option_select_multi_family.
@@ -611,6 +768,8 @@ def validate_action_entries(action_cfg: dict, rows_by_id: dict,
                  "message": (f"Unknown purchase action kind {kind!r} — "
                              f"expected one of {', '.join(ACTION_KINDS)}.")}]
 
+    menus_present = "menus" in cfg
+    menus = cfg.get("menus")
     entries = cfg.get("entries")
     if not isinstance(entries, list):
         entries = []
@@ -618,14 +777,73 @@ def validate_action_entries(action_cfg: dict, rows_by_id: dict,
                          "message": "action.entries must be a list."})
 
     if kind == "buttons":
+        if menus_present:
+            problems.append({"code": "action_menus_not_allowed", "path": "action.menus",
+                             "message": "Only a Select action can contain multiple menus."})
         count_ok = 1 <= len(entries) <= 25
         count_message = "A button action needs 1–25 entries."
+        if not count_ok:
+            problems.append({"code": "action_entry_count", "path": "action.entries",
+                             "message": count_message})
+    elif not menus_present:
+        count_ok = SELECT_OPTIONS_MIN <= len(entries) <= SELECT_OPTIONS_MAX
+        if not count_ok:
+            problems.append({"code": "action_entry_count", "path": "action.entries",
+                             "message": (f"A Select action needs {SELECT_OPTIONS_MIN}–"
+                                         f"{SELECT_OPTIONS_MAX} entries.")})
+        for i, entry in enumerate(entries):
+            if isinstance(entry, dict) and "menu_index" in entry:
+                problems.append({"code": "unexpected_menu_index",
+                                 "path": f"action.entries.{i}.menu_index",
+                                 "message": "menu_index is only valid when a Select Menu layout is configured."})
     else:
-        count_ok = 2 <= len(entries) <= SELECT_OPTIONS_MAX
-        count_message = "A select action needs 2–25 entries."
-    if not count_ok:
-        problems.append({"code": "action_entry_count", "path": "action.entries",
-                         "message": count_message})
+        if not isinstance(menus, list):
+            problems.append({"code": "action_menu_count", "path": "action.menus",
+                             "message": (f"action.menus must be a list containing 1–"
+                                         f"{COMPONENT_ROWS_MAX} Select Menus.")})
+            menus = []
+        elif not SELECT_OPTIONS_MIN <= len(menus) <= COMPONENT_ROWS_MAX:
+            problems.append({"code": "action_menu_count", "path": "action.menus",
+                             "message": (f"A Select action must contain 1–{COMPONENT_ROWS_MAX} "
+                                         "menus; Discord allows at most one Select Menu per "
+                                         "Action Row and five component rows per message.")})
+
+        menu_counts = [0] * len(menus)
+        for i, entry in enumerate(entries):
+            if not isinstance(entry, dict):
+                continue
+            menu_index = entry.get("menu_index")
+            if isinstance(menu_index, bool) or not isinstance(menu_index, int) \
+                    or menu_index < 0 or menu_index >= len(menu_counts):
+                problems.append({"code": "invalid_menu_index",
+                                 "path": f"action.entries.{i}.menu_index",
+                                 "message": (f"Each entry must target a configured Select Menu "
+                                             f"(index 0–{max(0, len(menu_counts) - 1)}).")})
+            else:
+                menu_counts[menu_index] += 1
+
+        for menu_index, menu in enumerate(menus):
+            path = f"action.menus.{menu_index}"
+            if not isinstance(menu, dict):
+                problems.append({"code": "invalid_action_menu", "path": path,
+                                 "message": "Each Select Menu configuration must be an object."})
+                continue
+            placeholder = menu.get("placeholder", "")
+            if not isinstance(placeholder, str):
+                problems.append({"code": "invalid_action_menu_placeholder",
+                                 "path": path + ".placeholder",
+                                 "message": "A Select Menu placeholder must be text."})
+            elif len(placeholder) > SELECT_PLACEHOLDER_MAX:
+                problems.append({"code": "action_menu_placeholder_limit",
+                                 "path": path + ".placeholder",
+                                 "message": (f"A Select Menu placeholder must be at most "
+                                             f"{SELECT_PLACEHOLDER_MAX} characters.")})
+            count = menu_counts[menu_index]
+            if not SELECT_OPTIONS_MIN <= count <= SELECT_OPTIONS_MAX:
+                problems.append({"code": "action_menu_entry_count", "path": path,
+                                 "message": (f"Select Menu {menu_index + 1} must have "
+                                             f"{SELECT_OPTIONS_MIN}–{SELECT_OPTIONS_MAX} "
+                                             f"choices; it currently has {count}.")})
 
     seen = set()
     family_roots = []
@@ -841,12 +1059,20 @@ def _action_limit_warnings(action: dict) -> list:
             warnings.append({"code": "action_limit", "path": f"{path}.custom_id",
                              "message": "custom_id exceeds Discord's limit."})
     if kind != "buttons":
-        placeholder = action.get("placeholder") or ""
-        if len(placeholder) > SELECT_PLACEHOLDER_MAX:
-            warnings.append({"code": "action_limit", "path": "action.placeholder",
-                             "message": (f"Placeholder is {len(placeholder)} "
-                                         f"characters; Discord's limit is "
-                                         f"{SELECT_PLACEHOLDER_MAX}.")})
+        menus = action.get("menus")
+        if isinstance(menus, list) and menus:
+            placeholders = [
+                (f"action.menus.{index}.placeholder", (menu or {}).get("placeholder") or "")
+                for index, menu in enumerate(menus) if isinstance(menu, dict)
+            ]
+        else:
+            placeholders = [("action.placeholder", action.get("placeholder") or "")]
+        for path, placeholder in placeholders:
+            if len(placeholder) > SELECT_PLACEHOLDER_MAX:
+                warnings.append({"code": "action_limit", "path": path,
+                                 "message": (f"Placeholder is {len(placeholder)} "
+                                             f"characters; Discord's limit is "
+                                             f"{SELECT_PLACEHOLDER_MAX}.")})
     return warnings
 
 
@@ -945,7 +1171,8 @@ def preview_design(design: dict, rows_by_id: dict, currency: dict) -> dict:
 
     action = build_purchase_action(
         design.get("action"), rows_by_id, currency,
-        context_id=design.get("id") or 0, used=used)
+        context_id=design.get("id") or 0, used=used,
+        action_warnings=extra_limits)
 
     state_rows = [rows_by_id[pid] for pid in roster]
     entry_ids = [e["product_id"] for e in action["entries"]]

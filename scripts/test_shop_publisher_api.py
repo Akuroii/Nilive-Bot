@@ -272,9 +272,9 @@ class ShopPublisherApiTests(unittest.TestCase):
         self.assertEqual(self.preview(select_payload(roots[:2])).status_code, 200)
         self.assertEqual(self.preview(select_payload(roots[:25])).status_code, 200,
                          "the full 25-choice boundary is accepted")
-        too_few = self.preview(select_payload(roots[:1]))
-        self.assertEqual(too_few.status_code, 400)
-        self.assertIn("action_entry_count", [p["code"] for p in too_few.get_json()["problems"]])
+        one_choice = self.preview(select_payload(roots[:1]))
+        self.assertEqual(one_choice.status_code, 200,
+                         "Discord accepts a Select Menu with a single option")
         too_many = self.preview(select_payload(roots))
         self.assertEqual(too_many.status_code, 400)
         self.assertIn("action_entry_count", [p["code"] for p in too_many.get_json()["problems"]])
@@ -288,6 +288,151 @@ class ShopPublisherApiTests(unittest.TestCase):
         option_select = self.preview(select_payload([option, roots[1]], roster=[roots[0], roots[1]]))
         self.assertIn("option_in_product_select",
                       [p["code"] for p in option_select.get_json()["problems"]])
+
+    def test_two_select_menus_follow_the_real_catalog_save_preview_publish_and_dispatch_path(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        import discord
+        from cogs.shop import Shop
+        from utils import shop_publication as publication
+
+        category_id = execute(
+            "INSERT INTO shop_categories (guild_id,name) VALUES(?,?)",
+            (GUILD, "Role colors"),
+        )
+        color_ids = []
+        for index in range(1, 21):
+            product_id = seed_product(
+                f"Color {index:02d}", kind="color", price=index * 100,
+                price_diamonds=5 if index == 10 else None,
+                description=f"Role color product {index:02d}",
+                role_id=7000 + index,
+            )
+            execute("UPDATE shop_items SET category_id=? WHERE id=?",
+                    (category_id, product_id))
+            color_ids.append(product_id)
+
+        before_products = rows(
+            "SELECT id,guild_id,name,description,type,price,price_diamonds,role_id,"
+            "category_id,option_of_id,enabled,current_stock,max_stock "
+            "FROM shop_items WHERE guild_id=? ORDER BY id", (GUILD,))
+        catalog_response = self.client.get("/api/shop-publisher/catalog")
+        self.assertEqual(catalog_response.status_code, 200)
+        catalog_colors = [product for product in catalog_response.get_json()["products"]
+                          if product["type"] == "color"]
+        self.assertEqual([product["id"] for product in catalog_colors], color_ids)
+        self.assertEqual(len({product["id"] for product in catalog_colors}), 20)
+        for index, product in enumerate(catalog_colors, start=1):
+            self.assertEqual(product["name"], f"Color {index:02d}")
+            self.assertEqual(product["price"], index * 100)
+            self.assertEqual(product["price_diamonds"], 5 if index == 10 else None)
+            self.assertEqual(product["category_id"], category_id)
+            self.assertIsNone(product["option_of_id"])
+
+        design = {
+            "presentation": {"mode": "frame", "content": "Choose one color", "embeds": []},
+            "products": color_ids[:],
+            "action": {
+                "kind": "product_select",
+                "menus": [{"placeholder": "Colors 1–10"},
+                          {"placeholder": "Colors 11–20"}],
+                "entries": [
+                    {"product_id": product_id,
+                     "menu_index": 0 if index < 10 else 1,
+                     "label": "{{product.name}}",
+                     "description": "{{product.price_display}}",
+                     "emoji": "🎨"}
+                    for index, product_id in enumerate(color_ids)
+                ],
+            },
+        }
+        save_response = self.client.post(
+            "/api/shop-publisher/designs",
+            json={"name": "Twenty colors", "design": design},
+            headers={"X-CSRF-Token": "step0-csrf"},
+        )
+        self.assertEqual(save_response.status_code, 200, save_response.get_data(as_text=True))
+        saved = save_response.get_json()["design"]
+        design_id = saved["id"]
+        self.assertEqual(saved["design"]["action"]["menus"], design["action"]["menus"])
+        self.assertEqual(saved["design"]["action"]["entries"], design["action"]["entries"])
+        self.assertNotIn("price", saved["design"]["action"]["entries"][0],
+                         "saved designs keep product IDs/config only, not commerce snapshots")
+        listed = self.client.get("/api/shop-publisher/designs").get_json()["designs"]
+        self.assertEqual(next(row for row in listed if row["id"] == design_id)["design"],
+                         saved["design"], "a fresh saved-design read restores both menu groups")
+
+        # Menu groups may be uneven; only Discord's per-menu option and row
+        # caps are enforced, while the legacy single Select remains compatible.
+        for moved_index in (9, 10):
+            uneven = {
+                **design,
+                "action": {
+                    **design["action"],
+                    "entries": [
+                        {**entry, "menu_index": 1 - entry["menu_index"]}
+                        if index == moved_index else entry
+                        for index, entry in enumerate(design["action"]["entries"])
+                    ],
+                },
+            }
+            valid_uneven = self.preview(uneven)
+            self.assertEqual(valid_uneven.status_code, 200, valid_uneven.get_data(as_text=True))
+            self.assertEqual(sorted(len(menu["entries"]) for menu in
+                                     valid_uneven.get_json()["preview"]["action"]["menus"]),
+                             [9, 11])
+
+        response = self.preview({**design, "id": design_id})
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        preview = response.get_json()["preview"]
+        menus = preview["action"]["menus"]
+        self.assertEqual([len(menu["entries"]) for menu in menus], [10, 10])
+        self.assertEqual([menu["component_custom_id"] for menu in menus],
+                         [f"shop_buy_sel_{design_id}_0", f"shop_buy_sel_{design_id}_1"])
+        self.assertEqual([[entry["product_id"] for entry in menu["entries"]]
+                          for menu in menus], [color_ids[:10], color_ids[10:]])
+        published_entries = [entry for menu in menus for entry in menu["entries"]]
+        self.assertEqual(len({entry["product_id"] for entry in published_entries}), 20,
+                         "no color product ID is lost or repeated between menus")
+        self.assertEqual([entry["label"] for entry in published_entries],
+                         [f"Color {index:02d}" for index in range(1, 21)])
+        expected_descriptions = [
+            "5 💎 Diamonds" if index == 10 else f"{index * 100:,} 🪙 Coins"
+            for index in range(1, 21)
+        ]
+        self.assertEqual([entry["description"] for menu in menus for entry in menu["entries"]],
+                         expected_descriptions)
+        self.assertEqual([entry["emoji"] for menu in menus for entry in menu["entries"]],
+                         ["🎨"] * 20)
+        self.assertEqual([option["value"] for row in publication.message_payload(preview)["components"]
+                          for option in row["components"][0]["options"]],
+                         [f"shop_buy_{product_id}" for product_id in color_ids])
+
+        prepared = publication.prepare_design(GUILD, design_id)
+        self.assertEqual(prepared["blocking_errors"], [])
+        self.assertEqual(prepared["payload"], publication.message_payload(preview))
+        self.assertEqual([len(row["components"][0]["options"])
+                          for row in prepared["payload"]["components"]], [10, 10])
+        self.assertEqual(rows(
+            "SELECT id,guild_id,name,description,type,price,price_diamonds,role_id,"
+            "category_id,option_of_id,enabled,current_stock,max_stock "
+            "FROM shop_items WHERE guild_id=? ORDER BY id", (GUILD,)),
+            before_products, "save, preview and publication preparation never rewrite shop_items")
+
+        # Feed each actual prepared Discord component/value to the live Shop
+        # interaction handler. Only process_purchase is mocked: no account is
+        # charged, while menu-specific dispatch must preserve the chosen ID.
+        shop = Shop.__new__(Shop)
+        for menu_index, option_index in ((0, 4), (1, 6)):
+            component = prepared["payload"]["components"][menu_index]["components"][0]
+            option = component["options"][option_index]
+            interaction = SimpleNamespace(
+                type=discord.InteractionType.component,
+                data={"custom_id": component["custom_id"], "values": [option["value"]]},
+            )
+            with patch("cogs.shop.process_purchase", new_callable=AsyncMock) as purchase:
+                asyncio.run(Shop.on_interaction(shop, interaction))
+                purchase.assert_awaited_once_with(interaction, color_ids[menu_index * 10 + option_index])
 
     def test_option_select_is_one_rostered_root_and_direct_options_only(self):
         root = seed_product("Health Potion", kind="potion", price=100)
@@ -319,8 +464,9 @@ class ShopPublisherApiTests(unittest.TestCase):
         self.assertEqual([entry["custom_id"] for entry in descriptor["entries"]],
                          [f"shop_buy_{pid}" for pid in options[:25]])
 
-        too_few = self.preview(option_payload(entries25[:1], [root]))
-        self.assertIn("action_entry_count", [p["code"] for p in too_few.get_json()["problems"]])
+        one_option = self.preview(option_payload(entries25[:1], [root]))
+        self.assertEqual(one_option.status_code, 200,
+                         "Option Select accepts Discord's one-option minimum")
         too_many = self.preview(option_payload(entries25 + [
             {"product_id": options[25]}], [root]))
         self.assertIn("action_entry_count", [p["code"] for p in too_many.get_json()["problems"]])
@@ -430,6 +576,16 @@ class ShopPublisherApiTests(unittest.TestCase):
         self.assertIn("unknown_product",
                       [p["code"] for p in response.get_json()["problems"]],
                       "cross-guild ids are invisible, not leaking")
+
+    def test_shop_designer_page_loads_the_runtime_template_and_pair_controls(self):
+        response = self.client.get("/shop-designer")
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        html = response.get_data(as_text=True)
+        self.assertIn('data-page-module="shop-designer"', html)
+        self.assertIn("js/shop-designer.js", html)
+        self.assertIn('id="sd-action-menus"', html)
+        self.assertIn("Add Select Menu", html)
+        self.assertIn("up to five component rows", html)
 
     def test_publisher_page_route_removed(self):
         # The standalone /shop-publisher page has been retired.

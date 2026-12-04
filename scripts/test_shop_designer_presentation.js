@@ -113,6 +113,7 @@ async function main() {
     const unstyled = Array.from(emitted).filter(name => !new RegExp('\\.' + name + '(?![a-z0-9_-])').test(designerCss + publisherCss));
     assert(emitted.size > 0 && unstyled.length === 0, 'every sd-/sp- class the Designer emits has a stylesheet rule', unstyled.join(','));
     assert(/\.sd-context,\s*\.sd-inspector-panel\s*\{[^}]*position:\s*sticky[^}]*max-height:[^}]*overflow-y:\s*auto/.test(designerCss), 'sticky side panels are height-bounded and scroll instead of being clipped');
+    assert(/\.sp-purchase\[hidden\]\s*\{\s*display:\s*none\s*;\s*\}/.test(publisherCss), 'invalidating or clearing Preview hides its empty purchase container in a real browser');
     assert(/@media \(max-width: 1440px\)/.test(designerCss) && !/@media \(max-width: 1320px\)/.test(designerCss), 'the three-column layout collapses before its 1072px content minimum plus the 324px shell chrome');
 
     page.destroy();
