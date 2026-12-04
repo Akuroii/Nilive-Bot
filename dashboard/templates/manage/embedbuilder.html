@@ -1172,7 +1172,7 @@ async function loadMentionLookups() {
         const roles = (await rolesRes.json()).results || [];
         const channels = (await channelsRes.json()).results || [];
         roleMap = {};
-        roles.forEach(r => { roleMap[r.id] = { id: r.id, name: r.text, color: r.color, position: r.position }; });
+        roles.forEach(r => { roleMap[r.id] = { id: r.id, name: r.text, color: r.color, position: r.position, assignable: r.assignable !== false }; });
         channelMap = {};
         channels.forEach(c => { channelMap[c.id] = { name: c.text }; });
 
@@ -1213,29 +1213,37 @@ const COLOR_TO_STYLE = {
     blurple: 1, primary: 1,
     gray: 2, grey: 2, secondary: 2,
     green: 3, success: 3,
-    red: 4, danger: 4
+    red: 4, danger: 4,
+    link: 5
 };
 const STYLE_TO_CLASS = {
     1: 'blurple',
     2: 'gray',
     3: 'green',
-    4: 'red'
+    4: 'red',
+    5: 'gray'
 };
 
 function buildComponentRows(btnList, selList) {
-    btnList = btnList || [];
-    selList = selList || [];
+    btnList = (btnList || []).slice(0, MAX_BUTTONS);
+    selList = (selList || []).slice(0, 5);
     const rows = [];
-    for (let i = 0; i < btnList.length; i += 5) {
-        const row = btnList.slice(i, i + 5).map(b => ({
-            label: b.label || 'Role Button',
-            style: COLOR_TO_STYLE[b.color] || 1,
-            emoji: b.emoji || undefined,
-            disabled: false
-        }));
+    for (let i = 0; i < btnList.length && rows.length < 5; i += 5) {
+        const row = btnList.slice(i, i + 5).map(b => {
+            const style = COLOR_TO_STYLE[b.color] || (b.url ? 5 : 1);
+            const item = {
+                label: b.label || (style === 5 ? 'Link' : 'Role'),
+                style: style,
+                emoji: b.emoji || undefined,
+                disabled: false
+            };
+            if (style === 5 && b.url) item.url = b.url;
+            return item;
+        });
         rows.push(row);
     }
     for (const sm of selList) {
+        if (rows.length >= 5) break;
         rows.push({
             type: 3,
             placeholder: sm.placeholder || 'Select a role...',
@@ -1350,10 +1358,15 @@ function renderSelectsList() {
         return;
     }
 
-    const roleOptionsHtml = Object.values(roleMap).map(r => `<option value="${_ebAttr(r.id)}">@${_ebEsc(r.name)}</option>`).join('');
+    const assignableRoleOptionsHtml = Object.values(roleMap).map(r => {
+        const dis = (r.assignable === false) ? ' disabled' : '';
+        return `<option value="${_ebAttr(r.id)}"${dis}>@${_ebEsc(r.name)}</option>`;
+    }).join('');
+    const allRoleOptionsHtml = Object.values(roleMap).map(r => `<option value="${_ebAttr(r.id)}">@${_ebEsc(r.name)}</option>`).join('');
 
     listEl.innerHTML = selectMenus.map((sm, sIdx) => {
-        const optionsHtml = (sm.options || []).map((opt, oIdx) => {
+        const opts = sm.options || [];
+        const optionsHtml = opts.map((opt, oIdx) => {
             const isConfigured = Boolean(opt.role_id && String(opt.role_id).trim() !== '');
             const roleInfo = (isConfigured && roleMap[opt.role_id]) ? roleMap[opt.role_id] : (isConfigured ? { name: `Role ${opt.role_id}` } : null);
             const emojiHtml = opt.emoji ? `<span style="margin-right:4px;">${_ebEsc(opt.emoji)}</span>` : '';
@@ -1370,15 +1383,17 @@ function renderSelectsList() {
             return `
                 <div class="eb-select-opt-item" style="flex-wrap:wrap;gap:8px;">
                     <div class="eb-select-opt-info" style="flex:1;min-width:180px;">
-                        <span class="eb-select-opt-label">${emojiHtml}${_ebEsc(opt.label || 'Option')}</span>
+                        <strong class="eb-select-opt-label">${emojiHtml}${_ebEsc(opt.label || 'Option')}</strong>
                         ${roleTextHtml}
                         ${opt.description ? `<span class="eb-select-opt-desc">· ${_ebEsc(opt.description)}</span>` : ''}
                         ${tags.join(' ')}
                     </div>
                     <div style="display:flex;align-items:center;gap:6px;">
+                        <button type="button" class="btn btn-sm btn-secondary eb-opt-move" data-action="move-opt-up" data-sel-idx="${sIdx}" data-opt-idx="${oIdx}" ${oIdx === 0 ? 'disabled' : ''} title="Move option up" aria-label="Move option up">↑</button>
+                        <button type="button" class="btn btn-sm btn-secondary eb-opt-move" data-action="move-opt-down" data-sel-idx="${sIdx}" data-opt-idx="${oIdx}" ${oIdx === opts.length - 1 ? 'disabled' : ''} title="Move option down" aria-label="Move option down">↓</button>
                         <select class="form-input eb-opt-role-quick-select" data-sel-idx="${sIdx}" data-opt-idx="${oIdx}" style="padding:2px 8px;font-size:12px;height:26px;width:120px;">
                             <option value="">${isConfigured ? 'Change…' : 'Assign…'}</option>
-                            ${roleOptionsHtml}
+                            ${assignableRoleOptionsHtml}
                         </select>
                         <button type="button" class="btn btn-sm btn-danger eb-opt-del" data-sel-idx="${sIdx}" data-opt-idx="${oIdx}" title="Remove option" aria-label="Remove option">✕</button>
                     </div>
@@ -1391,7 +1406,7 @@ function renderSelectsList() {
                 <div class="eb-select-card-header">
                     <div class="eb-select-card-title">
                         <svg viewBox="0 0 24 24" style="width:16px;height:16px;stroke:currentColor;fill:none;stroke-width:2;" aria-hidden="true"><use href="#nero-i-list"></use></svg>
-                        String Select Menu #${sIdx + 1} (${sm.options ? sm.options.length : 0}/25 options)
+                        String Select Menu #${sIdx + 1} (${opts.length}/25 options)
                     </div>
                     <button type="button" class="btn btn-sm btn-danger eb-sel-del" data-sel-idx="${sIdx}" title="Delete select menu" aria-label="Delete select menu">Delete Menu</button>
                 </div>
@@ -1413,7 +1428,7 @@ function renderSelectsList() {
                             <label class="form-label" style="font-size:11px;">Target Role</label>
                             <select class="form-input eb-opt-role-input" id="eb-opt-role-${sIdx}">
                                 <option value="">Select a role…</option>
-                                ${roleOptionsHtml}
+                                ${assignableRoleOptionsHtml}
                             </select>
                         </div>
                     </div>
@@ -1426,6 +1441,22 @@ function renderSelectsList() {
                             <label class="form-label" style="font-size:11px;">Emoji (optional)</label>
                             <input class="form-input eb-opt-emoji-input" id="eb-opt-emoji-${sIdx}" placeholder="e.g. 🔴 or <:name:id>">
                         </div>
+                    </div>
+                    <div style="display:grid;grid-template-columns:1fr 1fr auto;gap:8px;align-items:end;margin-bottom:8px;">
+                        <div>
+                            <label class="form-label" style="font-size:11px;">Required Role (optional)</label>
+                            <select class="form-input" id="eb-opt-required-${sIdx}">
+                                <option value="">None (open to all)</option>
+                                ${allRoleOptionsHtml}
+                            </select>
+                        </div>
+                        <div>
+                            <label class="form-label" style="font-size:11px;">Expiry Days (0 = permanent)</label>
+                            <input class="form-input" type="number" id="eb-opt-expiry-${sIdx}" value="0" min="0">
+                        </div>
+                        <label class="form-check" style="margin-bottom:6px;">
+                            <input type="checkbox" id="eb-opt-booster-${sIdx}"> Boosters only
+                        </label>
                     </div>
                     <button type="button" class="btn btn-sm btn-secondary eb-opt-add-btn" data-sel-idx="${sIdx}">+ Add Option to Menu</button>
                 </div>
@@ -1449,6 +1480,25 @@ function renderSelectsList() {
                 saveDraft();
                 pushHistory();
             }
+        });
+    });
+
+    listEl.querySelectorAll('.eb-opt-move').forEach(btn => {
+        btn.addEventListener('click', () => {
+            const sIdx = parseInt(btn.dataset.selIdx, 10);
+            const oIdx = parseInt(btn.dataset.optIdx, 10);
+            const action = btn.dataset.action;
+            const sm = selectMenus[sIdx];
+            if (!sm || !sm.options) return;
+            const targetIdx = action === 'move-opt-up' ? oIdx - 1 : oIdx + 1;
+            if (targetIdx < 0 || targetIdx >= sm.options.length) return;
+            const tmp = sm.options[oIdx];
+            sm.options[oIdx] = sm.options[targetIdx];
+            sm.options[targetIdx] = tmp;
+            renderSelectsList();
+            renderPreview();
+            saveDraft();
+            pushHistory();
         });
     });
 
@@ -1488,6 +1538,9 @@ function renderSelectsList() {
             const roleInput = document.getElementById(`eb-opt-role-${sIdx}`);
             const descInput = document.getElementById(`eb-opt-desc-${sIdx}`);
             const emojiInput = document.getElementById(`eb-opt-emoji-${sIdx}`);
+            const reqInput = document.getElementById(`eb-opt-required-${sIdx}`);
+            const expInput = document.getElementById(`eb-opt-expiry-${sIdx}`);
+            const bstInput = document.getElementById(`eb-opt-booster-${sIdx}`);
 
             const label = (labelInput.value || '').trim();
             const roleId = roleInput.value;
@@ -1509,14 +1562,16 @@ function renderSelectsList() {
                 role_id: roleId,
                 description: (descInput.value || '').trim(),
                 emoji: (emojiInput.value || '').trim() || null,
-                booster_only: false,
-                required_role_id: null,
-                expiry_days: 0
+                booster_only: !!(bstInput && bstInput.checked),
+                required_role_id: (reqInput && reqInput.value) ? reqInput.value : null,
+                expiry_days: expInput ? (parseInt(expInput.value, 10) || 0) : 0
             });
 
             labelInput.value = '';
             descInput.value = '';
             emojiInput.value = '';
+            if (expInput) expInput.value = '0';
+            if (bstInput) bstInput.checked = false;
 
             renderSelectsList();
             renderPreview();
@@ -1699,13 +1754,60 @@ function setStatus(msg, ok) {
 const cleanEmbedsForPayload = () => EC.cleanEmbedsForPayload(state.embeds);
 
 document.getElementById('eb-send-btn').addEventListener('click', async () => {
-    const channelId = $('#eb-send-channel').val();
+    const channelEl = document.getElementById('eb-send-channel');
+    const channelId = (typeof $ === 'function' ? $('#eb-send-channel').val() : (channelEl ? channelEl.value : ''));
     if (!channelId) { showToast('Pick a channel to send to', 'warning'); return; }
 
     const embeds = cleanEmbedsForPayload();
-    if (!state.content && !embeds.length && !attachments.length && !buttons.length) {
-        showToast('Nothing to send — add content, an embed, or buttons', 'warning');
+    if (!state.content && !embeds.length && !attachments.length && !buttons.length && !selectMenus.length) {
+        showToast('Nothing to send — add content, an embed, attachments, buttons, or select menus', 'warning');
         return;
+    }
+
+    if (buttons.length > MAX_BUTTONS) {
+        showToast(`Max ${MAX_BUTTONS} buttons per message`, 'warning');
+        return;
+    }
+    if (selectMenus.length > 5) {
+        showToast('Max 5 select menus per message', 'warning');
+        return;
+    }
+    const btnRows = Math.ceil(buttons.length / 5);
+    const selRows = selectMenus.length;
+    if (btnRows + selRows > 5) {
+        showToast(`Components exceed Discord's 5 Action Row limit (${btnRows + selRows} rows)`, 'warning');
+        return;
+    }
+    for (let i = 0; i < buttons.length; i++) {
+        const b = buttons[i];
+        if (b && b.color === 'link') {
+            if (!b.url || !/^https?:\/\//i.test(String(b.url).trim())) {
+                showToast(`Link button "${b.label || '#' + (i + 1)}" needs a valid http(s) URL`, 'warning');
+                return;
+            }
+        } else if (!b || !b.role_id || !/^\d+$/.test(String(b.role_id).trim())) {
+            showToast(`Button "${(b && b.label) || '#' + (i + 1)}" must be assigned a target role`, 'warning');
+            return;
+        }
+    }
+    for (let sIdx = 0; sIdx < selectMenus.length; sIdx++) {
+        const sm = selectMenus[sIdx];
+        const opts = (sm && Array.isArray(sm.options)) ? sm.options : [];
+        if (!opts.length) {
+            showToast(`Select menu #${sIdx + 1} must have at least 1 option`, 'warning');
+            return;
+        }
+        if (opts.length > 25) {
+            showToast(`Select menu #${sIdx + 1} exceeds Discord's 25 options limit`, 'warning');
+            return;
+        }
+        for (let oIdx = 0; oIdx < opts.length; oIdx++) {
+            const opt = opts[oIdx];
+            if (!opt || !opt.role_id || !/^\d+$/.test(String(opt.role_id).trim())) {
+                showToast(`Option "${(opt && opt.label) || '#' + (oIdx + 1)}" in select menu #${sIdx + 1} must be assigned a target role`, 'warning');
+                return;
+            }
+        }
     }
 
     showConfirm(`Send this message to the selected channel now? This cannot be undone.`, async () => {
@@ -1719,7 +1821,8 @@ document.getElementById('eb-send-btn').addEventListener('click', async () => {
                 content: state.content || undefined,
                 embeds,
                 buttons: buttons.length ? buttons : undefined,
-                panel_config: buttons.length ? panelConfig : undefined,
+                select_menus: selectMenus.length ? selectMenus : undefined,
+                panel_config: (buttons.length || selectMenus.length) ? panelConfig : undefined,
                 nonce: opNonce
             };
             fd.append('payload_json', JSON.stringify(payloadObj));
@@ -1764,17 +1867,26 @@ document.getElementById('eb-save-template-btn').addEventListener('click', async 
     const name = document.getElementById('eb-template-name').value.trim();
     if (!name) { showToast('Enter a template name', 'warning'); return; }
     const res = await fetch('/api/embedbuilder/template/save', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json',
+            'X-CSRF-Token': window.__CSRF_TOKEN__ || ''
+        },
         body: JSON.stringify({
             name,
             content: state.content,
             embeds: cleanEmbedsForPayload(),
             buttons: buttons.length ? buttons : [],
+            select_menus: selectMenus.length ? selectMenus : [],
             panel_config: panelConfig
         }),
     });
     const data = await res.json();
-    if (data.success) { showToast('Template saved with role buttons!'); loadTemplateOptions(); }
+    if (data.success) {
+        const hasControls = buttons.length > 0 || selectMenus.length > 0;
+        showToast(hasControls ? 'Template saved with interactive controls!' : 'Template saved!');
+        loadTemplateOptions();
+    }
     else showToast(data.error || 'Error saving template', 'error');
 });
 
@@ -1849,7 +1961,7 @@ function updateJsonReport(res) {
     }
 
     if (summaryText && res.summary) {
-        summaryText.textContent = `Embeds: ${res.summary.embedCount} · Fields: ${res.summary.fieldCount} · Buttons: ${res.summary.buttonCount} · Total: ${res.summary.totalCharacters} chars`;
+        summaryText.textContent = `Embeds: ${res.summary.embedCount} · Fields: ${res.summary.fieldCount} · Buttons: ${res.summary.buttonCount} · Selects: ${res.summary.selectCount || 0} · Total: ${res.summary.totalCharacters} chars`;
     }
 }
 
@@ -2039,7 +2151,12 @@ document.getElementById('eb-load-template-btn').addEventListener('click', async 
     state.embeds = EC.embedsFromApi(data.template.embeds);
     buttons = Array.isArray(data.template.buttons) ? data.template.buttons : [];
     selectMenus = Array.isArray(data.template.select_menus) ? data.template.select_menus : [];
-    panelConfig = data.template.panel_config || { exclusive: 0, max_roles: 0, require_confirmation: false };
+    const loadedPc = (data.template.panel_config && typeof data.template.panel_config === 'object') ? data.template.panel_config : {};
+    panelConfig = {
+        exclusive: loadedPc.exclusive ? 1 : 0,
+        max_roles: parseInt(loadedPc.max_roles, 10) || 0,
+        require_confirmation: !!loadedPc.require_confirmation
+    };
     activeEmbed = 0;
     renderAll();
     saveDraft();

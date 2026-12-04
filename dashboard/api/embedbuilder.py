@@ -5,6 +5,7 @@ import time
 import json
 import base64
 import aiosqlite
+import emoji as _emoji_lib
 import requests as _req
 from flask import jsonify, request
 from database import DB_PATH
@@ -58,6 +59,43 @@ def _validate_embeds(embeds) -> tuple[bool, str]:
         if not isinstance(e, dict):
             return False, "Each embed must be an object"
     return True, ""
+
+
+def _parse_component_emoji(raw_value) -> tuple[bool, dict | None, str | None]:
+    if raw_value is None:
+        return True, None, None
+    raw_em = str(raw_value).strip()
+    if not raw_em:
+        return True, None, None
+    em_match = re.match(r"^<(a?):(\w+):(\d+)>$", raw_em)
+    if em_match:
+        return True, {
+            "id": em_match.group(3),
+            "name": em_match.group(2),
+            "animated": bool(em_match.group(1)),
+        }, None
+    if raw_em.isascii() and raw_em.isdigit() and 15 <= len(raw_em) <= 22:
+        return True, {"id": raw_em}, None
+    if _emoji_lib.is_emoji(raw_em):
+        return True, {"name": raw_em}, None
+    return False, None, f"Invalid emoji '{raw_em}': use a standard Unicode emoji or Discord custom emoji <:name:id>"
+
+
+def _is_link_button(btn: dict) -> bool:
+    return str(btn.get("color") or "").lower() == "link" or btn.get("style") == 5
+
+
+def _format_panel_color(embeds: list) -> str:
+    if not embeds or not isinstance(embeds[0], dict):
+        return "#7c5cbf"
+    raw = embeds[0].get("color")
+    if isinstance(raw, int) and not isinstance(raw, bool) and 0 <= raw <= 0xFFFFFF:
+        return f"#{raw:06x}"
+    if isinstance(raw, str):
+        s = raw.strip().lstrip("#")
+        if len(s) == 6 and all(c in "0123456789abcdefABCDEF" for c in s):
+            return f"#{s.lower()}"
+    return "#7c5cbf"
 
 
 def _verify_channel_in_guild(guild_id: int, channel_id: str, bot_token: str) -> tuple[bool, str | None, int]:
@@ -116,12 +154,25 @@ def api_embedbuilder_send():
     except Exception:
         return jsonify({"success": False, "error": "Malformed payload_json"})
 
+    if not isinstance(payload, dict):
+        return jsonify({"success": False, "error": "Payload must be a JSON object"}), 400
+
     content = (payload.get("content") or "").strip()
     embeds  = payload.get("embeds") or []
 
     ok, err = _validate_embeds(embeds)
     if not ok:
         return jsonify({"success": False, "error": err})
+
+    buttons = payload.get("buttons") or []
+    select_menus = payload.get("select_menus") or []
+    panel_config = payload.get("panel_config") or {}
+    if not isinstance(buttons, list) or not all(isinstance(b, dict) for b in buttons):
+        return jsonify({"success": False, "error": "buttons must be a list of objects"}), 400
+    if not isinstance(select_menus, list) or not all(isinstance(sm, dict) for sm in select_menus):
+        return jsonify({"success": False, "error": "select_menus must be a list of objects"}), 400
+    if not isinstance(panel_config, dict):
+        return jsonify({"success": False, "error": "panel_config must be an object"}), 400
 
     files = request.files.getlist("files")
     if len(files) > MAX_ATTACHMENTS:
@@ -136,8 +187,8 @@ def api_embedbuilder_send():
         return jsonify({"success": False,
                         "error": "Attachments exceed the 25MB total upload limit"})
 
-    if not content and not embeds and not files:
-        return jsonify({"success": False, "error": "Nothing to send — add content, an embed, or an attachment"})
+    if not content and not embeds and not files and not buttons and not select_menus:
+        return jsonify({"success": False, "error": "Nothing to send — add content, an embed, an attachment, buttons, or select menus"}), 400
 
     bot_token = os.getenv("DISCORD_TOKEN", "")
     if not bot_token:
@@ -155,10 +206,6 @@ def api_embedbuilder_send():
         discord_payload["nonce"] = str(nonce)[:25]
         discord_payload["enforce_nonce"] = True
 
-    buttons = payload.get("buttons") or []
-    select_menus = payload.get("select_menus") or []
-    panel_config = payload.get("panel_config") or {}
-
     from dashboard.utils.role_validation import validate_assignable_role
 
     # Validate buttons & role assignments if present
@@ -166,13 +213,28 @@ def api_embedbuilder_send():
         if len(buttons) > 25:
             return jsonify({"success": False, "error": "A message can carry at most 25 buttons (5 Action Rows of 5 buttons)"}), 400
 
-        for btn in buttons:
-            role_id = btn.get("role_id") or btn.get("role")
-            if not role_id or not str(role_id).strip().isdigit():
-                return jsonify({"success": False, "error": "Each button must be assigned a valid Discord role"}), 400
-            valid, err = validate_assignable_role(guild_id, str(role_id))
-            if not valid:
-                return jsonify({"success": False, "error": f"Invalid Button Role ({role_id}): {err}"}), 400
+        for b_idx, btn in enumerate(buttons):
+            if _is_link_button(btn):
+                b_url = str(btn.get("url") or "").strip()
+                if not b_url or not re.match(r"^https?://", b_url, re.IGNORECASE) or len(b_url) > 512:
+                    return jsonify({"success": False, "error": f"Link button #{b_idx + 1} requires a valid http(s) URL (max 512 chars)"}), 400
+            else:
+                role_id = btn.get("role_id") or btn.get("role")
+                role_str = str(role_id).strip() if role_id is not None else ""
+                if not role_str or not role_str.isascii() or not role_str.isdigit() or not (0 < int(role_str) <= 2**63 - 1):
+                    return jsonify({"success": False, "error": "Each button must be assigned a valid Discord role"}), 400
+                valid, err = validate_assignable_role(guild_id, role_str)
+                if not valid:
+                    return jsonify({"success": False, "error": f"Invalid Button Role ({role_str}): {err}"}), 400
+
+            em_ok, _, em_err = _parse_component_emoji(btn.get("emoji"))
+            if not em_ok:
+                return jsonify({"success": False, "error": f"Button #{b_idx + 1}: {em_err}"}), 400
+            req_role = btn.get("required_role_id")
+            if req_role is not None and str(req_role).strip():
+                req_str = str(req_role).strip()
+                if not req_str.isascii() or not req_str.isdigit() or not (0 < int(req_str) <= 2**63 - 1):
+                    return jsonify({"success": False, "error": f"Button #{b_idx + 1}: invalid required_role_id"}), 400
 
     # Validate select menus & role assignments if present
     if select_menus:
@@ -181,18 +243,29 @@ def api_embedbuilder_send():
 
         for s_idx, sm in enumerate(select_menus):
             options = sm.get("options") or []
-            if not options or len(options) == 0:
+            if not isinstance(options, list) or len(options) == 0:
                 return jsonify({"success": False, "error": f"Select menu #{s_idx + 1} must have at least 1 option"}), 400
             if len(options) > 25:
                 return jsonify({"success": False, "error": f"Select menu #{s_idx + 1} exceeds 25 options limit"}), 400
 
             for opt_idx, opt in enumerate(options):
+                if not isinstance(opt, dict):
+                    return jsonify({"success": False, "error": f"Option #{opt_idx + 1} in select menu #{s_idx + 1} must be an object"}), 400
                 role_id = opt.get("role_id") or opt.get("value")
-                if not role_id or not str(role_id).strip().isdigit():
+                role_str = str(role_id).strip() if role_id is not None else ""
+                if not role_str or not role_str.isascii() or not role_str.isdigit() or not (0 < int(role_str) <= 2**63 - 1):
                     return jsonify({"success": False, "error": f"Option #{opt_idx + 1} in select menu #{s_idx + 1} must be assigned a valid Discord role"}), 400
-                valid, err = validate_assignable_role(guild_id, str(role_id))
+                valid, err = validate_assignable_role(guild_id, role_str)
                 if not valid:
-                    return jsonify({"success": False, "error": f"Invalid Select Option Role ({role_id}): {err}"}), 400
+                    return jsonify({"success": False, "error": f"Invalid Select Option Role ({role_str}): {err}"}), 400
+                em_ok, _, em_err = _parse_component_emoji(opt.get("emoji"))
+                if not em_ok:
+                    return jsonify({"success": False, "error": f"Select menu #{s_idx + 1}, option #{opt_idx + 1}: {em_err}"}), 400
+                req_role = opt.get("required_role_id")
+                if req_role is not None and str(req_role).strip():
+                    req_str = str(req_role).strip()
+                    if not req_str.isascii() or not req_str.isdigit() or not (0 < int(req_str) <= 2**63 - 1):
+                        return jsonify({"success": False, "error": f"Select menu #{s_idx + 1}, option #{opt_idx + 1}: invalid required_role_id"}), 400
 
     # Check total Action Rows limit (max 5 Action Rows)
     btn_row_count = (len(buttons) + 4) // 5 if buttons else 0
@@ -204,7 +277,8 @@ def api_embedbuilder_send():
         "blurple": 1, "primary": 1, 1: 1,
         "gray": 2, "grey": 2, "secondary": 2, 2: 2,
         "green": 3, "success": 3, 3: 3,
-        "red": 4, "danger": 4, 4: 4
+        "red": 4, "danger": 4, 4: 4,
+        "link": 5, 5: 5,
     }
 
     action_rows = []
@@ -213,23 +287,28 @@ def api_embedbuilder_send():
         chunk = buttons[i:i+5]
         row_components = []
         for b_idx, btn in enumerate(chunk):
-            b_role = str(btn.get("role_id") or btn.get("role") or "").strip()
-            b_label = str(btn.get("label") or "Role").strip()[:80]
-            b_style = style_map.get(btn.get("color") or btn.get("style"), 1)
-            b_custom_id = f"rr_{b_role}_draft_{chunk_idx}_{b_idx}"
-            comp = {
-                "type": 2,
-                "style": b_style,
-                "label": b_label,
-                "custom_id": b_custom_id
-            }
-            if btn.get("emoji"):
-                raw_em = str(btn.get("emoji")).strip()
-                em_match = re.match(r"^<(a?):(\w+):(\d+)>$", raw_em)
-                if em_match:
-                    comp["emoji"] = {"id": em_match.group(3), "name": em_match.group(2), "animated": bool(em_match.group(1))}
-                else:
-                    comp["emoji"] = {"name": raw_em}
+            is_link = _is_link_button(btn)
+            b_style = 5 if is_link else style_map.get(btn.get("color") or btn.get("style"), 1)
+            b_label = (str(btn.get("label") or "").strip() or ("Link" if is_link else "Role"))[:80]
+            if is_link:
+                comp = {
+                    "type": 2,
+                    "style": 5,
+                    "label": b_label,
+                    "url": str(btn.get("url") or "").strip(),
+                }
+            else:
+                b_role = str(btn.get("role_id") or btn.get("role") or "").strip()
+                b_custom_id = f"rr_{b_role}_draft_{chunk_idx}_{b_idx}"
+                comp = {
+                    "type": 2,
+                    "style": b_style,
+                    "label": b_label,
+                    "custom_id": b_custom_id
+                }
+            _, em_obj, _ = _parse_component_emoji(btn.get("emoji"))
+            if em_obj:
+                comp["emoji"] = em_obj
             row_components.append(comp)
         action_rows.append({"type": 1, "components": row_components})
 
@@ -237,11 +316,11 @@ def api_embedbuilder_send():
     for s_idx, sm in enumerate(select_menus):
         row_idx = len(action_rows)
         s_custom_id = f"rr_sel_draft_{row_idx}"
-        s_placeholder = str(sm.get("placeholder") or "Select a role...").strip()[:150]
+        s_placeholder = (str(sm.get("placeholder") or "").strip() or "Select a role...")[:150]
         options_list = []
         for opt in (sm.get("options") or [])[:25]:
             opt_role = str(opt.get("role_id") or opt.get("value") or "").strip()
-            opt_label = str(opt.get("label") or "Role Option").strip()[:100]
+            opt_label = (str(opt.get("label") or "").strip() or "Role Option")[:100]
             opt_desc = str(opt.get("description") or "").strip()[:100] if opt.get("description") else None
             opt_comp = {
                 "label": opt_label,
@@ -249,13 +328,9 @@ def api_embedbuilder_send():
             }
             if opt_desc:
                 opt_comp["description"] = opt_desc
-            if opt.get("emoji"):
-                raw_em = str(opt.get("emoji")).strip()
-                em_match = re.match(r"^<(a?):(\w+):(\d+)>$", raw_em)
-                if em_match:
-                    opt_comp["emoji"] = {"id": em_match.group(3), "name": em_match.group(2), "animated": bool(em_match.group(1))}
-                else:
-                    opt_comp["emoji"] = {"name": raw_em}
+            _, em_obj, _ = _parse_component_emoji(opt.get("emoji"))
+            if em_obj:
+                opt_comp["emoji"] = em_obj
             options_list.append(opt_comp)
 
         sel_comp = {
@@ -332,9 +407,10 @@ def api_embedbuilder_send():
 
     msg_id = resp.json().get("id")
     msg_snowflake = int(msg_id) if msg_id and str(msg_id).isdigit() else None
+    has_interactive_roles = any(not _is_link_button(b) for b in buttons) or bool(select_menus)
 
-    # If buttons or select menus were included and Discord created/returned the message, persist reaction role records
-    if (buttons or select_menus) and msg_id:
+    # If role buttons or select menus were included and Discord created/returned the message, persist reaction role records
+    if has_interactive_roles and msg_id:
         # Check whether this message pre-existed the current HTTP request attempt
         async def check_prior_state():
             async with aiosqlite.connect(DB_PATH) as db:
@@ -396,11 +472,13 @@ def api_embedbuilder_send():
                 for chunk_idx, i in enumerate(range(0, min(len(buttons), 25), 5)):
                     chunk = buttons[i:i+5]
                     for b_idx, btn in enumerate(chunk):
+                        if _is_link_button(btn):
+                            continue
                         raw_role = str(btn.get("role_id") or btn.get("role") or "").strip()
                         if not raw_role.isdigit():
                             continue
                         b_role = int(raw_role)
-                        b_label = str(btn.get("label") or "").strip()
+                        b_label = (str(btn.get("label") or "").strip() or "Role")[:80]
                         b_emoji = str(btn.get("emoji") or "").strip() or None
                         b_color = str(btn.get("color") or "blurple").lower()
                         b_booster = int(bool(btn.get("booster_only")))
@@ -469,8 +547,8 @@ def api_embedbuilder_send():
                 # Also insert into rr_panels for dashboard backwards compatibility
                 panel_title = (embeds[0].get("title") if embeds else None) or content[:50] or "Interactive Panel"
                 panel_desc = (embeds[0].get("description") if embeds else None) or content or ""
-                panel_color = (f"#{embeds[0].get('color'):06x}" if embeds and embeds[0].get("color") else "#7c5cbf")
-                all_buttons_repr = list(buttons)
+                panel_color = _format_panel_color(embeds)
+                all_buttons_repr = [b for b in buttons if not _is_link_button(b)]
                 for sm in select_menus:
                     for opt in sm.get("options", []):
                         all_buttons_repr.append({
@@ -609,12 +687,18 @@ def api_embedbuilder_save_template():
     if not ok:
         return jsonify({"success": False, "error": err})
 
+    buttons = data.get("buttons") or []
+    select_menus = data.get("select_menus") or []
+    panel_config = data.get("panel_config") or {}
+    if not isinstance(buttons, list) or not isinstance(select_menus, list) or not isinstance(panel_config, dict):
+        return jsonify({"success": False, "error": "Invalid template component payload"}), 400
+
     doc = {
         "content": data.get("content") or "",
         "embeds": embeds,
-        "buttons": data.get("buttons") or [],
-        "select_menus": data.get("select_menus") or [],
-        "panel_config": data.get("panel_config") or {}
+        "buttons": buttons,
+        "select_menus": select_menus,
+        "panel_config": panel_config
     }
 
     async def save():

@@ -8,6 +8,7 @@ import re
 from discord.ext import tasks
 from utils.permissions import check_bot_role_position
 from utils.task_lifecycle import ensure_started, wait_until_client_ready
+from utils.emoji import as_partial_emoji
 
 
 async def _resolve_member_expiry_iso(
@@ -408,11 +409,23 @@ class ReactionRoles(commands.Cog):
                         return
 
             async with aiosqlite.connect(DB_PATH) as db:
-                opt_cursor = await db.execute("""
-                    SELECT booster_only, required_role_id, expiry_days
-                    FROM reaction_role_select_options WHERE message_id=? AND role_id=?
-                """, (message_id, role_id))
-                opt_row = await opt_cursor.fetchone()
+                opt_row = None
+                if custom_id and "_draft_" not in custom_id:
+                    opt_cursor = await db.execute("""
+                        SELECT o.booster_only, o.required_role_id, o.expiry_days
+                        FROM reaction_role_select_options o
+                        JOIN reaction_role_selects s ON s.id = o.select_id
+                        WHERE s.message_id=? AND s.custom_id=? AND o.role_id=?
+                        LIMIT 1
+                    """, (message_id, custom_id, role_id))
+                    opt_row = await opt_cursor.fetchone()
+                if not opt_row:
+                    opt_cursor = await db.execute("""
+                        SELECT booster_only, required_role_id, expiry_days
+                        FROM reaction_role_select_options WHERE message_id=? AND role_id=?
+                        LIMIT 1
+                    """, (message_id, role_id))
+                    opt_row = await opt_cursor.fetchone()
                 if not opt_row:
                     try:
                         await interaction.response.send_message(
@@ -609,8 +622,12 @@ class ReactionRoles(commands.Cog):
             """)
             messages = await cursor.fetchall()
         for guild_id, channel_id, message_id in messages:
-            view = await self.build_view(message_id)
-            self.bot.add_view(view, message_id=message_id)
+            try:
+                view = await self.build_view(message_id)
+                if view.children:
+                    self.bot.add_view(view, message_id=message_id)
+            except Exception as exc:
+                print(f"[RR] Failed to restore view for message {message_id} in guild {guild_id}: {exc}")
 
     async def build_view(self, message_id: int) -> discord.ui.View:
         async with aiosqlite.connect(DB_PATH) as db:
@@ -647,11 +664,17 @@ class ReactionRoles(commands.Cog):
                 "red": discord.ButtonStyle.danger,
             }
             style = color_map.get(color, discord.ButtonStyle.primary)
-            cid = b_custom_id or f"rr_{role_id}_{message_id}_{r_idx or 0}_{btn_idx or 0}"
+            if b_custom_id:
+                cid = b_custom_id
+            elif (r_idx or 0) == 0 and (btn_idx or 0) == 0:
+                cid = f"rr_{role_id}_{message_id}"
+            else:
+                cid = f"rr_{role_id}_{message_id}_{r_idx or 0}_{btn_idx or 0}"
+            em_obj = as_partial_emoji(emoji) if emoji else None
             button = RoleButton(
                 role_id=role_id,
-                label=label,
-                emoji=emoji or None,
+                label=label or "Role",
+                emoji=em_obj,
                 style=style,
                 booster_only=bool(booster_only),
                 required_role_id=required_role_id,
@@ -677,16 +700,10 @@ class ReactionRoles(commands.Cog):
                     discord_options = []
                     options_meta = {}
                     for r_id, o_label, o_desc, o_emoji, o_booster, o_req, o_exp in opt_rows:
-                        em_obj = None
-                        if o_emoji:
-                            m = re.match(r"^<(a?):(\w+):(\d+)>$", str(o_emoji).strip())
-                            if m:
-                                em_obj = discord.PartialEmoji(name=m.group(2), id=int(m.group(3)), animated=bool(m.group(1)))
-                            else:
-                                em_obj = discord.PartialEmoji.from_str(str(o_emoji).strip())
+                        em_obj = as_partial_emoji(o_emoji) if o_emoji else None
 
                         discord_options.append(discord.SelectOption(
-                            label=str(o_label)[:100],
+                            label=(str(o_label).strip() or "Role Option")[:100],
                             value=str(r_id),
                             description=str(o_desc)[:100] if o_desc else None,
                             emoji=em_obj

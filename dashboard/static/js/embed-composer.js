@@ -656,9 +656,23 @@ window.EmbedComposer = (function () {
         // (unicode chars, plain text) renders as-is.
         const m = t.match(/^<(a?):(\w+):(\d+)>$/);
         if (m) {
-            return `<img class="eb-inline-emoji" src="${emojiUrl(m[3], m[1] === 'a')}" alt=":${m[2]}:`;
+            return `<img class="eb-inline-emoji" src="${emojiUrl(m[3], m[1] === 'a')}" alt=":${attr(m[2])}:">`;
         }
         return esc(t);
+    }
+
+    function emojiToDiscordObj(rawEmoji) {
+        if (!rawEmoji) return undefined;
+        const t = String(rawEmoji).trim();
+        if (!t) return undefined;
+        const m = t.match(/^<(a?):(\w+):(\d+)>$/);
+        if (m) {
+            return { id: m[3], name: m[2], animated: m[1] === 'a' };
+        }
+        if (/^\d{15,22}$/.test(t)) {
+            return { id: t };
+        }
+        return { name: t };
     }
 
     function componentRowsHtml(rows) {
@@ -1241,6 +1255,15 @@ window.EmbedComposer = (function () {
             });
         }
 
+        const totalActionRows = Math.ceil(importedButtons.length / 5) + importedSelects.length;
+        if (totalActionRows > 5) {
+            warnings.push({
+                code: "ACTION_ROWS_EXCEEDED",
+                path: "components",
+                message: `Components require ${totalActionRows} Action Rows, exceeding Discord's 5 Action Row limit.`
+            });
+        }
+
         return {
             valid: true,
             error: null,
@@ -1348,8 +1371,9 @@ window.EmbedComposer = (function () {
                     } else {
                         comp.custom_id = `rr_${btn.role_id || btn.role || '0'}_draft_${rowIdx}_${bIdx}`;
                     }
-                    if (btn.emoji) {
-                        comp.emoji = { name: btn.emoji };
+                    const btnEmoji = emojiToDiscordObj(btn.emoji);
+                    if (btnEmoji) {
+                        comp.emoji = btnEmoji;
                     }
                     return comp;
                 });
@@ -1358,7 +1382,7 @@ window.EmbedComposer = (function () {
         }
 
         if (selectMenus && selectMenus.length) {
-            for (let sIdx = 0; sIdx < Math.min(selectMenus.length, 5); sIdx++) {
+            for (let sIdx = 0; sIdx < Math.min(selectMenus.length, 5) && actionRows.length < 5; sIdx++) {
                 const sm = selectMenus[sIdx];
                 const rowIdx = actionRows.length;
                 const selComp = {
@@ -1373,8 +1397,9 @@ window.EmbedComposer = (function () {
                             value: String(opt.role_id || opt.value || "0")
                         };
                         if (opt.description) optObj.description = opt.description;
-                        if (opt.emoji) {
-                            optObj.emoji = { name: opt.emoji };
+                        const optEmoji = emojiToDiscordObj(opt.emoji);
+                        if (optEmoji) {
+                            optObj.emoji = optEmoji;
                         }
                         return optObj;
                     })
