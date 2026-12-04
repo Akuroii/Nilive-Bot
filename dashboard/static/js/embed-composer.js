@@ -661,31 +661,50 @@ window.EmbedComposer = (function () {
         return esc(t);
     }
 
+    function serializeEmojiForDiscord(raw) {
+        if (!raw) return undefined;
+        const s = String(raw).trim();
+        if (!s) return undefined;
+        const m = s.match(/^<(a?):([a-zA-Z0-9_]{2,32}):(\d{17,20})>$/);
+        if (m) {
+            return { id: m[3], name: m[2], animated: Boolean(m[1]) };
+        }
+        return { name: s };
+    }
+
+    function renderSelectRowHtml(s) {
+        const isAction = s.kind === 'action';
+        const defaultPh = isAction ? 'Choose an option...' : 'Select a role...';
+        const badgeHtml = isAction
+            ? `<span class="eb-comp-select-kind eb-comp-select-kind-action">Action Menu</span>`
+            : '';
+        const opts = Array.isArray(s.options) ? s.options : [];
+        const optsPreviewHtml = (isAction && opts.length)
+            ? `<div class="eb-comp-select-opts-preview">${opts.slice(0, 6).map(o => {
+                const em = o.emoji ? `<span class="eb-comp-select-opt-emoji">${emojiDisplay(o.emoji)}</span>` : '';
+                return `<span class="eb-comp-select-opt-pill">${em}${esc(o.label || 'Option')}</span>`;
+            }).join('')}${opts.length > 6 ? `<span class="eb-comp-select-opt-pill eb-comp-select-opt-more">+${opts.length - 6} more</span>` : ''}</div>`
+            : '';
+        return `
+                    <div class="eb-comp-row">
+                        <div class="eb-comp-select${isAction ? ' eb-comp-select-action' : ''}">
+                            <div class="eb-comp-select-placeholder">
+                                <span style="display:inline-flex;align-items:center;gap:6px;min-width:0;overflow:hidden;text-overflow:ellipsis;">${esc(s.placeholder || defaultPh)}${badgeHtml}</span>
+                                <svg class="eb-comp-select-chevron" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                            </div>
+                            ${optsPreviewHtml}
+                        </div>
+                    </div>`;
+    }
+
     function componentRowsHtml(rows) {
         if (!rows || !rows.length) return '';
         return rows.map(row => {
             if (row && !Array.isArray(row) && (row.type === 3 || row.options)) {
-                return `
-                    <div class="eb-comp-row">
-                        <div class="eb-comp-select">
-                            <div class="eb-comp-select-placeholder">
-                                <span>${esc(row.placeholder || 'Select a role...')}</span>
-                                <svg class="eb-comp-select-chevron" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-                            </div>
-                        </div>
-                    </div>`;
+                return renderSelectRowHtml(row);
             }
             if (Array.isArray(row) && row.length === 1 && (row[0].type === 3 || row[0].options)) {
-                const s = row[0];
-                return `
-                    <div class="eb-comp-row">
-                        <div class="eb-comp-select">
-                            <div class="eb-comp-select-placeholder">
-                                <span>${esc(s.placeholder || 'Select a role...')}</span>
-                                <svg class="eb-comp-select-chevron" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-                            </div>
-                        </div>
-                    </div>`;
+                return renderSelectRowHtml(row[0]);
             }
             const btnItems = Array.isArray(row) ? row : [];
             return `
@@ -1059,6 +1078,8 @@ window.EmbedComposer = (function () {
         // 5. Buttons, Select Menus and Action Rows normalization
         let importedButtons = [];
         let importedSelects = [];
+        let importedActionSelects = [];
+        let importedActionSets = [];
         let panelConfig = { exclusive: 0, max_roles: 0, require_confirmation: false };
 
         if (Array.isArray(raw.buttons)) {
@@ -1078,7 +1099,7 @@ window.EmbedComposer = (function () {
         }
 
         if (Array.isArray(raw.select_menus)) {
-            // Native Nero Studio select menus
+            // Native Nero Studio role select menus
             importedSelects = raw.select_menus.slice(0, 5).map(function (sm, sIdx) {
                 return {
                     id: sm.id || ('sel_' + (sIdx + 1)),
@@ -1101,6 +1122,102 @@ window.EmbedComposer = (function () {
             });
         }
 
+        // Sanitize portable Action Set definitions if present (never trust foreign guild_id)
+        if (raw.action_sets && (Array.isArray(raw.action_sets) || typeof raw.action_sets === 'object')) {
+            const rawList = Array.isArray(raw.action_sets)
+                ? raw.action_sets
+                : Object.keys(raw.action_sets).map(function (k) {
+                    const v = raw.action_sets[k];
+                    return (v && typeof v === 'object') ? Object.assign({ id: k }, v) : null;
+                }).filter(Boolean);
+
+            rawList.forEach(function (aset, aIdx) {
+                if (!aset || typeof aset !== 'object') return;
+                const setId = String(aset.id || ('as_import_' + (aIdx + 1))).trim().slice(0, 64);
+                const setName = String(aset.name || ('Imported Action Set ' + (aIdx + 1))).trim().slice(0, 100);
+                const rawActions = Array.isArray(aset.actions) ? aset.actions : [];
+                const cleanActions = [];
+                rawActions.slice(0, 10).forEach(function (act, actIdx) {
+                    if (!act || typeof act !== 'object') return;
+                    const actType = String(act.type || '').trim();
+                    if (actType !== 'send_message') {
+                        warnings.push({
+                            code: "UNSUPPORTED_ACTION_TYPE",
+                            path: `action_sets[${aIdx}].actions[${actIdx}]`,
+                            message: `Unsupported action type '${actType || 'unknown'}' in Action Set '${setName}' was skipped.`
+                        });
+                        return;
+                    }
+                    let msg = typeof act.message === 'string' ? act.message : '';
+                    if (!msg.trim()) return;
+                    if (msg.length > 2000) {
+                        warnings.push({
+                            code: "ACTION_MESSAGE_TRUNCATED",
+                            path: `action_sets[${aIdx}].actions[${actIdx}].message`,
+                            message: `Action message in '${setName}' exceeded 2000 characters and was truncated.`
+                        });
+                        msg = msg.slice(0, 2000);
+                    }
+                    cleanActions.push({
+                        type: 'send_message',
+                        message: msg,
+                        public: act.public === true,
+                        allow_role_mentions: act.allow_role_mentions === true
+                    });
+                });
+                if (cleanActions.length > 0) {
+                    importedActionSets.push({
+                        id: setId,
+                        name: setName,
+                        actions: cleanActions
+                    });
+                }
+            });
+        }
+
+        if (Array.isArray(raw.action_select_menus)) {
+            // Native Nero Studio Action Select Menus
+            importedActionSelects = raw.action_select_menus.slice(0, 5).map(function (am, mIdx) {
+                const seenValues = new Set();
+                const cleanOptions = [];
+                (am.options || []).slice(0, 25).forEach(function (opt, oIdx) {
+                    if (!opt || typeof opt !== 'object') return;
+                    let val = String(opt.value || ('opt_' + (oIdx + 1))).trim().slice(0, 100);
+                    if (!val) val = 'opt_' + (oIdx + 1);
+                    if (seenValues.has(val)) {
+                        warnings.push({
+                            code: "DUPLICATE_ACTION_OPTION_VALUE",
+                            path: `action_select_menus[${mIdx}].options[${oIdx}].value`,
+                            message: `Duplicate option value '${val}' in Action Select Menu #${mIdx + 1} was renamed to stay unique.`
+                        });
+                        let suffix = 2;
+                        while (seenValues.has(val + '_' + suffix)) suffix++;
+                        val = (val + '_' + suffix).slice(0, 100);
+                    }
+                    seenValues.add(val);
+                    let emojiStr = '';
+                    if (opt.emoji) {
+                        if (typeof opt.emoji === 'string') emojiStr = opt.emoji.trim();
+                        else if (opt.emoji.name) emojiStr = opt.emoji.id ? `<${opt.emoji.animated ? 'a' : ''}:${opt.emoji.name}:${opt.emoji.id}>` : opt.emoji.name;
+                    }
+                    cleanOptions.push({
+                        value: val,
+                        label: String(opt.label || 'Action Option').trim().slice(0, 100),
+                        description: String(opt.description || '').trim().slice(0, 100),
+                        emoji: emojiStr,
+                        action_set_id: String(opt.action_set_id || '').trim()
+                    });
+                });
+                return {
+                    id: am.id || ('act_menu_' + (mIdx + 1)),
+                    placeholder: String(am.placeholder || 'Choose an option...').slice(0, 150),
+                    min_values: 1,
+                    max_values: 1,
+                    options: cleanOptions
+                };
+            });
+        }
+
         if (raw.panel_config && typeof raw.panel_config === 'object') {
             panelConfig = {
                 exclusive: raw.panel_config.exclusive ? 1 : 0,
@@ -1113,6 +1230,7 @@ window.EmbedComposer = (function () {
             // Standard Discord action rows
             let btnIndex = importedButtons.length;
             let selIndex = importedSelects.length;
+            let actSelIndex = importedActionSelects.length;
             raw.components.forEach(function (row, rIdx) {
                 if (!row || typeof row !== 'object') return;
                 if (row.type !== 1 && row.type !== undefined) {
@@ -1134,9 +1252,53 @@ window.EmbedComposer = (function () {
                         return;
                     }
                     if (c.type === 3) {
-                        // String Select Menu
+                        // Distinguish Action Select Menus (act_sel_*) from Role Select Menus
+                        if (c.custom_id && String(c.custom_id).startsWith('act_sel_')) {
+                            actSelIndex++;
+                            if (selIndex + actSelIndex > 5) {
+                                warnings.push({
+                                    code: "SELECT_LIMIT_EXCEEDED",
+                                    path: `components[${rIdx}].components[${cIdx}]`,
+                                    message: "Maximum 5 select menus allowed per message. Extra action menus omitted."
+                                });
+                                return;
+                            }
+                            const seenActVals = new Set();
+                            const actOptions = (c.options || []).slice(0, 25).map(function (opt, oIdx) {
+                                let emojiStr = '';
+                                if (opt.emoji) {
+                                    if (typeof opt.emoji === 'string') emojiStr = opt.emoji;
+                                    else if (opt.emoji.name) emojiStr = opt.emoji.id ? `<${opt.emoji.animated ? 'a' : ''}:${opt.emoji.name}:${opt.emoji.id}>` : opt.emoji.name;
+                                }
+                                let val = String(opt.value || ('opt_' + (oIdx + 1))).trim().slice(0, 100);
+                                if (seenActVals.has(val)) val = (val + '_' + (oIdx + 1)).slice(0, 100);
+                                seenActVals.add(val);
+                                warnings.push({
+                                    code: "UNMAPPED_ACTION_SET",
+                                    path: `components[${rIdx}].components[${cIdx}].options[${oIdx}]`,
+                                    message: `Action menu option '${opt.label || 'Option'}' (${val}) needs an Action Set assigned before sending.`
+                                });
+                                return {
+                                    value: val,
+                                    label: String(opt.label || 'Action Option').slice(0, 100),
+                                    description: String(opt.description || '').slice(0, 100),
+                                    emoji: emojiStr,
+                                    action_set_id: ''
+                                };
+                            });
+                            importedActionSelects.push({
+                                id: 'act_menu_' + actSelIndex,
+                                placeholder: String(c.placeholder || 'Choose an option...').slice(0, 150),
+                                min_values: 1,
+                                max_values: 1,
+                                options: actOptions
+                            });
+                            return;
+                        }
+
+                        // Role String Select Menu
                         selIndex++;
-                        if (selIndex > 5) {
+                        if (selIndex + actSelIndex > 5) {
                             warnings.push({
                                 code: "SELECT_LIMIT_EXCEEDED",
                                 path: `components[${rIdx}].components[${cIdx}]`,
@@ -1241,6 +1403,15 @@ window.EmbedComposer = (function () {
             });
         }
 
+        const totalImportedRows = Math.ceil(importedButtons.length / 5) + importedSelects.length + importedActionSelects.length;
+        if (totalImportedRows > 5) {
+            warnings.push({
+                code: "ACTION_ROW_LIMIT_EXCEEDED",
+                path: "components",
+                message: `Imported components use ${totalImportedRows} Action Rows; Discord allows at most 5 combined rows.`
+            });
+        }
+
         return {
             valid: true,
             error: null,
@@ -1252,6 +1423,7 @@ window.EmbedComposer = (function () {
                 fieldCount: totalFieldCount,
                 buttonCount: importedButtons.length,
                 selectCount: importedSelects.length,
+                actionSelectCount: importedActionSelects.length,
                 totalCharacters: totalChars
             },
             warnings: warnings,
@@ -1260,17 +1432,20 @@ window.EmbedComposer = (function () {
                 embeds: normalizedEmbeds.length ? normalizedEmbeds : [blankEmbed()],
                 buttons: importedButtons,
                 select_menus: importedSelects,
+                action_select_menus: importedActionSelects,
+                action_sets: importedActionSets,
                 panelConfig: panelConfig
             }
         };
     }
 
-    function exportStudioJson(state, buttons, selectMenus, panelConfig) {
+    function exportStudioJson(state, buttons, selectMenus, panelConfig, actionSelectMenus, actionSets) {
         if (!panelConfig && typeof selectMenus === 'object' && !Array.isArray(selectMenus)) {
             panelConfig = selectMenus;
             selectMenus = (state && state.select_menus) || [];
         }
-        return {
+        const actMenus = Array.isArray(actionSelectMenus) ? actionSelectMenus : [];
+        const doc = {
             schema_version: "nero-studio-v1",
             exported_at: new Date().toISOString(),
             content: (state && state.content) || "",
@@ -1317,9 +1492,61 @@ window.EmbedComposer = (function () {
                 require_confirmation: !!(panelConfig && panelConfig.require_confirmation)
             }
         };
+
+        if (actMenus.length) {
+            const referencedSetIds = new Set();
+            doc.action_select_menus = actMenus.map(function (am, mIdx) {
+                return {
+                    id: am.id || ('act_menu_' + (mIdx + 1)),
+                    placeholder: am.placeholder || "Choose an option...",
+                    min_values: 1,
+                    max_values: 1,
+                    options: (am.options || []).map(function (opt, oIdx) {
+                        const setId = String(opt.action_set_id || "").trim();
+                        if (setId) referencedSetIds.add(setId);
+                        const outOpt = {
+                            value: String(opt.value || ('opt_' + (oIdx + 1))).trim(),
+                            label: opt.label || "Action Option",
+                            action_set_id: setId
+                        };
+                        if (opt.description) outOpt.description = opt.description;
+                        if (opt.emoji) outOpt.emoji = opt.emoji;
+                        return outOpt;
+                    })
+                };
+            });
+
+            // Embed sanitized portable copies of referenced Action Sets (never include guild_id)
+            const setsById = {};
+            (Array.isArray(actionSets) ? actionSets : []).forEach(function (s) {
+                if (s && s.id) setsById[s.id] = s;
+            });
+            const exportedSets = [];
+            referencedSetIds.forEach(function (id) {
+                const s = setsById[id];
+                if (!s) return;
+                exportedSets.push({
+                    id: s.id,
+                    name: s.name || "Action Set",
+                    actions: (s.actions || []).filter(function (a) {
+                        return a && a.type === 'send_message';
+                    }).map(function (a) {
+                        return {
+                            type: 'send_message',
+                            message: String(a.message || ""),
+                            public: a.public === true,
+                            allow_role_mentions: a.allow_role_mentions === true
+                        };
+                    })
+                });
+            });
+            doc.action_sets = exportedSets;
+        }
+
+        return doc;
     }
 
-    function exportDiscordJson(state, buttons, selectMenus, panelConfig) {
+    function exportDiscordJson(state, buttons, selectMenus, panelConfig, actionSelectMenus) {
         if (!panelConfig && typeof selectMenus === 'object' && !Array.isArray(selectMenus)) {
             panelConfig = selectMenus;
             selectMenus = (state && state.select_menus) || [];
@@ -1334,6 +1561,7 @@ window.EmbedComposer = (function () {
         if (buttons && buttons.length) {
             const styleMap = { blurple: 1, gray: 2, green: 3, red: 4, link: 5 };
             for (let i = 0; i < Math.min(buttons.length, 25); i += 5) {
+                if (actionRows.length >= 5) break;
                 const chunk = buttons.slice(i, i + 5);
                 const rowIdx = actionRows.length;
                 const rowComps = chunk.map(function (btn, bIdx) {
@@ -1349,7 +1577,7 @@ window.EmbedComposer = (function () {
                         comp.custom_id = `rr_${btn.role_id || btn.role || '0'}_draft_${rowIdx}_${bIdx}`;
                     }
                     if (btn.emoji) {
-                        comp.emoji = { name: btn.emoji };
+                        comp.emoji = serializeEmojiForDiscord(btn.emoji);
                     }
                     return comp;
                 });
@@ -1359,6 +1587,7 @@ window.EmbedComposer = (function () {
 
         if (selectMenus && selectMenus.length) {
             for (let sIdx = 0; sIdx < Math.min(selectMenus.length, 5); sIdx++) {
+                if (actionRows.length >= 5) break;
                 const sm = selectMenus[sIdx];
                 const rowIdx = actionRows.length;
                 const selComp = {
@@ -1374,7 +1603,34 @@ window.EmbedComposer = (function () {
                         };
                         if (opt.description) optObj.description = opt.description;
                         if (opt.emoji) {
-                            optObj.emoji = { name: opt.emoji };
+                            optObj.emoji = serializeEmojiForDiscord(opt.emoji);
+                        }
+                        return optObj;
+                    })
+                };
+                actionRows.push({ type: 1, components: [selComp] });
+            }
+        }
+
+        if (actionSelectMenus && actionSelectMenus.length) {
+            for (let aIdx = 0; aIdx < Math.min(actionSelectMenus.length, 5); aIdx++) {
+                if (actionRows.length >= 5) break;
+                const am = actionSelectMenus[aIdx];
+                const rowIdx = actionRows.length;
+                const selComp = {
+                    type: 3,
+                    custom_id: `act_sel_draft_${rowIdx}`,
+                    placeholder: am.placeholder || "Choose an option...",
+                    min_values: 1,
+                    max_values: 1,
+                    options: (am.options || []).slice(0, 25).map(function (opt, oIdx) {
+                        const optObj = {
+                            label: opt.label || "Action Option",
+                            value: String(opt.value || ("opt_" + (oIdx + 1)))
+                        };
+                        if (opt.description) optObj.description = opt.description;
+                        if (opt.emoji) {
+                            optObj.emoji = serializeEmojiForDiscord(opt.emoji);
                         }
                         return optObj;
                     })

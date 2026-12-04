@@ -16,6 +16,23 @@ from dashboard.api import api_bp
 from datetime import datetime, timedelta, timezone
 from utils import app_emoji_cache
 from utils.emoji import parse_emoji_input
+from utils.action_menus import (
+    ACTION_SELECT_CUSTOM_ID_PREFIX,
+    action_menu_msg_kv_key,
+    build_action_select_custom_id,
+    build_discord_action_select_rows,
+    build_published_binding_record,
+    create_action_set,
+    delete_action_set,
+    delete_published_action_menu_binding,
+    get_action_set,
+    get_action_set_usage_map,
+    list_action_sets,
+    sanitize_template_action_sets,
+    strip_internal_menu_fields,
+    update_action_set,
+    validate_action_select_menus,
+)
 
 # ── Embed Builder v2 — Composer (Content + multi-Embed + Attachments) ──────
 #
@@ -157,7 +174,15 @@ def api_embedbuilder_send():
 
     buttons = payload.get("buttons") or []
     select_menus = payload.get("select_menus") or []
+    action_select_menus = payload.get("action_select_menus") or []
     panel_config = payload.get("panel_config") or {}
+
+    if not isinstance(buttons, list):
+        return jsonify({"success": False, "error": "buttons must be a list"}), 400
+    if not isinstance(select_menus, list):
+        return jsonify({"success": False, "error": "select_menus must be a list"}), 400
+    if not isinstance(action_select_menus, list):
+        return jsonify({"success": False, "error": "action_select_menus must be a list"}), 400
 
     from dashboard.utils.role_validation import validate_assignable_role
 
@@ -174,7 +199,7 @@ def api_embedbuilder_send():
             if not valid:
                 return jsonify({"success": False, "error": f"Invalid Button Role ({role_id}): {err}"}), 400
 
-    # Validate select menus & role assignments if present
+    # Validate role select menus & role assignments if present
     if select_menus:
         if len(select_menus) > 5:
             return jsonify({"success": False, "error": "A message can carry at most 5 select menus (1 per Action Row)"}), 400
@@ -194,11 +219,34 @@ def api_embedbuilder_send():
                 if not valid:
                     return jsonify({"success": False, "error": f"Invalid Select Option Role ({role_id}): {err}"}), 400
 
-    # Check total Action Rows limit (max 5 Action Rows)
+    # Check total Action Rows limit across Buttons + Role Select Menus + Action Select Menus (max 5 Action Rows)
     btn_row_count = (len(buttons) + 4) // 5 if buttons else 0
     sel_row_count = len(select_menus) if select_menus else 0
-    if btn_row_count + sel_row_count > 5:
-        return jsonify({"success": False, "error": f"Components exceed Discord's 5 Action Row limit ({btn_row_count} button row(s) + {sel_row_count} select menu(s) = {btn_row_count + sel_row_count} rows)"}), 400
+    act_sel_row_count = len(action_select_menus) if action_select_menus else 0
+    total_row_count = btn_row_count + sel_row_count + act_sel_row_count
+    if total_row_count > 5:
+        return jsonify({
+            "success": False,
+            "error": (
+                f"Components exceed Discord's 5 Action Row limit "
+                f"({btn_row_count} button row(s) + {sel_row_count} role select menu(s) + "
+                f"{act_sel_row_count} action select menu(s) = {total_row_count} rows)"
+            ),
+        }), 400
+
+    # Validate Action Select Menus & guild-scoped Action Set references (never touches role validation)
+    normalized_action_menus = []
+    if action_select_menus:
+        guild_action_sets_list = run_async(list_action_sets(guild_id))
+        guild_action_sets_map = {s["id"]: s for s in guild_action_sets_list}
+        normalized_action_menus, act_err = validate_action_select_menus(
+            action_select_menus,
+            guild_action_sets=guild_action_sets_map,
+            starting_row_index=btn_row_count + sel_row_count,
+            require_existing_action_sets=True,
+        )
+        if act_err or normalized_action_menus is None:
+            return jsonify({"success": False, "error": act_err or "Invalid Action Select Menu configuration"}), 400
 
     style_map = {
         "blurple": 1, "primary": 1, 1: 1,
@@ -268,6 +316,10 @@ def api_embedbuilder_send():
         }
         action_rows.append({"type": 1, "components": [sel_comp]})
 
+    # 3. Build Action Select Menu action rows
+    if normalized_action_menus:
+        action_rows.extend(build_discord_action_select_rows(normalized_action_menus))
+
     if action_rows:
         discord_payload["components"] = action_rows
 
@@ -333,19 +385,34 @@ def api_embedbuilder_send():
     msg_id = resp.json().get("id")
     msg_snowflake = int(msg_id) if msg_id and str(msg_id).isdigit() else None
 
-    # If buttons or select menus were included and Discord created/returned the message, persist reaction role records
-    if (buttons or select_menus) and msg_id:
+    has_rr = bool(buttons or select_menus)
+    has_action_menus = bool(normalized_action_menus)
+
+    # If interactive components were included and Discord created/returned the message, persist records
+    if (has_rr or has_action_menus) and msg_id:
+        action_kv_key = action_menu_msg_kv_key(int(msg_id))
+
         # Check whether this message pre-existed the current HTTP request attempt
         async def check_prior_state():
             async with aiosqlite.connect(DB_PATH) as db:
-                c1 = await db.execute("SELECT 1 FROM reaction_role_panels WHERE message_id = ?", (int(msg_id),))
-                has_panel = (await c1.fetchone()) is not None
+                has_panel = False
+                if has_rr:
+                    c1 = await db.execute("SELECT 1 FROM reaction_role_panels WHERE message_id = ?", (int(msg_id),))
+                    has_panel = (await c1.fetchone()) is not None
+
+                has_action_binding = False
+                if has_action_menus:
+                    c_act = await db.execute(
+                        "SELECT 1 FROM guild_settings_kv WHERE guild_id = ? AND key = ?",
+                        (guild_id, action_kv_key),
+                    )
+                    has_action_binding = (await c_act.fetchone()) is not None
 
                 has_nonce = False
                 if nonce:
                     c2 = await db.execute("SELECT 1 FROM embed_send_nonces WHERE nonce = ? AND guild_id = ?", (str(nonce)[:25], guild_id))
                     has_nonce = (await c2.fetchone()) is not None
-                return has_panel, has_nonce
+                return has_panel or has_action_binding, has_nonce
 
         try:
             prior_panel_existed, prior_nonce_existed = run_async(check_prior_state())
@@ -376,131 +443,149 @@ def api_embedbuilder_send():
             except Exception:
                 pass
 
-        async def persist_panel():
+        async def persist_interactive_components():
             async with aiosqlite.connect(DB_PATH) as db:
-                await db.execute("""
-                    INSERT OR REPLACE INTO reaction_role_panels
-                    (message_id, guild_id, exclusive, max_roles, require_confirmation)
-                    VALUES (?, ?, ?, ?, ?)
-                """, (int(msg_id), guild_id, int(bool(panel_config.get("exclusive"))),
-                      int(panel_config.get("max_roles", 0)),
-                      int(bool(panel_config.get("require_confirmation")))))
+                if has_rr:
+                    await db.execute("""
+                        INSERT OR REPLACE INTO reaction_role_panels
+                        (message_id, guild_id, exclusive, max_roles, require_confirmation)
+                        VALUES (?, ?, ?, ?, ?)
+                    """, (int(msg_id), guild_id, int(bool(panel_config.get("exclusive"))),
+                          int(panel_config.get("max_roles", 0)),
+                          int(bool(panel_config.get("require_confirmation")))))
 
-                # Clean up any existing records for this message_id to ensure idempotency on retries
-                await db.execute("DELETE FROM reaction_role_select_options WHERE message_id = ?", (int(msg_id),))
-                await db.execute("DELETE FROM reaction_role_selects WHERE message_id = ?", (int(msg_id),))
-                await db.execute("DELETE FROM reaction_roles WHERE message_id = ?", (int(msg_id),))
-                await db.execute("DELETE FROM reaction_role_expiry WHERE message_id = ? AND user_id = 0", (int(msg_id),))
+                    # Clean up any existing records for this message_id to ensure idempotency on retries
+                    await db.execute("DELETE FROM reaction_role_select_options WHERE message_id = ?", (int(msg_id),))
+                    await db.execute("DELETE FROM reaction_role_selects WHERE message_id = ?", (int(msg_id),))
+                    await db.execute("DELETE FROM reaction_roles WHERE message_id = ?", (int(msg_id),))
+                    await db.execute("DELETE FROM reaction_role_expiry WHERE message_id = ? AND user_id = 0", (int(msg_id),))
 
-                # Persist buttons
-                for chunk_idx, i in enumerate(range(0, min(len(buttons), 25), 5)):
-                    chunk = buttons[i:i+5]
-                    for b_idx, btn in enumerate(chunk):
-                        raw_role = str(btn.get("role_id") or btn.get("role") or "").strip()
-                        if not raw_role.isdigit():
-                            continue
-                        b_role = int(raw_role)
-                        b_label = str(btn.get("label") or "").strip()
-                        b_emoji = str(btn.get("emoji") or "").strip() or None
-                        b_color = str(btn.get("color") or "blurple").lower()
-                        b_booster = int(bool(btn.get("booster_only")))
-                        raw_req = btn.get("required_role_id")
-                        b_req = int(str(raw_req).strip()) if raw_req and str(raw_req).strip().isdigit() else None
-                        b_expiry = int(btn.get("expiry_days", 0))
-                        b_custom_id = f"rr_{b_role}_{msg_id}_{chunk_idx}_{b_idx}"
+                    # Persist buttons
+                    for chunk_idx, i in enumerate(range(0, min(len(buttons), 25), 5)):
+                        chunk = buttons[i:i+5]
+                        for b_idx, btn in enumerate(chunk):
+                            raw_role = str(btn.get("role_id") or btn.get("role") or "").strip()
+                            if not raw_role.isdigit():
+                                continue
+                            b_role = int(raw_role)
+                            b_label = str(btn.get("label") or "").strip()
+                            b_emoji = str(btn.get("emoji") or "").strip() or None
+                            b_color = str(btn.get("color") or "blurple").lower()
+                            b_booster = int(bool(btn.get("booster_only")))
+                            raw_req = btn.get("required_role_id")
+                            b_req = int(str(raw_req).strip()) if raw_req and str(raw_req).strip().isdigit() else None
+                            b_expiry = int(btn.get("expiry_days", 0))
+                            b_custom_id = f"rr_{b_role}_{msg_id}_{chunk_idx}_{b_idx}"
 
-                        await db.execute("""
-                            INSERT INTO reaction_roles
-                            (guild_id, channel_id, message_id, button_label, button_emoji,
-                             button_color, role_id, booster_only, required_role_id,
-                             row_index, button_index, custom_id)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """, (guild_id, int(channel_id), int(msg_id), b_label, b_emoji,
-                              b_color, b_role, b_booster, b_req, chunk_idx, b_idx, b_custom_id))
-
-                        if b_expiry > 0:
-                            expires_str = (datetime.now(timezone.utc) + timedelta(days=b_expiry)).isoformat()
                             await db.execute("""
-                                INSERT OR REPLACE INTO reaction_role_expiry
-                                (guild_id, user_id, role_id, message_id, expires_at)
-                                VALUES (?, 0, ?, ?, ?)
-                            """, (guild_id, b_role, int(msg_id), expires_str))
+                                INSERT INTO reaction_roles
+                                (guild_id, channel_id, message_id, button_label, button_emoji,
+                                 button_color, role_id, booster_only, required_role_id,
+                                 row_index, button_index, custom_id)
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """, (guild_id, int(channel_id), int(msg_id), b_label, b_emoji,
+                                  b_color, b_role, b_booster, b_req, chunk_idx, b_idx, b_custom_id))
 
-                # Persist select menus
-                btn_rows = (len(buttons) + 4) // 5 if buttons else 0
-                for s_idx, sm in enumerate(select_menus):
-                    row_idx = btn_rows + s_idx
-                    s_custom_id = f"rr_sel_{msg_id}_{row_idx}"
-                    s_placeholder = str(sm.get("placeholder") or "Select a role...").strip()[:150]
-                    cursor = await db.execute("""
-                        INSERT INTO reaction_role_selects
-                        (guild_id, channel_id, message_id, row_index, custom_id, placeholder, min_values, max_values)
-                        VALUES (?, ?, ?, ?, ?, ?, 1, 1)
-                    """, (guild_id, int(channel_id), int(msg_id), row_idx, s_custom_id, s_placeholder))
-                    select_id = cursor.lastrowid
+                            if b_expiry > 0:
+                                expires_str = (datetime.now(timezone.utc) + timedelta(days=b_expiry)).isoformat()
+                                await db.execute("""
+                                    INSERT OR REPLACE INTO reaction_role_expiry
+                                    (guild_id, user_id, role_id, message_id, expires_at)
+                                    VALUES (?, 0, ?, ?, ?)
+                                """, (guild_id, b_role, int(msg_id), expires_str))
 
-                    for opt_pos, opt in enumerate(sm.get("options") or []):
-                        raw_role = str(opt.get("role_id") or opt.get("value") or "").strip()
-                        if not raw_role.isdigit():
-                            continue
-                        opt_role = int(raw_role)
-                        opt_label = str(opt.get("label") or "Role Option").strip()[:100]
-                        opt_desc = str(opt.get("description") or "").strip()[:100] or None
-                        opt_emoji = str(opt.get("emoji") or "").strip() or None
-                        opt_booster = int(bool(opt.get("booster_only")))
-                        raw_req = opt.get("required_role_id")
-                        opt_req = int(str(raw_req).strip()) if raw_req and str(raw_req).strip().isdigit() else None
-                        opt_expiry = int(opt.get("expiry_days", 0))
+                    # Persist role select menus
+                    btn_rows = (len(buttons) + 4) // 5 if buttons else 0
+                    for s_idx, sm in enumerate(select_menus):
+                        row_idx = btn_rows + s_idx
+                        s_custom_id = f"rr_sel_{msg_id}_{row_idx}"
+                        s_placeholder = str(sm.get("placeholder") or "Select a role...").strip()[:150]
+                        cursor = await db.execute("""
+                            INSERT INTO reaction_role_selects
+                            (guild_id, channel_id, message_id, row_index, custom_id, placeholder, min_values, max_values)
+                            VALUES (?, ?, ?, ?, ?, ?, 1, 1)
+                        """, (guild_id, int(channel_id), int(msg_id), row_idx, s_custom_id, s_placeholder))
+                        select_id = cursor.lastrowid
 
-                        await db.execute("""
-                            INSERT INTO reaction_role_select_options
-                            (select_id, message_id, role_id, label, description, emoji, booster_only, required_role_id, expiry_days, position)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """, (select_id, int(msg_id), opt_role, opt_label, opt_desc, opt_emoji, opt_booster, opt_req, opt_expiry, opt_pos))
+                        for opt_pos, opt in enumerate(sm.get("options") or []):
+                            raw_role = str(opt.get("role_id") or opt.get("value") or "").strip()
+                            if not raw_role.isdigit():
+                                continue
+                            opt_role = int(raw_role)
+                            opt_label = str(opt.get("label") or "Role Option").strip()[:100]
+                            opt_desc = str(opt.get("description") or "").strip()[:100] or None
+                            opt_emoji = str(opt.get("emoji") or "").strip() or None
+                            opt_booster = int(bool(opt.get("booster_only")))
+                            raw_req = opt.get("required_role_id")
+                            opt_req = int(str(raw_req).strip()) if raw_req and str(raw_req).strip().isdigit() else None
+                            opt_expiry = int(opt.get("expiry_days", 0))
 
-                        if opt_expiry > 0:
-                            expires_str = (datetime.now(timezone.utc) + timedelta(days=opt_expiry)).isoformat()
                             await db.execute("""
-                                INSERT OR REPLACE INTO reaction_role_expiry
-                                (guild_id, user_id, role_id, message_id, expires_at)
-                                VALUES (?, 0, ?, ?, ?)
-                            """, (guild_id, opt_role, int(msg_id), expires_str))
+                                INSERT INTO reaction_role_select_options
+                                (select_id, message_id, role_id, label, description, emoji, booster_only, required_role_id, expiry_days, position)
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """, (select_id, int(msg_id), opt_role, opt_label, opt_desc, opt_emoji, opt_booster, opt_req, opt_expiry, opt_pos))
 
-                # Also insert into rr_panels for dashboard backwards compatibility
-                panel_title = (embeds[0].get("title") if embeds else None) or content[:50] or "Interactive Panel"
-                panel_desc = (embeds[0].get("description") if embeds else None) or content or ""
-                panel_color = (f"#{embeds[0].get('color'):06x}" if embeds and embeds[0].get("color") else "#7c5cbf")
-                all_buttons_repr = list(buttons)
-                for sm in select_menus:
-                    for opt in sm.get("options", []):
-                        all_buttons_repr.append({
-                            "label": opt.get("label", "Role"),
-                            "role_id": opt.get("role_id"),
-                            "color": "blurple",
-                            "emoji": opt.get("emoji")
-                        })
-                await db.execute("""
-                    INSERT INTO rr_panels
-                        (guild_id, title, description, color, channel_id, buttons,
-                         exclusive, max_roles, require_confirmation, required_role)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """, (
-                    guild_id, panel_title, panel_desc, panel_color, str(channel_id),
-                    json.dumps(all_buttons_repr), int(bool(panel_config.get("exclusive"))),
-                    int(panel_config.get("max_roles", 0)),
-                    int(bool(panel_config.get("require_confirmation"))), ""
-                ))
+                            if opt_expiry > 0:
+                                expires_str = (datetime.now(timezone.utc) + timedelta(days=opt_expiry)).isoformat()
+                                await db.execute("""
+                                    INSERT OR REPLACE INTO reaction_role_expiry
+                                    (guild_id, user_id, role_id, message_id, expires_at)
+                                    VALUES (?, 0, ?, ?, ?)
+                                """, (guild_id, opt_role, int(msg_id), expires_str))
+
+                    # Also insert into rr_panels for dashboard backwards compatibility
+                    panel_title = (embeds[0].get("title") if embeds else None) or content[:50] or "Interactive Panel"
+                    panel_desc = (embeds[0].get("description") if embeds else None) or content or ""
+                    panel_color = (f"#{embeds[0].get('color'):06x}" if embeds and embeds[0].get("color") else "#7c5cbf")
+                    all_buttons_repr = list(buttons)
+                    for sm in select_menus:
+                        for opt in sm.get("options", []):
+                            all_buttons_repr.append({
+                                "label": opt.get("label", "Role"),
+                                "role_id": opt.get("role_id"),
+                                "color": "blurple",
+                                "emoji": opt.get("emoji")
+                            })
+                    await db.execute("""
+                        INSERT INTO rr_panels
+                            (guild_id, title, description, color, channel_id, buttons,
+                             exclusive, max_roles, require_confirmation, required_role)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """, (
+                        guild_id, panel_title, panel_desc, panel_color, str(channel_id),
+                        json.dumps(all_buttons_repr), int(bool(panel_config.get("exclusive"))),
+                        int(panel_config.get("max_roles", 0)),
+                        int(bool(panel_config.get("require_confirmation"))), ""
+                    ))
+
+                # Persist Action Select Menu binding into guild_settings_kv (completely separate from reaction roles)
+                if has_action_menus:
+                    binding_record = build_published_binding_record(
+                        guild_id=guild_id,
+                        channel_id=int(channel_id),
+                        message_id=int(msg_id),
+                        normalized_menus=normalized_action_menus,
+                    )
+                    await db.execute("""
+                        INSERT INTO guild_settings_kv (guild_id, key, value, updated_at)
+                        VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+                        ON CONFLICT(guild_id, key) DO UPDATE
+                        SET value = excluded.value, updated_at = CURRENT_TIMESTAMP
+                    """, (guild_id, action_kv_key, json.dumps(binding_record)))
+
                 await db.commit()
 
         try:
-            run_async(persist_panel())
+            run_async(persist_interactive_components())
         except Exception as e:
+            kind_label = "reaction role" if has_rr else "action menu"
             if is_preexisting:
-                # Retry scenario: Discord returned an existing message (via nonce deduplication or pre-existing SQLite panel).
+                # Retry scenario: Discord returned an existing message (via nonce deduplication or pre-existing SQLite record).
                 # Transaction rollback preserves previously committed records; DO NOT delete existing Discord message.
                 return jsonify({
                     "success": False,
-                    "error": f"Failed to refresh reaction role persistence on retry: {e}. Prior configuration was preserved.",
+                    "error": f"Failed to refresh {kind_label} persistence on retry: {e}. Prior configuration was preserved.",
                     "message_id": str(msg_id)
                 }), 500
 
@@ -520,15 +605,29 @@ def api_embedbuilder_send():
             if delete_ok:
                 return jsonify({
                     "success": False,
-                    "error": f"Failed to persist reaction role configuration: {e}. Message was rolled back."
+                    "error": f"Failed to persist {kind_label} configuration: {e}. Message was rolled back."
                 }), 500
             else:
                 return jsonify({
                     "success": False,
-                    "error": f"Failed to persist reaction roles ({e}) and compensation deletion failed. Orphan message {msg_id} remains in channel {channel_id} — please delete manually.",
+                    "error": f"Failed to persist {kind_label}s ({e}) and compensation deletion failed. Orphan message {msg_id} remains in channel {channel_id} — please delete manually.",
                     "orphan_message_id": str(msg_id),
                     "channel_id": str(channel_id)
                 }), 500
+
+        async def _rollback_persisted_components():
+            async with aiosqlite.connect(DB_PATH) as db:
+                if has_rr:
+                    await db.execute("DELETE FROM reaction_role_select_options WHERE message_id = ?", (int(msg_id),))
+                    await db.execute("DELETE FROM reaction_role_selects WHERE message_id = ?", (int(msg_id),))
+                    await db.execute("DELETE FROM reaction_roles WHERE message_id = ?", (int(msg_id),))
+                    await db.execute("DELETE FROM reaction_role_panels WHERE message_id = ?", (int(msg_id),))
+                if has_action_menus and not is_preexisting:
+                    await db.execute(
+                        "DELETE FROM guild_settings_kv WHERE guild_id = ? AND key = ?",
+                        (guild_id, action_kv_key),
+                    )
+                await db.commit()
 
         # Patch message on Discord with deterministic custom_ids
         try:
@@ -545,7 +644,10 @@ def api_embedbuilder_send():
                             c_role = c["custom_id"].split("_")[1]
                             new_comp["custom_id"] = f"rr_{c_role}_{msg_id}_{r_idx}_{b_idx}"
                     elif c.get("type") == 3:
-                        new_comp["custom_id"] = f"rr_sel_{msg_id}_{r_idx}"
+                        if str(c.get("custom_id") or "").startswith(ACTION_SELECT_CUSTOM_ID_PREFIX):
+                            new_comp["custom_id"] = build_action_select_custom_id(msg_id, r_idx)
+                        else:
+                            new_comp["custom_id"] = f"rr_sel_{msg_id}_{r_idx}"
                     new_row["components"].append(new_comp)
                 patched_rows.append(new_row)
 
@@ -557,15 +659,8 @@ def api_embedbuilder_send():
             )
             if patch_resp.status_code >= 400:
                 # Discord rejected component update. Rollback SQLite records to prevent desynchronization
-                async def rollback_panel():
-                    async with aiosqlite.connect(DB_PATH) as db:
-                        await db.execute("DELETE FROM reaction_role_select_options WHERE message_id = ?", (int(msg_id),))
-                        await db.execute("DELETE FROM reaction_role_selects WHERE message_id = ?", (int(msg_id),))
-                        await db.execute("DELETE FROM reaction_roles WHERE message_id = ?", (int(msg_id),))
-                        await db.execute("DELETE FROM reaction_role_panels WHERE message_id = ?", (int(msg_id),))
-                        await db.commit()
                 try:
-                    run_async(rollback_panel())
+                    run_async(_rollback_persisted_components())
                 except Exception:
                     pass
 
@@ -584,6 +679,19 @@ def api_embedbuilder_send():
                     "error": f"Failed to configure interactive components on Discord (API error {patch_resp.status_code}). Configuration was not applied."
                 }), 502
         except Exception as patch_exc:
+            try:
+                run_async(_rollback_persisted_components())
+            except Exception:
+                pass
+            if not is_preexisting:
+                try:
+                    _req.delete(
+                        f"https://discord.com/api/v10/channels/{channel_id}/messages/{msg_id}",
+                        headers={"Authorization": f"Bot {bot_token}"},
+                        timeout=5,
+                    )
+                except Exception:
+                    pass
             return jsonify({
                 "success": False,
                 "error": f"Failed to communicate with Discord to configure interactive components: {patch_exc}"
@@ -593,7 +701,107 @@ def api_embedbuilder_send():
     return jsonify({"success": True, "message_id": msg_id})
 
 
-# ── Templates (whole message: content + all embeds + buttons + selects) ──
+# ── Action Sets CRUD (guild-scoped, stored in guild_settings_kv) ────────
+
+@api_bp.route("/embedbuilder/action-sets", methods=["GET"])
+@require_api_permission(LEVEL_OWNER)
+def api_embedbuilder_list_action_sets():
+    guild_id = get_session_guild_id()
+
+    async def fetch():
+        sets = await list_action_sets(guild_id)
+        usage = await get_action_set_usage_map(guild_id)
+        for s in sets:
+            refs = usage.get(s["id"], [])
+            s["in_use_count"] = len(refs)
+            s["referencing_message_ids"] = refs
+        return sets
+
+    return jsonify({"success": True, "action_sets": run_async(fetch())})
+
+
+@api_bp.route("/embedbuilder/action-sets/<set_id>", methods=["GET"])
+@require_api_permission(LEVEL_OWNER)
+def api_embedbuilder_get_action_set(set_id: str):
+    guild_id = get_session_guild_id()
+
+    async def fetch():
+        item = await get_action_set(guild_id, set_id)
+        if not item:
+            return None
+        usage = await get_action_set_usage_map(guild_id)
+        refs = usage.get(item["id"], [])
+        item["in_use_count"] = len(refs)
+        item["referencing_message_ids"] = refs
+        return item
+
+    action_set = run_async(fetch())
+    if not action_set:
+        return jsonify({"success": False, "error": "Action Set not found in this server."}), 404
+    return jsonify({"success": True, "action_set": action_set})
+
+
+@api_bp.route("/embedbuilder/action-sets", methods=["POST"])
+@require_api_permission(LEVEL_OWNER)
+def api_embedbuilder_create_action_set():
+    guild_id = get_session_guild_id()
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"success": False, "error": "Invalid JSON body."}), 400
+
+    record, err = run_async(create_action_set(guild_id, data))
+    if err or not record:
+        return jsonify({"success": False, "error": err or "Failed to create Action Set."}), 400
+
+    record["in_use_count"] = 0
+    record["referencing_message_ids"] = []
+    log_action(guild_id, f"Created Action Set '{record['name']}' ({record['id']})", "embedbuilder")
+    return jsonify({"success": True, "action_set": record}), 201
+
+
+@api_bp.route("/embedbuilder/action-sets/<set_id>", methods=["PUT"])
+@require_api_permission(LEVEL_OWNER)
+def api_embedbuilder_update_action_set(set_id: str):
+    guild_id = get_session_guild_id()
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"success": False, "error": "Invalid JSON body."}), 400
+
+    record, err, status = run_async(update_action_set(guild_id, set_id, data))
+    if err or not record:
+        return jsonify({"success": False, "error": err or "Failed to update Action Set."}), status
+
+    usage = run_async(get_action_set_usage_map(guild_id))
+    refs = usage.get(record["id"], [])
+    record["in_use_count"] = len(refs)
+    record["referencing_message_ids"] = refs
+    log_action(guild_id, f"Updated Action Set '{record['name']}' ({record['id']})", "embedbuilder")
+    return jsonify({"success": True, "action_set": record}), 200
+
+
+@api_bp.route("/embedbuilder/action-sets/<set_id>", methods=["DELETE"])
+@require_api_permission(LEVEL_OWNER)
+def api_embedbuilder_delete_action_set(set_id: str):
+    guild_id = get_session_guild_id()
+    body = request.get_json(silent=True) or {}
+    force = (
+        str(request.args.get("force", "")).strip().lower() in ("1", "true", "yes")
+        or (isinstance(body, dict) and body.get("force") is True)
+    )
+
+    ok, result, status = run_async(delete_action_set(guild_id, set_id, force=force))
+    if not ok:
+        return jsonify(result), status
+
+    log_action(
+        guild_id,
+        f"Deleted Action Set '{set_id}'" + (" (forced while in use)" if result.get("was_in_use") else ""),
+        "embedbuilder",
+    )
+    return jsonify(result), 200
+
+
+# ── Templates (whole message: content + all embeds + buttons + selects + action menus) ──
 
 @api_bp.route("/embedbuilder/template/save", methods=["POST"])
 @require_api_permission(LEVEL_OWNER)
@@ -609,13 +817,68 @@ def api_embedbuilder_save_template():
     if not ok:
         return jsonify({"success": False, "error": err})
 
+    buttons = data.get("buttons") or []
+    select_menus = data.get("select_menus") or []
+    action_select_menus = data.get("action_select_menus") or []
+    raw_inline_sets = data.get("action_sets")
+
+    if not isinstance(buttons, list) or not isinstance(select_menus, list) or not isinstance(action_select_menus, list):
+        return jsonify({"success": False, "error": "Component fields must be lists"}), 400
+
+    clean_action_menus = []
+    snapshot_action_sets = []
+    if action_select_menus:
+        inline_sets_map, inline_err = sanitize_template_action_sets(raw_inline_sets)
+        if inline_err or inline_sets_map is None:
+            return jsonify({"success": False, "error": inline_err or "Invalid action_sets in template"}), 400
+
+        guild_sets_list = run_async(list_action_sets(guild_id))
+        guild_sets_map = {
+            s["id"]: {"id": s["id"], "name": s["name"], "actions": s["actions"]}
+            for s in guild_sets_list
+        }
+
+        btn_rows = (len(buttons) + 4) // 5 if buttons else 0
+        role_sel_rows = len(select_menus)
+        norm_menus, menu_err = validate_action_select_menus(
+            action_select_menus,
+            guild_action_sets=guild_sets_map,
+            starting_row_index=btn_rows + role_sel_rows,
+            require_existing_action_sets=False,
+            inline_action_sets=inline_sets_map,
+        )
+        if menu_err or norm_menus is None:
+            return jsonify({"success": False, "error": menu_err or "Invalid Action Select Menus"}), 400
+
+        clean_action_menus = strip_internal_menu_fields(norm_menus)
+        # Snapshot ONLY the Action Sets referenced by this template (guild-owned preferred, no guild_id embedded)
+        referenced_ids = []
+        seen_ids = set()
+        for m in clean_action_menus:
+            for opt in m["options"]:
+                as_id = opt["action_set_id"]
+                if as_id not in seen_ids:
+                    seen_ids.add(as_id)
+                    referenced_ids.append(as_id)
+        for as_id in referenced_ids:
+            src = guild_sets_map.get(as_id) or inline_sets_map.get(as_id)
+            if src:
+                snapshot_action_sets.append({
+                    "id": src["id"],
+                    "name": src["name"],
+                    "actions": src["actions"],
+                })
+
     doc = {
         "content": data.get("content") or "",
         "embeds": embeds,
-        "buttons": data.get("buttons") or [],
-        "select_menus": data.get("select_menus") or [],
-        "panel_config": data.get("panel_config") or {}
+        "buttons": buttons,
+        "select_menus": select_menus,
+        "panel_config": data.get("panel_config") or {},
     }
+    if clean_action_menus:
+        doc["action_select_menus"] = clean_action_menus
+        doc["action_sets"] = snapshot_action_sets
 
     async def save():
         async with aiosqlite.connect(DB_PATH) as db:
@@ -670,6 +933,14 @@ def api_embedbuilder_get_template(name: str):
     # Legacy rows: data was a single embed dict, no "embeds"/"content" keys.
     if "embeds" not in doc and "content" not in doc:
         doc = {"content": "", "embeds": [doc]}
+
+    # Sanitize any embedded action_sets to guarantee no foreign guild_id leaks
+    if isinstance(doc, dict) and "action_sets" in doc:
+        clean_sets, err = sanitize_template_action_sets(doc.get("action_sets"))
+        if not err and clean_sets is not None:
+            doc["action_sets"] = list(clean_sets.values())
+        else:
+            doc["action_sets"] = []
 
     return jsonify({"template": doc})
 

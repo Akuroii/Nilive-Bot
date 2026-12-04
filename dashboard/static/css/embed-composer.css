@@ -331,6 +331,164 @@
     text-overflow: ellipsis;
 }
 
+/* ── Action Select Menus & Action Sets (distinct from Role Select Menus) ── */
+.eb-comp-select-action {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+    border-color: rgba(20, 184, 166, 0.35);
+}
+.eb-comp-select-kind {
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
+    padding: 1px 6px;
+    border-radius: 999px;
+    flex-shrink: 0;
+}
+.eb-comp-select-kind-action {
+    color: #2dd4bf;
+    background: rgba(20, 184, 166, 0.16);
+    border: 1px solid rgba(20, 184, 166, 0.35);
+}
+.eb-comp-select-opts-preview {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    padding-top: 4px;
+    border-top: 1px solid rgba(255, 255, 255, 0.06);
+}
+.eb-comp-select-opt-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11px;
+    color: #dbdee1;
+    background: rgba(255, 255, 255, 0.06);
+    padding: 2px 7px;
+    border-radius: 4px;
+    max-width: 180px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.eb-comp-select-opt-more {
+    color: #949ba4;
+    background: transparent;
+}
+.eb-action-card {
+    border-left: 3px solid #14b8a6;
+}
+.eb-action-set-item {
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 10px 12px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+}
+.eb-action-set-badge {
+    font-size: 11px;
+    color: #2dd4bf;
+    background: rgba(20, 184, 166, 0.14);
+    border: 1px solid rgba(20, 184, 166, 0.3);
+    padding: 2px 7px;
+    border-radius: 4px;
+    white-space: nowrap;
+}
+.eb-action-set-badge-warn {
+    color: #facc15;
+    background: rgba(234, 179, 8, 0.14);
+    border: 1px solid rgba(234, 179, 8, 0.35);
+}
+.eb-action-value-pill {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px;
+    color: var(--text-muted);
+    background: rgba(255, 255, 255, 0.05);
+    padding: 1px 6px;
+    border-radius: 4px;
+}
+.eb-action-step-card {
+    background: rgba(0, 0, 0, 0.18);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 10px;
+    margin-bottom: 8px;
+}
+.eb-action-step-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 8px;
+}
+.eb-portable-sets-banner {
+    background: rgba(20, 184, 166, 0.1);
+    border: 1px solid rgba(20, 184, 166, 0.35);
+    border-radius: 8px;
+    padding: 10px 12px;
+    margin-bottom: 12px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+}
+.eb-as-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 12px;
+}
+.eb-as-chips-bar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-bottom: 12px;
+}
+.eb-as-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text);
+    background: rgba(20, 184, 166, 0.1);
+    border: 1px solid rgba(20, 184, 166, 0.3);
+    cursor: pointer;
+    transition: background 0.15s ease, border-color 0.15s ease;
+}
+.eb-as-chip:hover {
+    background: rgba(20, 184, 166, 0.2);
+    border-color: rgba(20, 184, 166, 0.6);
+}
+.eb-as-chip-meta {
+    font-size: 11px;
+    color: #2dd4bf;
+}
+.eb-as-modal-card {
+    max-width: 640px;
+    width: 94%;
+    max-height: 88vh;
+    display: flex;
+    flex-direction: column;
+}
+.eb-as-modal-body {
+    padding: 16px 20px;
+    overflow-y: auto;
+    flex: 1;
+}
+
 /* ═══════════════════════════════════════════════════════════════
    NEW-4PHASE — Minigames v2 builder page layout
    (systems/minigame_builder.html): form left / live preview right,

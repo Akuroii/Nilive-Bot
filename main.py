@@ -252,6 +252,7 @@ async def load_cogs():
         "cogs.boost",
         "cogs.botprofile",
         "cogs.reactionroles",
+        "cogs.action_menus",
         "cogs.rolereplacement",
         "cogs.tickets",
         "cogs.embedbuilder",
