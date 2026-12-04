@@ -76,7 +76,7 @@
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:16px;">
                 <button type="button" class="btn btn-secondary" id="eb-add-select-btn" style="padding:12px;display:flex;align-items:center;justify-content:center;gap:8px;font-weight:600;border:1px dashed var(--border);">
                     <svg viewBox="0 0 24 24" style="width:16px;height:16px;stroke:currentColor;fill:none;stroke-width:2;" aria-hidden="true"><use href="#nero-i-list"></use></svg>
-                    + Add String Select Menu
+                    + Add Role Select Menu
                 </button>
                 <button type="button" class="btn btn-secondary" id="eb-toggle-btn-form" style="padding:12px;display:flex;align-items:center;justify-content:center;gap:8px;font-weight:600;border:1px dashed var(--border);">
                     <svg viewBox="0 0 24 24" style="width:16px;height:16px;stroke:currentColor;fill:none;stroke-width:2;" aria-hidden="true"><use href="#nero-i-zap"></use></svg>
@@ -165,6 +165,75 @@
                 <span class="text-muted text-sm">No role buttons attached yet.</span>
             </div>
             <div id="eb-selects-list" style="margin-top:12px;"></div>
+        </div>
+
+        <!-- ── ACTION SELECT MENUS & ACTION SETS ────────────────── -->
+        <div class="card" id="eb-action-menus-card">
+            <div class="eb-field-header">
+                <span class="eb-field-label"><svg class="icon-inline" viewBox="0 0 24 24" style="width:14px;height:14px;stroke:currentColor;fill:none;stroke-width:2;vertical-align:-2px;margin-right:4px;" aria-hidden="true"><use href="#nero-i-zap"></use></svg> ACTION SELECT MENUS &amp; ACTION SETS</span>
+                <span class="eb-counter" id="eb-action-comp-counter">0 / 5 Rows</span>
+            </div>
+            <p class="text-muted text-sm" style="margin-bottom:14px;">
+                Build interactive dropdown menus whose options run reusable <strong>Action Sets</strong> (such as sending private or public replies). Action Select Menus are separate from Role Select Menus and never modify member roles. Combined with buttons and role selects, Discord allows up to 5 Action Rows per message.
+            </p>
+
+            <!-- Portable imported Action Sets notice (shown when template/JSON includes sets not yet in this server) -->
+            <div id="eb-portable-sets-banner" class="eb-portable-sets-banner" style="display:none;">
+                <div style="font-size:12px;">
+                    <strong style="color:#2dd4bf;">Imported Action Sets Ready:</strong>
+                    <span id="eb-portable-sets-text"></span>
+                </div>
+                <button type="button" class="btn btn-sm btn-primary" id="eb-import-portable-sets-btn">Import to This Server</button>
+            </div>
+
+            <!-- Subsection 1: Action Sets Manager -->
+            <div id="eb-action-sets-section" style="background:var(--bg3);border:1px solid var(--border);border-radius:8px;padding:14px;margin-bottom:16px;">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;flex-wrap:wrap;">
+                    <div>
+                        <span style="font-weight:600;font-size:13px;color:var(--text);">Server Action Sets</span>
+                        <span id="eb-action-sets-count" class="text-muted text-xs" style="margin-left:6px;">0 saved</span>
+                    </div>
+                    <button type="button" class="btn btn-sm btn-primary" id="eb-new-action-set-btn">+ New Action Set</button>
+                </div>
+
+                <!-- Action Set Editor Form (Create / Edit) -->
+                <div id="eb-action-set-editor" style="display:none;background:rgba(0,0,0,0.18);border:1px solid rgba(20,184,166,0.35);border-radius:8px;padding:12px;margin-bottom:12px;">
+                    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">
+                        <strong id="eb-as-editor-title" style="font-size:13px;color:#2dd4bf;">Create Action Set</strong>
+                        <span class="text-muted text-xs">Ordered actions execute sequentially</span>
+                    </div>
+                    <div class="form-group" style="margin-bottom:10px;">
+                        <label class="form-label">Action Set Name</label>
+                        <input class="form-input" id="eb-as-name" maxlength="100" placeholder="e.g. Server Rules Info, Support Guide...">
+                    </div>
+                    <div id="eb-as-actions-list"></div>
+                    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">
+                        <button type="button" class="btn btn-sm btn-secondary" id="eb-as-add-action-btn">+ Add Send Message Action</button>
+                        <span style="flex:1;"></span>
+                        <button type="button" class="btn btn-sm btn-secondary" id="eb-as-cancel-btn">Cancel</button>
+                        <button type="button" class="btn btn-sm btn-primary" id="eb-as-save-btn">Save Action Set</button>
+                    </div>
+                </div>
+
+                <!-- Saved Action Sets List -->
+                <div id="eb-action-sets-list" style="display:flex;flex-direction:column;gap:8px;">
+                    <span class="text-muted text-sm">Loading Action Sets…</span>
+                </div>
+            </div>
+
+            <!-- Subsection 2: Action Select Menus on This Message -->
+            <div id="eb-action-selects-section">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;flex-wrap:wrap;">
+                    <span style="font-weight:600;font-size:13px;color:var(--text);">Message Action Select Menus</span>
+                    <button type="button" class="btn btn-secondary" id="eb-add-action-select-btn" style="padding:8px 14px;display:inline-flex;align-items:center;gap:6px;font-weight:600;border:1px dashed rgba(20,184,166,0.5);">
+                        <svg viewBox="0 0 24 24" style="width:15px;height:15px;stroke:currentColor;fill:none;stroke-width:2;" aria-hidden="true"><use href="#nero-i-list"></use></svg>
+                        + Add Action Select Menu
+                    </button>
+                </div>
+                <div id="eb-action-selects-list">
+                    <span class="text-muted text-sm">No Action Select Menus attached yet.</span>
+                </div>
+            </div>
         </div>
 
         <!-- ── SAVE / SEND ──────────────────────────────────────── -->
@@ -357,6 +426,9 @@ let state = {
 };
 let buttons = []; // { id, label, role_id, color, emoji, booster_only, required_role_id, expiry_days }
 let selectMenus = []; // { id, placeholder, min_values, max_values, options: [...] }
+let actionSelectMenus = []; // { id, placeholder, min_values, max_values, options: [{ value, label, description, emoji, action_set_id }] }
+let guildActionSets = []; // loaded from GET /api/embedbuilder/action-sets
+let portableActionSets = []; // sanitized Action Set definitions imported from JSON/template not yet created in this guild
 let panelConfig = { exclusive: 0, max_roles: 0, require_confirmation: false };
 let attachments = []; // { id, name, type, size, blob }
 let activeEmbed = 0;
@@ -427,6 +499,8 @@ const saveDraft = debounce(async function() {
         embeds: state.embeds,
         buttons: buttons,
         selectMenus: selectMenus,
+        actionSelectMenus: actionSelectMenus,
+        portableActionSets: portableActionSets,
         panelConfig: panelConfig,
         attachments: attachments.map(a => ({
             id: a.id, name: a.name, type: a.type, size: a.size,
@@ -443,6 +517,8 @@ async function restoreDraft() {
     if (draft.embeds && draft.embeds.length) state.embeds = draft.embeds;
     if (draft.buttons && Array.isArray(draft.buttons)) buttons = draft.buttons;
     if (draft.selectMenus && Array.isArray(draft.selectMenus)) selectMenus = draft.selectMenus;
+    if (draft.actionSelectMenus && Array.isArray(draft.actionSelectMenus)) actionSelectMenus = draft.actionSelectMenus;
+    if (draft.portableActionSets && Array.isArray(draft.portableActionSets)) portableActionSets = draft.portableActionSets;
     if (draft.panelConfig) panelConfig = { ...panelConfig, ...draft.panelConfig };
     if (draft.attachments && draft.attachments.length) {
         attachments = draft.attachments.map(a => {
@@ -459,7 +535,7 @@ async function restoreDraft() {
 }
 
 // ═══════════════════════════════════════════════════════════════
-// UNDO / REDO (content + embeds + buttons + select menus)
+// UNDO / REDO (content + embeds + buttons + select menus + action menus)
 // ═══════════════════════════════════════════════════════════════
 let history = [];
 let historyIndex = -1;
@@ -471,6 +547,8 @@ function snapshotForHistory() {
         embeds: state.embeds,
         buttons: buttons,
         selectMenus: selectMenus,
+        actionSelectMenus: actionSelectMenus,
+        portableActionSets: portableActionSets,
         panelConfig: panelConfig,
     });
 }
@@ -493,6 +571,8 @@ function applySnapshot(snap) {
     state.embeds = parsed.embeds;
     buttons = parsed.buttons || [];
     selectMenus = parsed.selectMenus || [];
+    actionSelectMenus = parsed.actionSelectMenus || [];
+    portableActionSets = parsed.portableActionSets || [];
     panelConfig = parsed.panelConfig || { exclusive: 0, max_roles: 0, require_confirmation: false };
     activeEmbed = Math.min(activeEmbed, state.embeds.length - 1);
     renderAll();
@@ -1222,9 +1302,35 @@ const STYLE_TO_CLASS = {
     4: 'red'
 };
 
-function buildComponentRows(btnList, selList) {
+function totalActionRowsUsed() {
+    const btnRows = Math.ceil(buttons.length / 5);
+    return btnRows + selectMenus.length + actionSelectMenus.length;
+}
+
+function updateActionRowCounters() {
+    const compCounterEl = document.getElementById('eb-comp-counter');
+    const actionCompCounterEl = document.getElementById('eb-action-comp-counter');
+    const rowsStatusEl = document.getElementById('eb-action-rows-status');
+    const badgeEl = document.getElementById('eb-mobile-preview-badge');
+    const totalRows = totalActionRowsUsed();
+    const summaryText = `${totalRows} / 5 Rows (${buttons.length} btn, ${selectMenus.length} role sel, ${actionSelectMenus.length} action sel)`;
+    if (compCounterEl) compCounterEl.textContent = summaryText;
+    if (actionCompCounterEl) actionCompCounterEl.textContent = summaryText;
+    if (rowsStatusEl) rowsStatusEl.textContent = `${totalRows} / 5 Action Rows used`;
+    if (badgeEl) {
+        if (buttons.length + selectMenus.length + actionSelectMenus.length > 0) {
+            badgeEl.textContent = `${buttons.length}b / ${selectMenus.length}r / ${actionSelectMenus.length}a`;
+            badgeEl.style.display = 'inline-flex';
+        } else {
+            badgeEl.style.display = 'none';
+        }
+    }
+}
+
+function buildComponentRows(btnList, selList, actSelList) {
     btnList = btnList || [];
     selList = selList || [];
+    actSelList = actSelList || [];
     const rows = [];
     for (let i = 0; i < btnList.length; i += 5) {
         const row = btnList.slice(i, i + 5).map(b => ({
@@ -1238,8 +1344,17 @@ function buildComponentRows(btnList, selList) {
     for (const sm of selList) {
         rows.push({
             type: 3,
+            kind: 'role',
             placeholder: sm.placeholder || 'Select a role...',
             options: sm.options || []
+        });
+    }
+    for (const am of actSelList) {
+        rows.push({
+            type: 3,
+            kind: 'action',
+            placeholder: am.placeholder || 'Choose an option...',
+            options: am.options || []
         });
     }
     return rows;
@@ -1248,26 +1363,10 @@ function buildComponentRows(btnList, selList) {
 function renderButtonsList() {
     const listEl = document.getElementById('eb-buttons-list');
     const counterEl = document.getElementById('eb-btn-counter');
-    const compCounterEl = document.getElementById('eb-comp-counter');
-    const rowsStatusEl = document.getElementById('eb-action-rows-status');
-    const badgeEl = document.getElementById('eb-mobile-preview-badge');
     if (!listEl) return;
 
-    const btnRows = Math.ceil(buttons.length / 5);
-    const selRows = selectMenus.length;
-    const totalRows = btnRows + selRows;
-
     if (counterEl) counterEl.textContent = `${buttons.length} / 25`;
-    if (compCounterEl) compCounterEl.textContent = `${totalRows} / 5 Rows (${buttons.length} btn, ${selectMenus.length} sel)`;
-    if (rowsStatusEl) rowsStatusEl.textContent = `${totalRows} / 5 Action Rows used`;
-    if (badgeEl) {
-        if (buttons.length + selectMenus.length > 0) {
-            badgeEl.textContent = `${buttons.length}b / ${selectMenus.length}s`;
-            badgeEl.style.display = 'inline-flex';
-        } else {
-            badgeEl.style.display = 'none';
-        }
-    }
+    updateActionRowCounters();
 
     if (!buttons.length) {
         listEl.innerHTML = '<span class="text-muted text-sm">No role buttons attached yet.</span>';
@@ -1335,15 +1434,9 @@ function renderButtonsList() {
 
 function renderSelectsList() {
     const listEl = document.getElementById('eb-selects-list');
-    const compCounterEl = document.getElementById('eb-comp-counter');
-    const rowsStatusEl = document.getElementById('eb-action-rows-status');
     if (!listEl) return;
 
-    const btnRows = Math.ceil(buttons.length / 5);
-    const selRows = selectMenus.length;
-    const totalRows = btnRows + selRows;
-    if (compCounterEl) compCounterEl.textContent = `${totalRows} / 5 Rows (${buttons.length} btn, ${selectMenus.length} sel)`;
-    if (rowsStatusEl) rowsStatusEl.textContent = `${totalRows} / 5 Action Rows used`;
+    updateActionRowCounters();
 
     if (!selectMenus.length) {
         listEl.innerHTML = '';
@@ -1542,14 +1635,8 @@ function renderSelectsList() {
 }
 
 document.getElementById('eb-add-select-btn').addEventListener('click', () => {
-    const btnRows = Math.ceil(buttons.length / 5);
-    const selRows = selectMenus.length;
-    if (btnRows + selRows >= 5) {
-        showToast('Maximum 5 Action Rows per message (buttons and select menus combined)', 'warning');
-        return;
-    }
-    if (selectMenus.length >= 5) {
-        showToast('Maximum 5 select menus per message', 'warning');
+    if (totalActionRowsUsed() >= 5) {
+        showToast('Maximum 5 Action Rows per message (buttons, role selects, and action selects combined)', 'warning');
         return;
     }
 
@@ -1564,7 +1651,7 @@ document.getElementById('eb-add-select-btn').addEventListener('click', () => {
     renderAll();
     saveDraft();
     pushHistory();
-    showToast('Select menu added to message! Add options below.');
+    showToast('Role Select Menu added to message! Add options below.');
 });
 
 document.getElementById('eb-add-btn').addEventListener('click', () => {
@@ -1572,9 +1659,8 @@ document.getElementById('eb-add-btn').addEventListener('click', () => {
         showToast(`Max ${MAX_BUTTONS} buttons per message`, 'warning');
         return;
     }
-    const btnRows = Math.ceil((buttons.length + 1) / 5);
-    const selRows = selectMenus.length;
-    if (btnRows + selRows > 5) {
+    const nextBtnRows = Math.ceil((buttons.length + 1) / 5);
+    if (nextBtnRows + selectMenus.length + actionSelectMenus.length > 5) {
         showToast('Adding another button would exceed Discord\'s 5 Action Row limit', 'warning');
         return;
     }
@@ -1638,6 +1724,708 @@ document.getElementById('eb-panel-confirm').addEventListener('change', (e) => {
     pushHistory();
 });
 
+// ═══════════════════════════════════════════════════════════════
+// ACTION SETS & ACTION SELECT MENUS CONTROLLER
+// ═══════════════════════════════════════════════════════════════
+let editingActionSetId = null;
+let editorActionsDraft = [];
+let editingActionOptState = {}; // { [menuIdx]: optIdx } when editing an option inline
+
+function slugifyOptionValue(label, existingValues) {
+    let base = String(label || '')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '_')
+        .replace(/^_+|_+$/g, '')
+        .slice(0, 48);
+    if (!base) base = 'option';
+    if (!existingValues || !existingValues.has(base)) return base;
+    let i = 2;
+    while (existingValues.has(`${base}_${i}`)) i++;
+    return `${base}_${i}`.slice(0, 100);
+}
+
+function getAllKnownActionSetsMap() {
+    const map = {};
+    portableActionSets.forEach(s => { if (s && s.id) map[s.id] = Object.assign({ _portable: true }, s); });
+    guildActionSets.forEach(s => { if (s && s.id) map[s.id] = s; });
+    return map;
+}
+
+function reconcilePortableActionSets(incomingSets) {
+    if (!Array.isArray(incomingSets) || !incomingSets.length) {
+        portableActionSets = [];
+        return;
+    }
+    const existingIds = new Set(guildActionSets.map(s => s.id));
+    portableActionSets = incomingSets.filter(s => s && s.id && !existingIds.has(s.id));
+}
+
+async function loadActionSets() {
+    try {
+        const res = await fetch('/api/embedbuilder/action-sets');
+        const data = await res.json();
+        if (data && data.success && Array.isArray(data.action_sets)) {
+            guildActionSets = data.action_sets;
+            // Remove any portable sets that now exist in guildActionSets
+            const guildIds = new Set(guildActionSets.map(s => s.id));
+            portableActionSets = portableActionSets.filter(s => s && s.id && !guildIds.has(s.id));
+        }
+    } catch (e) {
+        console.error('[embedbuilder] failed to load action sets', e);
+    }
+    renderActionSetsManager();
+    renderActionSelectsList();
+}
+
+function renderPortableSetsBanner() {
+    const banner = document.getElementById('eb-portable-sets-banner');
+    const textEl = document.getElementById('eb-portable-sets-text');
+    if (!banner || !textEl) return;
+    const guildIds = new Set(guildActionSets.map(s => s.id));
+    const missing = portableActionSets.filter(s => s && s.id && !guildIds.has(s.id));
+    if (!missing.length) {
+        banner.style.display = 'none';
+        return;
+    }
+    textEl.textContent = `${missing.length} Action Set definition(s) from the loaded template/JSON are not yet saved on this server. Import them before sending.`;
+    banner.style.display = 'flex';
+}
+
+async function importPortableActionSetsToGuild() {
+    const guildIds = new Set(guildActionSets.map(s => s.id));
+    const toImport = portableActionSets.filter(s => s && s.id && !guildIds.has(s.id));
+    if (!toImport.length) return;
+
+    const btn = document.getElementById('eb-import-portable-sets-btn');
+    if (btn) setLoading(btn, true, 'Importing…');
+    try {
+        const idRemap = {};
+        let importedCount = 0;
+        for (const pSet of toImport) {
+            const res = await fetch('/api/embedbuilder/action-sets', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    name: pSet.name,
+                    actions: pSet.actions,
+                }),
+            });
+            const data = await res.json();
+            if (data && data.success && data.action_set) {
+                idRemap[pSet.id] = data.action_set.id;
+                importedCount++;
+            } else {
+                showToast(`Failed to import "${pSet.name}": ${(data && data.error) || 'error'}`, 'error');
+            }
+        }
+        // Remap option references in current studio menus to the newly minted guild-scoped IDs
+        actionSelectMenus.forEach(am => {
+            (am.options || []).forEach(opt => {
+                if (opt.action_set_id && idRemap[opt.action_set_id]) {
+                    opt.action_set_id = idRemap[opt.action_set_id];
+                }
+            });
+        });
+        portableActionSets = portableActionSets.filter(s => !idRemap[s.id]);
+        await loadActionSets();
+        renderAll();
+        saveDraft();
+        pushHistory();
+        if (importedCount > 0) {
+            showToast(`Imported ${importedCount} Action Set(s) to this server!`);
+        }
+    } catch (e) {
+        showToast('Error importing Action Sets', 'error');
+    } finally {
+        if (btn) setLoading(btn, false);
+    }
+}
+
+const importPortableBtn = document.getElementById('eb-import-portable-sets-btn');
+if (importPortableBtn) {
+    importPortableBtn.addEventListener('click', importPortableActionSetsToGuild);
+}
+
+function openActionSetEditor(existingSet) {
+    const editorWrap = document.getElementById('eb-action-set-editor');
+    const titleEl = document.getElementById('eb-as-editor-title');
+    const nameInput = document.getElementById('eb-as-name');
+    if (!editorWrap || !nameInput) return;
+
+    if (existingSet) {
+        editingActionSetId = existingSet.id;
+        if (titleEl) titleEl.textContent = `Edit Action Set — ${existingSet.name}`;
+        nameInput.value = existingSet.name || '';
+        editorActionsDraft = (existingSet.actions || []).map(a => ({
+            type: a.type || 'send_message',
+            message: a.message || '',
+            public: a.public === true,
+            allow_role_mentions: a.allow_role_mentions === true,
+        }));
+    } else {
+        editingActionSetId = null;
+        if (titleEl) titleEl.textContent = 'Create Action Set';
+        nameInput.value = '';
+        editorActionsDraft = [{
+            type: 'send_message',
+            message: '',
+            public: false,
+            allow_role_mentions: false,
+        }];
+    }
+    editorWrap.style.display = 'block';
+    renderActionSetEditorActions();
+    nameInput.focus();
+}
+
+function closeActionSetEditor() {
+    const editorWrap = document.getElementById('eb-action-set-editor');
+    if (editorWrap) editorWrap.style.display = 'none';
+    editingActionSetId = null;
+    editorActionsDraft = [];
+}
+
+function renderActionSetEditorActions() {
+    const listEl = document.getElementById('eb-as-actions-list');
+    if (!listEl) return;
+
+    if (!editorActionsDraft.length) {
+        listEl.innerHTML = '<div class="text-muted text-sm" style="margin-bottom:8px;">Add at least one action.</div>';
+        return;
+    }
+
+    listEl.innerHTML = editorActionsDraft.map((act, idx) => {
+        const msgLen = (act.message || '').length;
+        return `
+            <div class="eb-action-step-card" data-step-idx="${idx}">
+                <div class="eb-action-step-header">
+                    <div style="display:flex;align-items:center;gap:8px;">
+                        <span class="eb-action-set-badge">Step #${idx + 1}</span>
+                        <span style="font-size:12px;font-weight:600;color:var(--text);">Send Message</span>
+                    </div>
+                    <div style="display:flex;align-items:center;gap:4px;">
+                        <button type="button" class="btn btn-sm btn-secondary eb-as-step-up" data-step-idx="${idx}" ${idx === 0 ? 'disabled' : ''} title="Move up" aria-label="Move action up">↑</button>
+                        <button type="button" class="btn btn-sm btn-secondary eb-as-step-down" data-step-idx="${idx}" ${idx === editorActionsDraft.length - 1 ? 'disabled' : ''} title="Move down" aria-label="Move action down">↓</button>
+                        <button type="button" class="btn btn-sm btn-danger eb-as-step-del" data-step-idx="${idx}" title="Remove action" aria-label="Remove action">✕</button>
+                    </div>
+                </div>
+                <div class="form-group" style="margin-bottom:8px;">
+                    <div class="eb-field-header" style="margin-bottom:4px;">
+                        <label class="form-label" style="font-size:11px;margin:0;">Message Content</label>
+                        <span class="eb-counter eb-as-msg-counter" data-step-idx="${idx}">${msgLen} / 2000</span>
+                    </div>
+                    <textarea class="form-input eb-as-step-msg" data-step-idx="${idx}" rows="2" maxlength="2000" placeholder="Enter the message sent when this option is selected...">${_ebEsc(act.message || '')}</textarea>
+                </div>
+                <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;align-items:center;">
+                    <div class="form-group" style="margin:0;">
+                        <label class="form-label" style="font-size:11px;">Visibility</label>
+                        <select class="form-input eb-as-step-public" data-step-idx="${idx}" style="font-size:12px;">
+                            <option value="0" ${!act.public ? 'selected' : ''}>Private (Ephemeral — only selector sees it)</option>
+                            <option value="1" ${act.public ? 'selected' : ''}>Public (Visible in channel)</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label class="form-check" style="margin-top:14px;font-size:12px;">
+                            <input type="checkbox" class="eb-as-step-role-mentions" data-step-idx="${idx}" ${act.allow_role_mentions ? 'checked' : ''}>
+                            Allow role mentions (&lt;@&amp;role&gt;)
+                        </label>
+                        <div class="text-muted text-xs" style="margin-top:2px;">@everyone and @here are always blocked.</div>
+                    </div>
+                </div>
+            </div>
+        `;
+    }).join('');
+
+    listEl.querySelectorAll('.eb-as-step-msg').forEach(ta => {
+        ta.addEventListener('input', (e) => {
+            const idx = parseInt(e.target.dataset.stepIdx, 10);
+            if (!editorActionsDraft[idx]) return;
+            editorActionsDraft[idx].message = e.target.value;
+            const c = listEl.querySelector(`.eb-as-msg-counter[data-step-idx="${idx}"]`);
+            if (c) c.textContent = `${e.target.value.length} / 2000`;
+        });
+    });
+
+    listEl.querySelectorAll('.eb-as-step-public').forEach(sel => {
+        sel.addEventListener('change', (e) => {
+            const idx = parseInt(e.target.dataset.stepIdx, 10);
+            if (editorActionsDraft[idx]) editorActionsDraft[idx].public = e.target.value === '1';
+        });
+    });
+
+    listEl.querySelectorAll('.eb-as-step-role-mentions').forEach(chk => {
+        chk.addEventListener('change', (e) => {
+            const idx = parseInt(e.target.dataset.stepIdx, 10);
+            if (editorActionsDraft[idx]) editorActionsDraft[idx].allow_role_mentions = !!e.target.checked;
+        });
+    });
+
+    listEl.querySelectorAll('.eb-as-step-up').forEach(btn => {
+        btn.addEventListener('click', () => {
+            const idx = parseInt(btn.dataset.stepIdx, 10);
+            if (idx > 0) {
+                const tmp = editorActionsDraft[idx - 1];
+                editorActionsDraft[idx - 1] = editorActionsDraft[idx];
+                editorActionsDraft[idx] = tmp;
+                renderActionSetEditorActions();
+            }
+        });
+    });
+
+    listEl.querySelectorAll('.eb-as-step-down').forEach(btn => {
+        btn.addEventListener('click', () => {
+            const idx = parseInt(btn.dataset.stepIdx, 10);
+            if (idx < editorActionsDraft.length - 1) {
+                const tmp = editorActionsDraft[idx + 1];
+                editorActionsDraft[idx + 1] = editorActionsDraft[idx];
+                editorActionsDraft[idx] = tmp;
+                renderActionSetEditorActions();
+            }
+        });
+    });
+
+    listEl.querySelectorAll('.eb-as-step-del').forEach(btn => {
+        btn.addEventListener('click', () => {
+            const idx = parseInt(btn.dataset.stepIdx, 10);
+            editorActionsDraft.splice(idx, 1);
+            renderActionSetEditorActions();
+        });
+    });
+}
+
+function renderActionSetsManager() {
+    const listEl = document.getElementById('eb-action-sets-list');
+    const countEl = document.getElementById('eb-action-sets-count');
+    renderPortableSetsBanner();
+    if (!listEl) return;
+    if (countEl) countEl.textContent = `${guildActionSets.length} saved`;
+
+    if (!guildActionSets.length) {
+        listEl.innerHTML = '<span class="text-muted text-sm">No Action Sets saved yet. Click "+ New Action Set" to create one.</span>';
+        return;
+    }
+
+    listEl.innerHTML = guildActionSets.map(s => {
+        const acts = Array.isArray(s.actions) ? s.actions : [];
+        const pubCount = acts.filter(a => a.public).length;
+        const privCount = acts.length - pubCount;
+        const mentionCount = acts.filter(a => a.allow_role_mentions).length;
+        const metaParts = [`${acts.length} message${acts.length === 1 ? '' : 's'}`];
+        if (privCount) metaParts.push(`${privCount} private`);
+        if (pubCount) metaParts.push(`${pubCount} public`);
+        if (mentionCount) metaParts.push(`role mentions enabled`);
+        const inUseBadge = s.in_use_count > 0
+            ? `<span class="eb-action-set-badge">Used in ${s.in_use_count} published menu${s.in_use_count === 1 ? '' : 's'}</span>`
+            : '';
+        return `
+            <div class="eb-action-set-item" data-as-id="${_ebAttr(s.id)}">
+                <div style="display:flex;flex-direction:column;gap:3px;min-width:180px;flex:1;">
+                    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                        <strong style="font-size:13px;color:var(--text);">${_ebEsc(s.name)}</strong>
+                        ${inUseBadge}
+                    </div>
+                    <div class="text-muted text-xs">${_ebEsc(metaParts.join(' · '))}</div>
+                </div>
+                <div style="display:flex;align-items:center;gap:6px;">
+                    <button type="button" class="btn btn-sm btn-secondary eb-as-edit-btn" data-as-id="${_ebAttr(s.id)}">Edit</button>
+                    <button type="button" class="btn btn-sm btn-danger eb-as-delete-btn" data-as-id="${_ebAttr(s.id)}">Delete</button>
+                </div>
+            </div>
+        `;
+    }).join('');
+
+    listEl.querySelectorAll('.eb-as-edit-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+            const setObj = guildActionSets.find(x => x.id === btn.dataset.asId);
+            if (setObj) openActionSetEditor(setObj);
+        });
+    });
+
+    listEl.querySelectorAll('.eb-as-delete-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+            const setObj = guildActionSets.find(x => x.id === btn.dataset.asId);
+            if (!setObj) return;
+            const doDelete = async (force) => {
+                try {
+                    const url = `/api/embedbuilder/action-sets/${encodeURIComponent(setObj.id)}` + (force ? '?force=1' : '');
+                    const res = await fetch(url, { method: 'DELETE' });
+                    const data = await res.json();
+                    if (res.status === 409 && data && data.requires_force) {
+                        showConfirm(
+                            `Action Set "${setObj.name}" is currently referenced by ${data.in_use_count} published Discord menu message(s). Deleting it will cause those options to display a safe unavailable notice when selected. Delete anyway?`,
+                            () => doDelete(true)
+                        );
+                        return;
+                    }
+                    if (data && data.success) {
+                        if (editingActionSetId === setObj.id) closeActionSetEditor();
+                        await loadActionSets();
+                        renderAll();
+                        showToast(`Deleted Action Set "${setObj.name}"`, 'info');
+                    } else {
+                        showToast((data && data.error) || 'Failed to delete Action Set', 'error');
+                    }
+                } catch (e) {
+                    showToast('Connection error deleting Action Set', 'error');
+                }
+            };
+            showConfirm(`Delete Action Set "${setObj.name}"?`, () => doDelete(false));
+        });
+    });
+}
+
+document.getElementById('eb-new-action-set-btn').addEventListener('click', () => {
+    openActionSetEditor(null);
+});
+document.getElementById('eb-as-cancel-btn').addEventListener('click', closeActionSetEditor);
+document.getElementById('eb-as-add-action-btn').addEventListener('click', () => {
+    if (editorActionsDraft.length >= 10) {
+        showToast('Maximum 10 actions per Action Set', 'warning');
+        return;
+    }
+    editorActionsDraft.push({
+        type: 'send_message',
+        message: '',
+        public: false,
+        allow_role_mentions: false,
+    });
+    renderActionSetEditorActions();
+});
+
+document.getElementById('eb-as-save-btn').addEventListener('click', async () => {
+    const nameInput = document.getElementById('eb-as-name');
+    const name = (nameInput ? nameInput.value : '').trim();
+    if (!name) {
+        showToast('Action Set name is required', 'warning');
+        if (nameInput) nameInput.focus();
+        return;
+    }
+    if (!editorActionsDraft.length) {
+        showToast('Add at least one action', 'warning');
+        return;
+    }
+    for (let i = 0; i < editorActionsDraft.length; i++) {
+        const msg = editorActionsDraft[i].message || '';
+        if (!msg.trim()) {
+            showToast(`Action #${i + 1} message content is required`, 'warning');
+            return;
+        }
+        if (msg.length > 2000) {
+            showToast(`Action #${i + 1} exceeds 2000 characters`, 'warning');
+            return;
+        }
+    }
+
+    const saveBtn = document.getElementById('eb-as-save-btn');
+    setLoading(saveBtn, true, 'Saving…');
+    try {
+        const isEdit = Boolean(editingActionSetId);
+        const url = isEdit
+            ? `/api/embedbuilder/action-sets/${encodeURIComponent(editingActionSetId)}`
+            : '/api/embedbuilder/action-sets';
+        const res = await fetch(url, {
+            method: isEdit ? 'PUT' : 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                name: name,
+                actions: editorActionsDraft.map(a => ({
+                    type: 'send_message',
+                    message: a.message,
+                    public: a.public === true,
+                    allow_role_mentions: a.allow_role_mentions === true,
+                })),
+            }),
+        });
+        const data = await res.json();
+        if (data && data.success) {
+            closeActionSetEditor();
+            await loadActionSets();
+            showToast(isEdit ? 'Action Set updated!' : 'Action Set created!');
+        } else {
+            showToast((data && data.error) || 'Failed to save Action Set', 'error');
+        }
+    } catch (e) {
+        showToast('Connection error saving Action Set', 'error');
+    } finally {
+        setLoading(saveBtn, false);
+    }
+});
+
+function renderActionSelectsList() {
+    const listEl = document.getElementById('eb-action-selects-list');
+    updateActionRowCounters();
+    renderPortableSetsBanner();
+    if (!listEl) return;
+
+    if (!actionSelectMenus.length) {
+        listEl.innerHTML = '<span class="text-muted text-sm">No Action Select Menus attached yet.</span>';
+        return;
+    }
+
+    const knownSetsMap = getAllKnownActionSetsMap();
+    const actionSetOptionsHtml = guildActionSets.map(s =>
+        `<option value="${_ebAttr(s.id)}">${_ebEsc(s.name)} (${(s.actions || []).length} action${(s.actions || []).length === 1 ? '' : 's'})</option>`
+    ).join('');
+
+    listEl.innerHTML = actionSelectMenus.map((am, mIdx) => {
+        const editOptIdx = (editingActionOptState[mIdx] !== undefined) ? editingActionOptState[mIdx] : null;
+        const editingOpt = (editOptIdx !== null && am.options && am.options[editOptIdx]) ? am.options[editOptIdx] : null;
+
+        const optionsHtml = (am.options || []).map((opt, oIdx) => {
+            const linkedSet = opt.action_set_id ? knownSetsMap[opt.action_set_id] : null;
+            const isGuildSet = Boolean(linkedSet && !linkedSet._portable);
+            const emojiHtml = opt.emoji ? `<span style="margin-right:4px;">${_ebEsc(opt.emoji)}</span>` : '';
+            let setBadgeHtml;
+            if (isGuildSet) {
+                setBadgeHtml = `<span class="eb-action-set-badge">→ ${_ebEsc(linkedSet.name)}</span>`;
+            } else if (linkedSet && linkedSet._portable) {
+                setBadgeHtml = `<span class="eb-action-set-badge eb-action-set-badge-warn">⚠️ Pending Import: ${_ebEsc(linkedSet.name)}</span>`;
+            } else {
+                setBadgeHtml = `<span class="eb-action-set-badge eb-action-set-badge-warn">⚠️ Select an Action Set</span>`;
+            }
+
+            return `
+                <div class="eb-select-opt-item" style="flex-wrap:wrap;gap:8px;">
+                    <div class="eb-select-opt-info" style="flex:1;min-width:200px;flex-wrap:wrap;">
+                        <span class="eb-select-opt-label">${emojiHtml}${_ebEsc(opt.label || 'Option')}</span>
+                        <span class="eb-action-value-pill">${_ebEsc(opt.value || '')}</span>
+                        ${setBadgeHtml}
+                        ${opt.description ? `<span class="eb-select-opt-desc">· ${_ebEsc(opt.description)}</span>` : ''}
+                    </div>
+                    <div style="display:flex;align-items:center;gap:6px;">
+                        <select class="form-input eb-act-opt-quick-set" data-menu-idx="${mIdx}" data-opt-idx="${oIdx}" style="padding:2px 8px;font-size:12px;height:26px;width:150px;">
+                            <option value="">${isGuildSet ? 'Change Action Set…' : 'Assign Action Set…'}</option>
+                            ${actionSetOptionsHtml}
+                        </select>
+                        <button type="button" class="btn btn-sm btn-secondary eb-act-opt-edit" data-menu-idx="${mIdx}" data-opt-idx="${oIdx}" title="Edit option">Edit</button>
+                        <button type="button" class="btn btn-sm btn-danger eb-act-opt-del" data-menu-idx="${mIdx}" data-opt-idx="${oIdx}" title="Remove option" aria-label="Remove option">✕</button>
+                    </div>
+                </div>
+            `;
+        }).join('');
+
+        return `
+            <div class="eb-select-card eb-action-card" data-act-menu-idx="${mIdx}">
+                <div class="eb-select-card-header">
+                    <div class="eb-select-card-title">
+                        <span class="eb-comp-select-kind eb-comp-select-kind-action">Action Menu</span>
+                        Action Select Menu #${mIdx + 1} (${am.options ? am.options.length : 0}/25 options)
+                    </div>
+                    <button type="button" class="btn btn-sm btn-danger eb-act-menu-del" data-menu-idx="${mIdx}">Delete Menu</button>
+                </div>
+
+                <div class="form-group" style="margin-bottom:10px;">
+                    <label class="form-label">Placeholder Text</label>
+                    <input class="form-input eb-act-menu-placeholder" data-menu-idx="${mIdx}" maxlength="150" value="${_ebAttr(am.placeholder || '')}" placeholder="e.g. Choose a help topic...">
+                </div>
+
+                <!-- Add / Edit Option Form -->
+                <div style="background:rgba(0,0,0,0.15);padding:10px;border-radius:6px;margin-bottom:10px;">
+                    <div style="font-weight:600;font-size:12px;margin-bottom:6px;color:#2dd4bf;">
+                        ${editingOpt ? `Edit Option #${editOptIdx + 1}` : '+ Add Action Option'}
+                    </div>
+                    <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:6px;">
+                        <div>
+                            <label class="form-label" style="font-size:11px;">Option Label</label>
+                            <input class="form-input" id="eb-act-opt-label-${mIdx}" maxlength="100" value="${_ebAttr(editingOpt ? editingOpt.label : '')}" placeholder="e.g. Server Rules, FAQ...">
+                        </div>
+                        <div>
+                            <label class="form-label" style="font-size:11px;">Option Value (stable ID)</label>
+                            <input class="form-input" id="eb-act-opt-value-${mIdx}" maxlength="100" value="${_ebAttr(editingOpt ? editingOpt.value : '')}" placeholder="auto-generated if blank">
+                        </div>
+                    </div>
+                    <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:6px;">
+                        <div>
+                            <label class="form-label" style="font-size:11px;">Action Set</label>
+                            <select class="form-input" id="eb-act-opt-set-${mIdx}">
+                                <option value="">Select an Action Set…</option>
+                                ${guildActionSets.map(s => `<option value="${_ebAttr(s.id)}" ${editingOpt && editingOpt.action_set_id === s.id ? 'selected' : ''}>${_ebEsc(s.name)}</option>`).join('')}
+                            </select>
+                        </div>
+                        <div>
+                            <label class="form-label" style="font-size:11px;">Emoji (optional)</label>
+                            <input class="form-input" id="eb-act-opt-emoji-${mIdx}" value="${_ebAttr(editingOpt ? (editingOpt.emoji || '') : '')}" placeholder="e.g. 📜 or <:name:id>">
+                        </div>
+                    </div>
+                    <div class="form-group" style="margin-bottom:8px;">
+                        <label class="form-label" style="font-size:11px;">Description (optional)</label>
+                        <input class="form-input" id="eb-act-opt-desc-${mIdx}" maxlength="100" value="${_ebAttr(editingOpt ? (editingOpt.description || '') : '')}" placeholder="Short explanation shown under the option label...">
+                    </div>
+                    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                        <button type="button" class="btn btn-sm btn-primary eb-act-opt-save-btn" data-menu-idx="${mIdx}">${editingOpt ? 'Update Option' : '+ Add Option to Menu'}</button>
+                        ${editingOpt ? `<button type="button" class="btn btn-sm btn-secondary eb-act-opt-cancel-edit" data-menu-idx="${mIdx}">Cancel Edit</button>` : ''}
+                    </div>
+                </div>
+
+                <!-- Configured Options -->
+                <div class="eb-select-opts-list">
+                    ${optionsHtml || '<span class="text-muted text-sm">No options added yet (minimum 1 required).</span>'}
+                </div>
+            </div>
+        `;
+    }).join('');
+
+    listEl.querySelectorAll('.eb-act-menu-placeholder').forEach(input => {
+        input.addEventListener('input', (e) => {
+            const mIdx = parseInt(e.target.dataset.menuIdx, 10);
+            if (actionSelectMenus[mIdx]) {
+                actionSelectMenus[mIdx].placeholder = e.target.value;
+                renderPreview();
+                saveDraft();
+                pushHistory();
+            }
+        });
+    });
+
+    listEl.querySelectorAll('.eb-act-menu-del').forEach(btn => {
+        btn.addEventListener('click', () => {
+            const mIdx = parseInt(btn.dataset.menuIdx, 10);
+            actionSelectMenus.splice(mIdx, 1);
+            editingActionOptState = {};
+            renderAll();
+            saveDraft();
+            pushHistory();
+            showToast('Action Select Menu removed');
+        });
+    });
+
+    listEl.querySelectorAll('.eb-act-opt-quick-set').forEach(sel => {
+        sel.addEventListener('change', (e) => {
+            const mIdx = parseInt(e.target.dataset.menuIdx, 10);
+            const oIdx = parseInt(e.target.dataset.optIdx, 10);
+            if (actionSelectMenus[mIdx] && actionSelectMenus[mIdx].options && actionSelectMenus[mIdx].options[oIdx] && e.target.value) {
+                actionSelectMenus[mIdx].options[oIdx].action_set_id = e.target.value;
+                renderActionSelectsList();
+                renderPreview();
+                saveDraft();
+                pushHistory();
+            }
+        });
+    });
+
+    listEl.querySelectorAll('.eb-act-opt-edit').forEach(btn => {
+        btn.addEventListener('click', () => {
+            const mIdx = parseInt(btn.dataset.menuIdx, 10);
+            const oIdx = parseInt(btn.dataset.optIdx, 10);
+            editingActionOptState[mIdx] = oIdx;
+            renderActionSelectsList();
+        });
+    });
+
+    listEl.querySelectorAll('.eb-act-opt-cancel-edit').forEach(btn => {
+        btn.addEventListener('click', () => {
+            const mIdx = parseInt(btn.dataset.menuIdx, 10);
+            delete editingActionOptState[mIdx];
+            renderActionSelectsList();
+        });
+    });
+
+    listEl.querySelectorAll('.eb-act-opt-save-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+            const mIdx = parseInt(btn.dataset.menuIdx, 10);
+            const am = actionSelectMenus[mIdx];
+            if (!am) return;
+            am.options = am.options || [];
+
+            const editIdx = (editingActionOptState[mIdx] !== undefined) ? editingActionOptState[mIdx] : null;
+            if (editIdx === null && am.options.length >= 25) {
+                showToast('Maximum 25 options allowed per Action Select Menu', 'warning');
+                return;
+            }
+
+            const labelInput = document.getElementById(`eb-act-opt-label-${mIdx}`);
+            const valueInput = document.getElementById(`eb-act-opt-value-${mIdx}`);
+            const setSelect = document.getElementById(`eb-act-opt-set-${mIdx}`);
+            const descInput = document.getElementById(`eb-act-opt-desc-${mIdx}`);
+            const emojiInput = document.getElementById(`eb-act-opt-emoji-${mIdx}`);
+
+            const label = (labelInput.value || '').trim();
+            const actionSetId = setSelect.value;
+            if (!label) {
+                showToast('Option label is required', 'warning');
+                labelInput.focus();
+                return;
+            }
+            if (!actionSetId) {
+                showToast('Select an Action Set for this option', 'warning');
+                setSelect.focus();
+                return;
+            }
+
+            const otherValues = new Set(
+                am.options
+                    .filter((_, idx) => idx !== editIdx)
+                    .map(o => String(o.value || '').trim())
+            );
+            let value = (valueInput.value || '').trim();
+            if (!value) {
+                value = slugifyOptionValue(label, otherValues);
+            } else if (otherValues.has(value)) {
+                showToast(`Duplicate option value "${value}" in this menu. Choose a unique value.`, 'warning');
+                valueInput.focus();
+                return;
+            }
+
+            const optObj = {
+                value: value.slice(0, 100),
+                label: label.slice(0, 100),
+                description: (descInput.value || '').trim().slice(0, 100),
+                emoji: (emojiInput.value || '').trim() || '',
+                action_set_id: actionSetId,
+            };
+
+            if (editIdx !== null && am.options[editIdx]) {
+                am.options[editIdx] = optObj;
+                delete editingActionOptState[mIdx];
+                showToast('Action option updated!');
+            } else {
+                am.options.push(optObj);
+                showToast('Action option added to menu!');
+            }
+
+            renderActionSelectsList();
+            renderPreview();
+            saveDraft();
+            pushHistory();
+        });
+    });
+
+    listEl.querySelectorAll('.eb-act-opt-del').forEach(btn => {
+        btn.addEventListener('click', () => {
+            const mIdx = parseInt(btn.dataset.menuIdx, 10);
+            const oIdx = parseInt(btn.dataset.optIdx, 10);
+            if (actionSelectMenus[mIdx] && actionSelectMenus[mIdx].options) {
+                actionSelectMenus[mIdx].options.splice(oIdx, 1);
+                if (editingActionOptState[mIdx] === oIdx) delete editingActionOptState[mIdx];
+                renderActionSelectsList();
+                renderPreview();
+                saveDraft();
+                pushHistory();
+            }
+        });
+    });
+}
+
+document.getElementById('eb-add-action-select-btn').addEventListener('click', () => {
+    if (totalActionRowsUsed() >= 5) {
+        showToast('Maximum 5 Action Rows per message (buttons, role selects, and action selects combined)', 'warning');
+        return;
+    }
+
+    actionSelectMenus.push({
+        id: 'act_menu_' + Date.now() + '_' + Math.random().toString(36).substr(2, 4),
+        placeholder: 'Choose an option...',
+        min_values: 1,
+        max_values: 1,
+        options: []
+    });
+
+    renderAll();
+    saveDraft();
+    pushHistory();
+    showToast('Action Select Menu added! Link options to Action Sets below.');
+});
+
 function wireMobileTabs() {
     const tabs = document.querySelectorAll('.eb-mobile-tab');
     const editorCol = document.getElementById('eb-col-editor');
@@ -1664,7 +2452,7 @@ function renderPreview() {
         content: state.content,
         embeds: state.embeds,
         attachments: attachments,
-        components: buildComponentRows(buttons, selectMenus),
+        components: buildComponentRows(buttons, selectMenus, actionSelectMenus),
         botIdentity: botIdentity,
         // The composer must NOT mint its own blob: URLs — this page owns
         // the attachment lifecycle (one cached URL per attachment, revoked
@@ -1703,9 +2491,49 @@ document.getElementById('eb-send-btn').addEventListener('click', async () => {
     if (!channelId) { showToast('Pick a channel to send to', 'warning'); return; }
 
     const embeds = cleanEmbedsForPayload();
-    if (!state.content && !embeds.length && !attachments.length && !buttons.length) {
-        showToast('Nothing to send — add content, an embed, or buttons', 'warning');
+    if (!state.content && !embeds.length && !attachments.length) {
+        showToast('Nothing to send — add message content, an embed, or an attachment', 'warning');
         return;
+    }
+
+    if (totalActionRowsUsed() > 5) {
+        showToast('Components exceed Discord\'s 5 Action Row limit', 'warning');
+        return;
+    }
+
+    // Pre-flight Action Select Menu validation
+    if (actionSelectMenus.length) {
+        const guildSetIds = new Set(guildActionSets.map(s => s.id));
+        for (let mIdx = 0; mIdx < actionSelectMenus.length; mIdx++) {
+            const am = actionSelectMenus[mIdx];
+            const opts = am.options || [];
+            if (!opts.length) {
+                showToast(`Action Select Menu #${mIdx + 1} needs at least 1 option`, 'warning');
+                return;
+            }
+            if (opts.length > 25) {
+                showToast(`Action Select Menu #${mIdx + 1} exceeds 25 options`, 'warning');
+                return;
+            }
+            const seen = new Set();
+            for (let oIdx = 0; oIdx < opts.length; oIdx++) {
+                const o = opts[oIdx];
+                if (!o.label || !String(o.label).trim()) {
+                    showToast(`Option #${oIdx + 1} in Action Select Menu #${mIdx + 1} needs a label`, 'warning');
+                    return;
+                }
+                const val = String(o.value || '').trim();
+                if (!val || seen.has(val)) {
+                    showToast(`Action Select Menu #${mIdx + 1} has a missing or duplicate option value`, 'warning');
+                    return;
+                }
+                seen.add(val);
+                if (!o.action_set_id || !guildSetIds.has(o.action_set_id)) {
+                    showToast(`Option "${o.label}" in Action Select Menu #${mIdx + 1} needs a saved server Action Set (import pending Action Sets first if loaded from a template)`, 'warning');
+                    return;
+                }
+            }
+        }
     }
 
     showConfirm(`Send this message to the selected channel now? This cannot be undone.`, async () => {
@@ -1719,7 +2547,9 @@ document.getElementById('eb-send-btn').addEventListener('click', async () => {
                 content: state.content || undefined,
                 embeds,
                 buttons: buttons.length ? buttons : undefined,
-                panel_config: buttons.length ? panelConfig : undefined,
+                select_menus: selectMenus.length ? selectMenus : undefined,
+                action_select_menus: actionSelectMenus.length ? actionSelectMenus : undefined,
+                panel_config: (buttons.length || selectMenus.length) ? panelConfig : undefined,
                 nonce: opNonce
             };
             fd.append('payload_json', JSON.stringify(payloadObj));
@@ -1748,6 +2578,9 @@ document.getElementById('eb-send-btn').addEventListener('click', async () => {
                 renderAttachments();
                 renderPreview();
                 saveDraft();
+                if (actionSelectMenus.length) {
+                    loadActionSets();
+                }
             } else {
                 setStatus('❌ ' + (data.error || 'Send failed'), false);
                 showToast(data.error || 'Send failed', 'error');
@@ -1763,6 +2596,7 @@ document.getElementById('eb-send-btn').addEventListener('click', async () => {
 document.getElementById('eb-save-template-btn').addEventListener('click', async () => {
     const name = document.getElementById('eb-template-name').value.trim();
     if (!name) { showToast('Enter a template name', 'warning'); return; }
+    const combinedSets = [...guildActionSets, ...portableActionSets];
     const res = await fetch('/api/embedbuilder/template/save', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1770,11 +2604,14 @@ document.getElementById('eb-save-template-btn').addEventListener('click', async 
             content: state.content,
             embeds: cleanEmbedsForPayload(),
             buttons: buttons.length ? buttons : [],
+            select_menus: selectMenus.length ? selectMenus : [],
+            action_select_menus: actionSelectMenus.length ? actionSelectMenus : [],
+            action_sets: actionSelectMenus.length ? combinedSets : [],
             panel_config: panelConfig
         }),
     });
     const data = await res.json();
-    if (data.success) { showToast('Template saved with role buttons!'); loadTemplateOptions(); }
+    if (data.success) { showToast('Template saved!'); loadTemplateOptions(); }
     else showToast(data.error || 'Error saving template', 'error');
 });
 
@@ -1849,7 +2686,8 @@ function updateJsonReport(res) {
     }
 
     if (summaryText && res.summary) {
-        summaryText.textContent = `Embeds: ${res.summary.embedCount} · Fields: ${res.summary.fieldCount} · Buttons: ${res.summary.buttonCount} · Total: ${res.summary.totalCharacters} chars`;
+        const actPart = res.summary.actionSelectCount ? ` · Action Menus: ${res.summary.actionSelectCount}` : '';
+        summaryText.textContent = `Embeds: ${res.summary.embedCount} · Fields: ${res.summary.fieldCount} · Buttons: ${res.summary.buttonCount} · Role Menus: ${res.summary.selectCount || 0}${actPart} · Total: ${res.summary.totalCharacters} chars`;
     }
 }
 
@@ -1895,14 +2733,15 @@ function openJsonBridge(mode) {
             // If empty, offer a sample or leave empty
         }
     } else if (currentJsonMode === 'export-studio') {
-        if (descEl) descEl.textContent = 'Nero Studio JSON carries full state including Discord embeds, button roles, conditional permissions, and expiry.';
+        if (descEl) descEl.textContent = 'Nero Studio JSON carries full state including Discord embeds, button roles, role select menus, action select menus, and portable Action Set definitions.';
         if (applyBtn) applyBtn.style.display = 'none';
-        const exported = EC.exportStudioJson(state, buttons, selectMenus, panelConfig);
+        const combinedSets = [...guildActionSets, ...portableActionSets];
+        const exported = EC.exportStudioJson(state, buttons, selectMenus, panelConfig, actionSelectMenus, combinedSets);
         if (inputEl) inputEl.value = JSON.stringify(exported, null, 2);
     } else if (currentJsonMode === 'export-discord') {
         if (descEl) descEl.textContent = 'Discord / Discohook payload format ready for bot API dispatch or webhook posting.';
         if (applyBtn) applyBtn.style.display = 'none';
-        const exported = EC.exportDiscordJson(state, buttons, selectMenus, panelConfig);
+        const exported = EC.exportDiscordJson(state, buttons, selectMenus, panelConfig, actionSelectMenus);
         if (inputEl) inputEl.value = JSON.stringify(exported, null, 2);
     }
 
@@ -1981,13 +2820,17 @@ document.getElementById('eb-json-apply-btn').addEventListener('click', () => {
     const hasExistingContent = (state.content && state.content.trim()) ||
         (state.embeds && state.embeds.some(e => EC.embedHasContent(e))) ||
         (buttons && buttons.length > 0) ||
-        (selectMenus && selectMenus.length > 0);
+        (selectMenus && selectMenus.length > 0) ||
+        (actionSelectMenus && actionSelectMenus.length > 0);
 
     const applyParsedState = () => {
         state.content = res.state.content || '';
         state.embeds = res.state.embeds && res.state.embeds.length ? res.state.embeds : [blankEmbed()];
         buttons = Array.isArray(res.state.buttons) ? res.state.buttons : [];
         selectMenus = Array.isArray(res.state.select_menus) ? res.state.select_menus : (Array.isArray(res.state.selectMenus) ? res.state.selectMenus : []);
+        actionSelectMenus = Array.isArray(res.state.action_select_menus) ? res.state.action_select_menus : [];
+        reconcilePortableActionSets(Array.isArray(res.state.action_sets) ? res.state.action_sets : []);
+        editingActionOptState = {};
         panelConfig = res.state.panelConfig || { exclusive: 0, max_roles: 0, require_confirmation: false };
         activeEmbed = 0;
         renderAll();
@@ -2039,6 +2882,9 @@ document.getElementById('eb-load-template-btn').addEventListener('click', async 
     state.embeds = EC.embedsFromApi(data.template.embeds);
     buttons = Array.isArray(data.template.buttons) ? data.template.buttons : [];
     selectMenus = Array.isArray(data.template.select_menus) ? data.template.select_menus : [];
+    actionSelectMenus = Array.isArray(data.template.action_select_menus) ? data.template.action_select_menus : [];
+    reconcilePortableActionSets(Array.isArray(data.template.action_sets) ? data.template.action_sets : []);
+    editingActionOptState = {};
     panelConfig = data.template.panel_config || { exclusive: 0, max_roles: 0, require_confirmation: false };
     activeEmbed = 0;
     renderAll();
@@ -2059,11 +2905,14 @@ document.getElementById('eb-delete-template-btn').addEventListener('click', () =
 });
 
 document.getElementById('eb-clear-btn').addEventListener('click', () => {
-    showConfirm('Clear the entire studio — content, all embeds, buttons, select menus, and attachments? This cannot be undone.', async () => {
+    showConfirm('Clear the entire studio — content, all embeds, buttons, select menus, action select menus, and attachments? This cannot be undone.', async () => {
         revokeAllAttachmentPreviews();
         state = { content: '', embeds: [blankEmbed()] };
         buttons = [];
         selectMenus = [];
+        actionSelectMenus = [];
+        portableActionSets = [];
+        editingActionOptState = {};
         panelConfig = { exclusive: 0, max_roles: 0, require_confirmation: false };
         attachments = [];
         activeEmbed = 0;
@@ -2105,6 +2954,8 @@ function renderAll() {
     renderAttachments();
     renderButtonsList();
     renderSelectsList();
+    renderActionSetsManager();
+    renderActionSelectsList();
     const exclEl = document.getElementById('eb-panel-exclusive');
     const maxEl = document.getElementById('eb-panel-max');
     const confEl = document.getElementById('eb-panel-confirm');
@@ -2115,10 +2966,10 @@ function renderAll() {
 }
 
 (async function init() {
-    // Bot identity + role/channel lookups load in parallel with the
-    // draft restore — renderAll() below re-renders once everything is
+    // Bot identity + role/channel lookups + guild Action Sets load in parallel
+    // with the draft restore — renderAll() below re-renders once everything is
     // in, so the preview never flashes stale/placeholder data.
-    const identityLoad = Promise.all([loadBotIdentity(), loadMentionLookups()]);
+    const identityLoad = Promise.all([loadBotIdentity(), loadMentionLookups(), loadActionSets()]);
     await restoreDraft();
     await identityLoad;
     renderAll();
