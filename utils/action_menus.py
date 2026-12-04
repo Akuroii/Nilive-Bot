@@ -535,7 +535,11 @@ def build_published_binding_record(
     }
 
 
-def validate_published_binding_record(raw: Any, expected_guild_id: int | None = None) -> dict | None:
+def validate_published_binding_record(
+    raw: Any,
+    expected_guild_id: int | None = None,
+    expected_message_id: int | None = None,
+) -> dict | None:
     """Safely parse & validate a stored ``action_menu_msg:<id>`` JSON record."""
     if isinstance(raw, str):
         try:
@@ -559,12 +563,16 @@ def validate_published_binding_record(raw: Any, expected_guild_id: int | None = 
         return None
     if expected_guild_id is not None and guild_id != int(expected_guild_id):
         return None
+    if expected_message_id is not None and message_id != int(expected_message_id):
+        return None
 
     menus = doc.get("menus")
     if not isinstance(menus, list) or not menus or len(menus) > COMPONENT_ROWS_MAX:
         return None
 
     valid_menus: list[dict] = []
+    seen_rows: set[int] = set()
+    seen_cids: set[str] = set()
     for menu in menus:
         if not isinstance(menu, dict):
             return None
@@ -572,11 +580,16 @@ def validate_published_binding_record(raw: Any, expected_guild_id: int | None = 
             row_idx = int(menu["row_index"])
         except (KeyError, TypeError, ValueError):
             return None
-        if not (0 <= row_idx < COMPONENT_ROWS_MAX):
+        if not (0 <= row_idx < COMPONENT_ROWS_MAX) or row_idx in seen_rows:
             return None
         custom_id = str(menu.get("custom_id") or "").strip()
         if not custom_id.startswith(ACTION_SELECT_CUSTOM_ID_PREFIX) or len(custom_id) > CUSTOM_ID_MAX:
             return None
+        parsed_msg_id, parsed_row_idx = parse_action_select_custom_id(custom_id)
+        if parsed_msg_id != message_id or parsed_row_idx != row_idx or custom_id in seen_cids:
+            return None
+        seen_rows.add(row_idx)
+        seen_cids.add(custom_id)
         placeholder = str(menu.get("placeholder") or "Choose an option...").strip()[:SELECT_PLACEHOLDER_MAX]
         raw_opts = menu.get("options")
         if not isinstance(raw_opts, list) or not (SELECT_OPTIONS_MIN <= len(raw_opts) <= SELECT_OPTIONS_MAX):
@@ -969,7 +982,11 @@ async def get_published_action_menu_binding(
         row = await cursor.fetchone()
     if not row or not row[0]:
         return None
-    return validate_published_binding_record(row[0], expected_guild_id=guild_id)
+    return validate_published_binding_record(
+        row[0],
+        expected_guild_id=guild_id,
+        expected_message_id=int(message_id),
+    )
 
 
 async def list_all_published_action_menu_rows(

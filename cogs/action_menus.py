@@ -14,8 +14,10 @@ import discord
 from discord.ext import commands
 
 from utils.action_menus import (
+    ACTION_MENU_MSG_KEY_PREFIX,
     ACTION_SELECT_CUSTOM_ID_PREFIX,
     CUSTOM_EMOJI_RE,
+    build_action_select_custom_id,
     get_action_set,
     get_published_action_menu_binding,
     list_all_published_action_menu_rows,
@@ -164,12 +166,27 @@ async def execute_action_set(
 async def execute_action_select_interaction(
     interaction: discord.Interaction,
     *,
-    message_id: int | None,
+    message_id: int | None = None,
+    expected_message_id: int | None = None,
+    expected_guild_id: int | None = None,
     custom_id: str,
     selected_values: list[str] | tuple[str, ...],
     db_path: str | None = None,
 ) -> bool:
-    """Resolve the selected option to its guild-scoped Action Set and execute it."""
+    """Validate full message/menu identity, resolve the guild-scoped Action Set, and execute it.
+
+    Security invariants enforced on every interaction:
+    1. Actual ``interaction.message.id`` must exist and match ``expected_message_id``
+       (the View's registered message ID) when dispatched through a persistent View.
+    2. ``custom_id`` must parse to ``(message_id, row_index)`` and match the actual
+       interaction message ID, ``interaction.data["custom_id"]`` (when present),
+       and the stored binding's ``message_id``.
+    3. ``custom_id`` row index must match the stored menu's ``row_index`` and exact
+       ``custom_id``.
+    4. Interaction ``guild_id`` must match both ``expected_guild_id`` (if set) and
+       the stored binding's ``guild_id``.
+    5. The selected option value must belong to that exact menu row.
+    """
     guild = getattr(interaction, "guild", None)
     guild_id = getattr(guild, "id", None) or getattr(interaction, "guild_id", None)
     if not guild_id:
@@ -180,28 +197,97 @@ async def execute_action_select_interaction(
         return False
     guild_id = int(guild_id)
 
+    if expected_guild_id is not None and guild_id != int(expected_guild_id):
+        print(
+            f"[ACTION_MENUS] Rejected guild mismatch: interaction_guild={guild_id} "
+            f"expected_guild={expected_guild_id} custom_id={custom_id!r}"
+        )
+        await _send_safe_ephemeral(
+            interaction,
+            "⚠️ This Action Select Menu is not valid for this server.",
+        )
+        return False
+
+    # 1. Verify actual interaction.message.id (never trust only View.message_id or custom_id)
+    actual_msg_obj = getattr(interaction, "message", None)
+    raw_actual_msg_id = getattr(actual_msg_obj, "id", None)
+    if raw_actual_msg_id is None or not str(raw_actual_msg_id).isdigit() or int(raw_actual_msg_id) <= 0:
+        print(
+            f"[ACTION_MENUS] Rejected interaction missing valid message.id "
+            f"(guild={guild_id}, custom_id={custom_id!r})"
+        )
+        await _send_safe_ephemeral(
+            interaction,
+            "⚠️ Unable to verify this menu message. Please contact a server administrator.",
+        )
+        return False
+    actual_message_id = int(raw_actual_msg_id)
+
+    # Support callers passing either expected_message_id or legacy message_id kwarg
+    registered_msg_id = expected_message_id if expected_message_id is not None else message_id
+    if registered_msg_id is not None and int(registered_msg_id) != actual_message_id:
+        print(
+            f"[ACTION_MENUS] Rejected message ID mismatch: actual={actual_message_id} "
+            f"registered={registered_msg_id} guild={guild_id} custom_id={custom_id!r}"
+        )
+        await _send_safe_ephemeral(
+            interaction,
+            "⚠️ This Action Select Menu does not belong to this message.",
+        )
+        return False
+
+    # 2. Verify custom_id against interaction payload & actual message ID
+    interaction_data = getattr(interaction, "data", None)
+    if isinstance(interaction_data, dict):
+        payload_cid = interaction_data.get("custom_id")
+        if payload_cid is not None and str(payload_cid) != str(custom_id):
+            print(
+                f"[ACTION_MENUS] Rejected custom_id payload mismatch: "
+                f"payload={payload_cid!r} handler={custom_id!r} msg={actual_message_id}"
+            )
+            await _send_safe_ephemeral(
+                interaction,
+                "⚠️ This Action Select Menu identifier is invalid.",
+            )
+            return False
+
+    parsed_msg_id, parsed_row_idx = parse_action_select_custom_id(custom_id)
+    if parsed_msg_id is None or parsed_row_idx is None:
+        print(
+            f"[ACTION_MENUS] Rejected unparseable/non-published custom_id={custom_id!r} "
+            f"(guild={guild_id}, actual_msg={actual_message_id})"
+        )
+        await _send_safe_ephemeral(
+            interaction,
+            "⚠️ This Action Select Menu identifier is invalid.",
+        )
+        return False
+
+    if int(parsed_msg_id) != actual_message_id:
+        print(
+            f"[ACTION_MENUS] Rejected forged/reused custom_id={custom_id!r}: "
+            f"custom_id_msg={parsed_msg_id} != actual_msg={actual_message_id} (guild={guild_id})"
+        )
+        await _send_safe_ephemeral(
+            interaction,
+            "⚠️ This Action Select Menu does not belong to this message.",
+        )
+        return False
+
     if not selected_values:
         await _send_safe_ephemeral(interaction, "⚠️ No option was selected.")
         return False
     selected_value = str(selected_values[0])
 
-    parsed_msg_id, parsed_row_idx = parse_action_select_custom_id(custom_id)
-    resolved_message_id = int(message_id) if message_id else parsed_msg_id
-    if not resolved_message_id:
-        await _send_safe_ephemeral(
-            interaction,
-            "⚠️ Unable to identify this menu message. Please contact a server administrator.",
-        )
-        return False
-
+    # 3. Load guild-scoped binding strictly for (guild_id, actual_message_id)
     try:
         binding = await get_published_action_menu_binding(
-            guild_id, resolved_message_id, db_path=db_path
+            guild_id, actual_message_id, db_path=db_path
         )
     except Exception as exc:
         print(
             f"[ACTION_MENUS] DB error loading binding for guild={guild_id} "
-            f"message={resolved_message_id}: {exc}"
+            f"message={actual_message_id}: {exc}"
         )
         await _send_safe_ephemeral(
             interaction,
@@ -216,17 +302,32 @@ async def execute_action_select_interaction(
         )
         return False
 
-    # Match the exact menu row on this message by custom_id (fallback: row_index for draft IDs)
+    # 4. Explicitly verify stored binding guild_id & message_id match interaction & custom_id
+    if int(binding["guild_id"]) != guild_id or int(binding["message_id"]) != actual_message_id or int(binding["message_id"]) != int(parsed_msg_id):
+        print(
+            f"[ACTION_MENUS] Rejected binding identity mismatch: binding=({binding.get('guild_id')}, "
+            f"{binding.get('message_id')}) vs interaction=({guild_id}, {actual_message_id})"
+        )
+        await _send_safe_ephemeral(
+            interaction,
+            "⚠️ This Action Select Menu configuration does not match this message.",
+        )
+        return False
+
+    # 5. Match the exact menu row on this message: both custom_id AND row_index must agree
+    expected_canonical_cid = build_action_select_custom_id(actual_message_id, parsed_row_idx)
+    if custom_id != expected_canonical_cid:
+        await _send_safe_ephemeral(
+            interaction,
+            "⚠️ This Action Select Menu configuration could not be verified.",
+        )
+        return False
+
     target_menu = None
     for menu in binding["menus"]:
-        if menu["custom_id"] == custom_id:
+        if menu["custom_id"] == custom_id and int(menu["row_index"]) == int(parsed_row_idx):
             target_menu = menu
             break
-    if target_menu is None and parsed_row_idx is not None and "_draft_" in custom_id:
-        for menu in binding["menus"]:
-            if int(menu["row_index"]) == parsed_row_idx:
-                target_menu = menu
-                break
 
     if target_menu is None:
         await _send_safe_ephemeral(
@@ -235,7 +336,7 @@ async def execute_action_select_interaction(
         )
         return False
 
-    # Match ONLY the exact selected option value in this menu
+    # 6. Match ONLY the exact selected option value belonging to THAT exact menu
     target_option = None
     for opt in target_menu["options"]:
         if opt["value"] == selected_value:
@@ -333,7 +434,8 @@ class ActionSelect(discord.ui.Select):
     async def callback(self, interaction: discord.Interaction) -> None:
         await execute_action_select_interaction(
             interaction,
-            message_id=self.message_id,
+            expected_message_id=self.message_id,
+            expected_guild_id=self.guild_id,
             custom_id=self.custom_id,
             selected_values=list(self.values),
             db_path=self.db_path,
@@ -412,10 +514,17 @@ class ActionMenus(commands.Cog):
 
             for guild_id, key, raw_val in raw_rows:
                 try:
+                    expected_msg_id: int | None = None
+                    if isinstance(key, str) and key.startswith(ACTION_MENU_MSG_KEY_PREFIX):
+                        key_suffix = key[len(ACTION_MENU_MSG_KEY_PREFIX):]
+                        if key_suffix.isdigit():
+                            expected_msg_id = int(key_suffix)
                     binding = validate_published_binding_record(
-                        raw_val, expected_guild_id=guild_id
+                        raw_val,
+                        expected_guild_id=guild_id,
+                        expected_message_id=expected_msg_id,
                     )
-                    if not binding:
+                    if not binding or expected_msg_id is None:
                         print(
                             f"[ACTION_MENUS] Skipping malformed binding guild={guild_id} key={key}"
                         )
@@ -467,9 +576,6 @@ class ActionMenus(commands.Cog):
 
         message = getattr(interaction, "message", None)
         message_id = getattr(message, "id", None)
-        if not message_id:
-            parsed_msg_id, _ = parse_action_select_custom_id(custom_id)
-            message_id = parsed_msg_id
 
         # If a persistent ActionMenuView is already registered for this custom_id,
         # discord.py's ViewStore dispatches ActionSelect.callback directly — do not double-run.
@@ -480,7 +586,6 @@ class ActionMenus(commands.Cog):
         try:
             await execute_action_select_interaction(
                 interaction,
-                message_id=message_id,
                 custom_id=custom_id,
                 selected_values=list(values),
                 db_path=self._db_path,

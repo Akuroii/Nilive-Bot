@@ -1044,9 +1044,11 @@ class TestActionSelectMenusAcceptance(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res_page.status_code, 200)
         html = res_page.get_data(as_text=True)
         self.assertIn("eb-action-menus-card", html)
+        self.assertIn("eb-action-set-modal", html)
+        self.assertIn("buildStudioHeaders", html)
         self.assertIn("Action Select Menus", html)
         self.assertIn("Action Sets", html)
-        self.assertIn("Role Select Menus", html)
+        self.assertIn("Role Select Menu", html)
 
         # Verify no new action_* SQLite tables were added (zero schema changes)
         with sqlite3.connect(DB_PATH) as conn:
@@ -1170,6 +1172,298 @@ class TestActionSelectMenusAcceptance(unittest.IsolatedAsyncioTestCase):
         all_ids = {s["id"] for s in all_sets}
         for c in created:
             self.assertIn(c["id"], all_ids)
+
+    # ── Scenario 16: Strict Message Identity & Forged/Reused custom_id ────
+    async def test_16_message_identity_and_forged_custom_id_rejection(self):
+        """Scenario 16: Reject forged/reused custom_ids across messages (including same guild), row mismatches, and cross-menu options."""
+        set_a = await self._create_set(self.guild_id, {
+            "name": "Secret Action A",
+            "actions": [{"type": "send_message", "message": "Executed A!", "public": False, "allow_role_mentions": False}],
+        })
+        set_b = await self._create_set(self.guild_id, {
+            "name": "Secret Action B",
+            "actions": [{"type": "send_message", "message": "Executed B!", "public": False, "allow_role_mentions": False}],
+        })
+
+        # Message 71001 has two Action Select Menus: row 0 (opt_a -> set_a) and row 1 (opt_b -> set_b)
+        await self._save_binding(self.guild_id, 50001, 71001, [
+            {
+                "row_index": 0,
+                "custom_id": "act_sel_71001_0",
+                "placeholder": "Menu 0",
+                "min_values": 1,
+                "max_values": 1,
+                "options": [{"value": "opt_a", "label": "Opt A", "description": "", "emoji": "", "action_set_id": set_a["id"]}],
+            },
+            {
+                "row_index": 1,
+                "custom_id": "act_sel_71001_1",
+                "placeholder": "Menu 1",
+                "min_values": 1,
+                "max_values": 1,
+                "options": [{"value": "opt_b", "label": "Opt B", "description": "", "emoji": "", "action_set_id": set_b["id"]}],
+            },
+        ])
+
+        # Message 71002 is ANOTHER message in the SAME guild
+        await self._save_binding(self.guild_id, 50001, 71002, [{
+            "row_index": 0,
+            "custom_id": "act_sel_71002_0",
+            "placeholder": "Other Message Menu",
+            "min_values": 1,
+            "max_values": 1,
+            "options": [{"value": "opt_other", "label": "Other", "description": "", "emoji": "", "action_set_id": set_b["id"]}],
+        }])
+
+        fake_bot = _make_fake_bot()
+        cog = ActionMenus(fake_bot)
+        restored = await cog.restore_views()
+        self.assertEqual(restored["restored_messages"], 2)
+
+        # Locate the persistent ActionSelect registered for message 71001 row 0
+        view_71001 = next(v for v, _ in fake_bot.registered_views if v.message_id == 71001)
+        select_71001_0 = next(c for c in view_71001.children if c.custom_id == "act_sel_71001_0")
+
+        # 1) Reused custom_id "act_sel_71001_0" invoked from ANOTHER message (71002) in the SAME guild
+        #    via persistent ActionSelect.callback -> MUST reject ephemerally!
+        ix_reused_view = _make_interaction(
+            guild_id=self.guild_id,
+            message_id=71002,
+            custom_id="act_sel_71001_0",
+            selected_value="opt_a",
+        )
+        select_71001_0._values = ["opt_a"]
+        await select_71001_0.callback(ix_reused_view)
+        self.assertEqual(len(ix_reused_view._sent_log), 1)
+        self.assertTrue(ix_reused_view._sent_log[0]["ephemeral"])
+        self.assertNotIn("Executed A!", ix_reused_view._sent_log[0]["content"])
+
+        # 2) Reused custom_id "act_sel_71001_0" from an unregistered message (79999) in the SAME guild
+        #    via direct execute_action_select_interaction -> MUST reject ephemerally!
+        ix_forged_same_guild = _make_interaction(
+            guild_id=self.guild_id,
+            message_id=79999,
+            custom_id="act_sel_71001_0",
+            selected_value="opt_a",
+        )
+        ok = await execute_action_select_interaction(
+            ix_forged_same_guild,
+            custom_id="act_sel_71001_0",
+            selected_values=["opt_a"],
+        )
+        self.assertFalse(ok)
+        self.assertEqual(len(ix_forged_same_guild._sent_log), 1)
+        self.assertTrue(ix_forged_same_guild._sent_log[0]["ephemeral"])
+        self.assertNotIn("Executed A!", ix_forged_same_guild._sent_log[0]["content"])
+
+        # 3) Forged custom_id with wrong row index (row 3 does not exist on message 71001) -> MUST reject ephemerally
+        ix_bad_row = _make_interaction(
+            guild_id=self.guild_id,
+            message_id=71001,
+            custom_id="act_sel_71001_3",
+            selected_value="opt_a",
+        )
+        ok_row = await execute_action_select_interaction(
+            ix_bad_row,
+            custom_id="act_sel_71001_3",
+            selected_values=["opt_a"],
+        )
+        self.assertFalse(ok_row)
+        self.assertEqual(len(ix_bad_row._sent_log), 1)
+        self.assertTrue(ix_bad_row._sent_log[0]["ephemeral"])
+        self.assertNotIn("Executed A!", ix_bad_row._sent_log[0]["content"])
+
+        # 4) Selected option belongs to row 0 ("opt_a") but interaction targets row 1 ("act_sel_71001_1") -> MUST reject
+        ix_wrong_menu_opt = _make_interaction(
+            guild_id=self.guild_id,
+            message_id=71001,
+            custom_id="act_sel_71001_1",
+            selected_value="opt_a",
+        )
+        ok_opt = await execute_action_select_interaction(
+            ix_wrong_menu_opt,
+            custom_id="act_sel_71001_1",
+            selected_values=["opt_a"],
+        )
+        self.assertFalse(ok_opt)
+        self.assertEqual(len(ix_wrong_menu_opt._sent_log), 1)
+        self.assertTrue(ix_wrong_menu_opt._sent_log[0]["ephemeral"])
+        self.assertNotIn("Executed A!", ix_wrong_menu_opt._sent_log[0]["content"])
+        self.assertNotIn("Executed B!", ix_wrong_menu_opt._sent_log[0]["content"])
+
+        # 5) Interaction missing message object entirely -> MUST reject ephemerally
+        ix_no_msg = _make_interaction(
+            guild_id=self.guild_id,
+            message_id=71001,
+            custom_id="act_sel_71001_0",
+            selected_value="opt_a",
+        )
+        ix_no_msg.message = None
+        ok_no_msg = await execute_action_select_interaction(
+            ix_no_msg,
+            expected_message_id=71001,
+            custom_id="act_sel_71001_0",
+            selected_values=["opt_a"],
+        )
+        self.assertFalse(ok_no_msg)
+        self.assertEqual(len(ix_no_msg._sent_log), 1)
+        self.assertTrue(ix_no_msg._sent_log[0]["ephemeral"])
+        self.assertNotIn("Executed A!", ix_no_msg._sent_log[0]["content"])
+
+        # 6) Cross-guild invocation of persistent ActionSelect.callback -> MUST reject ephemerally
+        ix_cross_view = _make_interaction(
+            guild_id=OTHER_GUILD,
+            message_id=71001,
+            custom_id="act_sel_71001_0",
+            selected_value="opt_a",
+        )
+        select_71001_0._values = ["opt_a"]
+        await select_71001_0.callback(ix_cross_view)
+        self.assertEqual(len(ix_cross_view._sent_log), 1)
+        self.assertTrue(ix_cross_view._sent_log[0]["ephemeral"])
+        self.assertNotIn("Executed A!", ix_cross_view._sent_log[0]["content"])
+
+        # 7) Tampered DB binding where custom_id embeds another message ID -> skipped on startup & rejected on lookup
+        execute(
+            "INSERT OR REPLACE INTO guild_settings_kv (guild_id, key, value) VALUES (?, ?, ?)",
+            (
+                self.guild_id,
+                f"{ACTION_MENU_MSG_KEY_PREFIX}71099",
+                json.dumps({
+                    "version": 1,
+                    "guild_id": self.guild_id,
+                    "channel_id": 50001,
+                    "message_id": 71099,
+                    "menus": [{
+                        "row_index": 0,
+                        "custom_id": "act_sel_71001_0",  # mismatched message_id!
+                        "placeholder": "Tampered",
+                        "options": [{"value": "opt_a", "label": "A", "action_set_id": set_a["id"]}],
+                    }],
+                }),
+            ),
+        )
+        self.assertIsNone(await get_action_menu_binding(self.guild_id, 71099))
+        fresh_bot = _make_fake_bot()
+        fresh_cog = ActionMenus(fresh_bot)
+        stats_after_tamper = await fresh_cog.restore_views()
+        self.assertEqual(stats_after_tamper["restored_messages"], 2)
+        self.assertEqual(stats_after_tamper["skipped_malformed"], 1)
+
+        # 8) Legitimate interaction on message 71001 row 0 still executes Action Set A cleanly
+        ix_legit = _make_interaction(
+            guild_id=self.guild_id,
+            message_id=71001,
+            custom_id="act_sel_71001_0",
+            selected_value="opt_a",
+        )
+        select_71001_0._values = ["opt_a"]
+        await select_71001_0.callback(ix_legit)
+        self.assertEqual(len(ix_legit._sent_log), 1)
+        self.assertEqual(ix_legit._sent_log[0]["content"], "Executed A!")
+
+    async def test_17_csrf_and_guild_context_middleware_enforcement(self):
+        """Scenario 17: Real Flask CSRF & X-Guild-ID middleware guards all Action Set mutations."""
+        payload = {
+            "name": "CSRF Checked Set",
+            "actions": [
+                {
+                    "type": "send_message",
+                    "message": "Hello",
+                    "public": False,
+                    "allow_role_mentions": False,
+                }
+            ],
+        }
+
+        # 1) Create without CSRF -> 403
+        r_no_csrf = self.client.post(
+            "/api/embedbuilder/action-sets",
+            json=payload,
+            headers={"X-Guild-ID": str(self.guild_id)},
+        )
+        self.assertEqual(r_no_csrf.status_code, 403)
+
+        # 2) Create with wrong CSRF -> 403
+        r_bad_csrf = self.client.post(
+            "/api/embedbuilder/action-sets",
+            json=payload,
+            headers={"X-CSRF-Token": "wrong-token", "X-Guild-ID": str(self.guild_id)},
+        )
+        self.assertEqual(r_bad_csrf.status_code, 403)
+
+        # 3) Create with mismatched X-Guild-ID -> 409
+        r_bad_guild = self.client.post(
+            "/api/embedbuilder/action-sets",
+            json=payload,
+            headers={"X-CSRF-Token": self._csrf, "X-Guild-ID": "9999999"},
+        )
+        self.assertEqual(r_bad_guild.status_code, 409)
+
+        # 4) Create with valid CSRF + matching X-Guild-ID -> 201
+        r_ok = self.client.post(
+            "/api/embedbuilder/action-sets",
+            json=payload,
+            headers=self._headers(),
+        )
+        self.assertEqual(r_ok.status_code, 201)
+        set_id = r_ok.get_json()["action_set"]["id"]
+
+        # 5) Update without CSRF -> 403; mismatched guild -> 409; valid -> 200
+        self.assertEqual(
+            self.client.put(
+                f"/api/embedbuilder/action-sets/{set_id}",
+                json={**payload, "name": "Updated"},
+                headers={"X-Guild-ID": str(self.guild_id)},
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.put(
+                f"/api/embedbuilder/action-sets/{set_id}",
+                json={**payload, "name": "Updated"},
+                headers={"X-CSRF-Token": self._csrf, "X-Guild-ID": "9999999"},
+            ).status_code,
+            409,
+        )
+        self.assertEqual(
+            self.client.put(
+                f"/api/embedbuilder/action-sets/{set_id}",
+                json={**payload, "name": "Updated"},
+                headers=self._headers(),
+            ).status_code,
+            200,
+        )
+
+        # 6) Delete & Force Delete without CSRF -> 403; mismatched guild -> 409; valid -> 200
+        self.assertEqual(
+            self.client.delete(
+                f"/api/embedbuilder/action-sets/{set_id}",
+                headers={"X-Guild-ID": str(self.guild_id)},
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.delete(
+                f"/api/embedbuilder/action-sets/{set_id}?force=1",
+                headers={"X-Guild-ID": str(self.guild_id)},
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.delete(
+                f"/api/embedbuilder/action-sets/{set_id}",
+                headers={"X-CSRF-Token": self._csrf, "X-Guild-ID": "9999999"},
+            ).status_code,
+            409,
+        )
+        self.assertEqual(
+            self.client.delete(
+                f"/api/embedbuilder/action-sets/{set_id}?force=1",
+                headers=self._headers(),
+            ).status_code,
+            200,
+        )
 
 
 if __name__ == "__main__":
