@@ -121,7 +121,10 @@ async function main() {
 
     filter.value = '';
     filter.dispatch('change');
-    clickThrough(available, buttonWith(available, 'data-add-product', 2));
+    const firstAddButton = buttonWith(available, 'data-add-product', 2);
+    clickThrough(available, firstAddButton);
+    assert(buttonWith(available, 'data-add-product', 2) === firstAddButton,
+        'adding a product updates its row in place instead of replacing the tall catalog list');
     clickThrough(available, buttonWith(available, 'data-add-product', 7));
     assert(ids(roster).join(',') === '2,7',
         'selection appends root product IDs in ordered roster order', ids(roster).join(','));

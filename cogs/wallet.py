@@ -130,7 +130,7 @@ TAB_META = {
     TAB_COLORS:   {"label": "Colors",   "smallcaps": "ᴄᴏʟᴏʀꜱ",  "singular": "color", "emoji": "<:colorsbuttnonero:1577807407646507038>"},
     TAB_POTIONS:  {"label": "Potions",  "smallcaps": "ᴘᴏᴛɪᴏɴꜱ", "singular": "potion", "emoji": "<:xp_potion:1576417373206872065>"},
     TAB_TITLES:   {"label": "Titles",   "smallcaps": "ᴛɪᴛʟᴇꜱ",  "singular": "title", "emoji": "<:NameTag:1562903247998427156>"},
-    TAB_PRESTIGE: {"label": "Prestige", "smallcaps": "ᴘʀᴇꜱᴛɪɢᴇ", "singular": "prestige", "emoji": "⭐"},
+    TAB_PRESTIGE: {"label": "Prestige", "smallcaps": "ᴘʀᴇꜱᴛɪɢᴇ", "singular": "prestige", "emoji": "<:PRESTIGEVI:1575899124119773355>"},
     TAB_EQUIPPED: {"label": "Equipped", "smallcaps": "ᴇǫᴜɪᴘᴘᴇᴅ", "singular": "entry", "emoji": "✨"},
     TAB_HISTORY:  {"label": "History",  "smallcaps": "ʜɪꜱᴛᴏʀʏ", "singular": "event", "emoji": "📜"},
 }

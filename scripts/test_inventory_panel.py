@@ -71,6 +71,32 @@ class EmbedTests(unittest.TestCase):
             "<:Teko_Item:1570928394454040597>")
         view.stop()
 
+    def test_prestige_button_uses_the_exact_custom_emoji(self):
+        required = "<:PRESTIGEVI:1575899124119773355>"
+        self.assertEqual(wallet.TAB_META[wallet.TAB_PRESTIGE]["emoji"], required)
+        view = wallet.InventoryView(1, 2, wallet.TAB_ITEMS, [], None, None, 0, 1)
+        prestige = next(x for x in view.children
+                        if isinstance(x, wallet.InventoryTabButton)
+                        and x.tab == wallet.TAB_PRESTIGE)
+        self.assertEqual(str(prestige.emoji), required)
+        self.assertEqual(prestige.emoji.id, 1575899124119773355)
+        self.assertEqual(prestige.emoji.name, "PRESTIGEVI")
+        self.assertFalse(prestige.emoji.animated)
+        expected_others = {
+            wallet.TAB_ITEMS: "<:Teko_Item:1570928394454040597>",
+            wallet.TAB_COLORS: "<:colorsbuttnonero:1577807407646507038>",
+            wallet.TAB_POTIONS: "<:xp_potion:1576417373206872065>",
+            wallet.TAB_TITLES: "<:NameTag:1562903247998427156>",
+            wallet.TAB_EQUIPPED: "✨",
+            wallet.TAB_HISTORY: "📜",
+        }
+        for tab, emoji in expected_others.items():
+            button = next(x for x in view.children
+                          if isinstance(x, wallet.InventoryTabButton)
+                          and x.tab == tab)
+            self.assertEqual(str(button.emoji), emoji, tab)
+        view.stop()
+
     def test_brand_author_uses_the_agreed_author_word(self):
         interaction = SimpleNamespace(
             client=SimpleNamespace(user=SimpleNamespace(name="Nero")),
@@ -197,12 +223,12 @@ class EmbedTests(unittest.TestCase):
         """The fallback removes what Discord refused, not valid decoration."""
         view = wallet.InventoryView(1, 42, wallet.TAB_ITEMS, [],
                                     None, None, 0, 1)
-        star = next(c for c in view.children
-                    if isinstance(c, wallet.InventoryTabButton)
-                    and c.tab == wallet.TAB_PRESTIGE)
-        self.assertEqual(str(star.emoji), "⭐")
+        unicode_button = next(c for c in view.children
+                              if isinstance(c, wallet.InventoryTabButton)
+                              and c.tab == wallet.TAB_HISTORY)
+        self.assertEqual(str(unicode_button.emoji), "📜")
         wallet._strip_view_emoji(view)
-        self.assertEqual(str(star.emoji), "⭐",
+        self.assertEqual(str(unicode_button.emoji), "📜",
                          "a unicode emoji was destroyed by the fallback")
 
     def test_deleted_custom_emoji_does_not_break_the_panel(self):
@@ -243,8 +269,8 @@ class EmbedTests(unittest.TestCase):
                 if isinstance(c, wallet.InventoryTabButton)]
         self.assertTrue(tabs)
         # Custom (id-bearing) glyphs are the only thing Discord can refuse, so
-        # they are what gets dropped. A unicode glyph such as "⭐" always
-        # renders and is deliberately left alone — see
+        # they are what gets dropped. Unicode glyphs such as "✨" and "📜"
+        # always render and are deliberately left alone — see
         # test_unicode_emoji_is_not_stripped.
         self.assertTrue(
             all(getattr(c.emoji, "id", None) is None for c in tabs),

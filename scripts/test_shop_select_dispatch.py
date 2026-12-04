@@ -59,6 +59,14 @@ class ShopSelectDispatchTests(unittest.IsolatedAsyncioTestCase):
         purchase = await self.dispatch(interaction)
         purchase.assert_awaited_once_with(interaction, 902)
 
+    async def test_all_select_menu_suffixes_within_discord_row_limit_dispatch(self):
+        for menu_index in range(5):
+            with self.subTest(menu_index=menu_index):
+                interaction = self.interaction(
+                    f"shop_buy_sel_314_{menu_index}", ["shop_buy_902"])
+                purchase = await self.dispatch(interaction)
+                purchase.assert_awaited_once_with(interaction, 902)
+
     async def test_missing_values_are_rejected(self):
         for values in (None, []):
             with self.subTest(values=values):
@@ -87,10 +95,14 @@ class ShopSelectDispatchTests(unittest.IsolatedAsyncioTestCase):
                 purchase = await self.dispatch(interaction)
                 purchase.assert_not_awaited()
 
-    async def test_malformed_select_component_id_is_rejected(self):
-        interaction = self.interaction("shop_buy_sel_context", ["shop_buy_7"])
-        purchase = await self.dispatch(interaction)
-        purchase.assert_not_awaited()
+    async def test_malformed_or_out_of_range_select_component_id_is_rejected(self):
+        for custom_id in ("shop_buy_sel_context", "shop_buy_sel_42_5",
+                          "shop_buy_sel_42_00", "shop_buy_sel_42_-1",
+                          "shop_buy_sel_42_0_extra"):
+            with self.subTest(custom_id=custom_id):
+                interaction = self.interaction(custom_id, ["shop_buy_7"])
+                purchase = await self.dispatch(interaction)
+                purchase.assert_not_awaited()
 
     async def test_non_component_interaction_is_ignored(self):
         interaction = self.interaction(

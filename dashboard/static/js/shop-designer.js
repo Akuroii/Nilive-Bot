@@ -75,7 +75,12 @@ window.NERO = window.NERO || {};
             var actionOptionRootRow = root.querySelector('#sd-action-option-root-row');
             var actionOptionRootSelect = root.querySelector('#sd-action-option-root');
             var actionSelectSettings = root.querySelector('#sd-action-select-settings');
-            var actionPlaceholderInput = root.querySelector('#sd-action-placeholder');
+            var actionAddMenuButton = root.querySelector('#sd-action-add-menu');
+            var actionMenuSettingsList = root.querySelector('#sd-action-menus');
+            var actionMenuCountLabel = root.querySelector('#sd-action-menu-count');
+            var actionMenuTargetRow = root.querySelector('#sd-action-menu-target-row');
+            var actionMenuTargetSelect = root.querySelector('#sd-action-menu-target');
+            var actionMenuHint = root.querySelector('#sd-action-menu-hint');
             var actionEntryList = root.querySelector('#sd-action-entries');
             var actionValidationLine = root.querySelector('#sd-action-validation');
             var previewMount = root.querySelector('#sd-preview-mount');
@@ -139,6 +144,7 @@ window.NERO = window.NERO || {};
             var applyPresentationDocument = null;
             var selectedInspectorContext = null;
             var selectedProductId = null;
+            var actionMenuTargetIndex = 0;
             var emojiInFlight = false;
 
             try { limits = JSON.parse(root.getAttribute('data-limits') || '{}'); } catch (_e) { limits = {}; }
@@ -184,15 +190,26 @@ window.NERO = window.NERO || {};
 
             function currentDesignConfig() {
                 var action = draft.action || { kind: 'buttons', entries: [] };
+                var hasMenuLayout = (action.kind === 'product_select' || action.kind === 'option_select') &&
+                    Array.isArray(action.menus) && action.menus.length > 0;
                 var entries = (Array.isArray(action.entries) ? action.entries : []).map(function (entry) {
                     var saved = {};
                     ['product_id', 'label', 'description', 'emoji', 'style'].forEach(function (key) {
                         if (Object.prototype.hasOwnProperty.call(entry, key)) saved[key] = cloneJson(entry[key]);
                     });
+                    if (hasMenuLayout && Object.prototype.hasOwnProperty.call(entry, 'menu_index')) {
+                        saved.menu_index = cloneJson(entry.menu_index);
+                    }
                     return saved;
                 });
                 var savedAction = { kind: action.kind || 'buttons', entries: entries };
-                if (Object.prototype.hasOwnProperty.call(action, 'placeholder')) savedAction.placeholder = action.placeholder;
+                if (hasMenuLayout) {
+                    savedAction.menus = action.menus.map(function (menu) {
+                        return { placeholder: String(menu && menu.placeholder || '') };
+                    });
+                } else if (Object.prototype.hasOwnProperty.call(action, 'placeholder')) {
+                    savedAction.placeholder = action.placeholder;
+                }
                 return {
                     presentation: cloneJson(draft.presentation || { mode: 'per_product', content: '', embeds: [] }),
                     products: Array.isArray(draft.products) ? draft.products.slice() : [],
@@ -215,7 +232,8 @@ window.NERO = window.NERO || {};
                     (draft.products && draft.products.length) ||
                     (presentation.mode && presentation.mode !== 'per_product') || presentation.content ||
                     (presentation.embeds && presentation.embeds.length) ||
-                    (action.entries && action.entries.length) || action.placeholder);
+                    (action.entries && action.entries.length) || action.placeholder ||
+                    (action.menus && action.menus.length));
             }
 
             function refreshDirtyState() {
@@ -596,6 +614,83 @@ window.NERO = window.NERO || {};
                 }
                 return null;
             }
+            function activeElement() {
+                return doc.activeElement || doc.__focused || null;
+            }
+            function captureViewState(anchor) {
+                var elements = [];
+                function remember(element) {
+                    if (!element || elements.some(function (item) { return item.element === element; })) return;
+                    var top = element.scrollTop;
+                    var left = element.scrollLeft;
+                    if (typeof top === 'number' || typeof left === 'number') {
+                        elements.push({ element: element, top: top, left: left });
+                    }
+                }
+                var node = anchor;
+                while (node && node !== doc) {
+                    remember(node);
+                    node = node.parentNode;
+                }
+                remember(doc.body);
+                remember(doc.documentElement);
+                var view = doc.defaultView || (typeof window !== 'undefined' ? window : null);
+                return {
+                    anchor: anchor,
+                    elements: elements,
+                    view: view,
+                    x: view && typeof view.pageXOffset === 'number' ? view.pageXOffset : 0,
+                    y: view && typeof view.pageYOffset === 'number' ? view.pageYOffset : 0,
+                };
+            }
+            function restoreViewState(state, focusTarget) {
+                if (!state) return;
+                if (focusTarget && !focusTarget.disabled && doc.contains(focusTarget) && typeof focusTarget.focus === 'function') {
+                    try { focusTarget.focus({ preventScroll: true }); }
+                    catch (_focusError) { focusTarget.focus(); }
+                }
+                function restoreScroll() {
+                    if (state.anchor && !doc.contains(state.anchor)) return;
+                    state.elements.forEach(function (item) {
+                        if (!doc.contains(item.element)) return;
+                        if (typeof item.top === 'number') item.element.scrollTop = item.top;
+                        if (typeof item.left === 'number') item.element.scrollLeft = item.left;
+                    });
+                    if (state.view && typeof state.view.scrollTo === 'function') {
+                        try { state.view.scrollTo(state.x, state.y); } catch (_scrollError) { }
+                    }
+                }
+                restoreScroll();
+                if (state.view && typeof state.view.requestAnimationFrame === 'function') {
+                    state.view.requestAnimationFrame(restoreScroll);
+                }
+            }
+            function moveListChild(container, child, targetIndex) {
+                if (!container || !child || child.parentNode !== container) return;
+                var children = container.children;
+                var from = -1;
+                for (var i = 0; i < children.length; i += 1) {
+                    if (children[i] === child) { from = i; break; }
+                }
+                if (from < 0 || from === targetIndex) return;
+                var reference = from < targetIndex
+                    ? (children[targetIndex + 1] || null)
+                    : (children[targetIndex] || null);
+                container.insertBefore(child, reference);
+            }
+            function preferredRowControl(row, attribute, operation) {
+                if (!row) return null;
+                var candidate = row.querySelector('[' + attribute + '="' + operation + '"]');
+                if (candidate && !candidate.disabled) return candidate;
+                var alternate = operation === 'up' ? 'down' : (operation === 'down' ? 'up' : 'remove');
+                candidate = row.querySelector('[' + attribute + '="' + alternate + '"]');
+                if (candidate && !candidate.disabled) return candidate;
+                var buttons = row.querySelectorAll('button');
+                for (var i = 0; i < buttons.length; i += 1) {
+                    if (!buttons[i].disabled) return buttons[i];
+                }
+                return null;
+            }
             function showProductContext(id) {
                 var product = productById(id);
                 selectedInspectorContext = { type: 'product', id: id };
@@ -615,6 +710,7 @@ window.NERO = window.NERO || {};
                 selectedInspectorContext = { type: 'action', index: index, id: entry.product_id };
                 var lines = ['Action kind: ' + draft.action.kind, 'Product ID: ' + entry.product_id];
                 if (draft.action.kind === 'option_select') lines.push('Root product ID: ' + (optionRootId == null ? 'not selected' : optionRootId));
+                if (hasMenuLayout()) lines.push('Select Menu: ' + (actionMenuIndex(entry) + 1));
                 lines.push('Entry position: ' + (index + 1));
                 setContextInspector('Purchase action entry', lines);
             }
@@ -692,7 +788,67 @@ window.NERO = window.NERO || {};
                 });
                 applyProductSelection();
             }
+            function refreshRosterOrderDom() {
+                rosterEmpty.hidden = draft.products.length > 0;
+                rosterCount.textContent = draft.products.length + (draft.products.length === 1 ? ' product' : ' products');
+                draft.products.forEach(function (id, index) {
+                    var row = null;
+                    for (var childIndex = 0; childIndex < rosterList.children.length; childIndex += 1) {
+                        if (Number(rosterList.children[childIndex].getAttribute('data-roster-id')) === Number(id)) {
+                            row = rosterList.children[childIndex];
+                            break;
+                        }
+                    }
+                    if (!row) return;
+                    moveListChild(rosterList, row, index);
+                    row.setAttribute('data-roster-id', id);
+                    var position = row.querySelector('.sd-roster-index');
+                    if (position) position.textContent = String(index + 1) + '.';
+                    var controls = row.querySelectorAll('[data-roster-action]');
+                    for (var controlIndex = 0; controlIndex < controls.length; controlIndex += 1) {
+                        var control = controls[controlIndex];
+                        var operation = control.getAttribute('data-roster-action');
+                        control.setAttribute('data-product-id', id);
+                        control.disabled = operation === 'up' ? index === 0
+                            : (operation === 'down' ? index === draft.products.length - 1 : false);
+                    }
+                });
+                applyProductSelection();
+            }
             function renderCatalog() { renderAvailable(); renderRoster(); renderActionEntries(); }
+
+            // Adding a catalog item must not replace the list that contains the
+            // clicked button: detaching the focused node makes browsers drop
+            // focus and can reset the page scroll when the list is tall. Update
+            // only that row's button, then render the changed roster/action.
+            function markAvailableProductAdded(id, button) {
+                if (!button || !available) return;
+                if (doc.activeElement === button) {
+                    var buttons = available.querySelectorAll('[data-add-product]');
+                    var currentIndex = -1;
+                    for (var i = 0; i < buttons.length; i += 1) {
+                        if (buttons[i] === button) { currentIndex = i; break; }
+                    }
+                    var next = null;
+                    for (var after = currentIndex + 1; after < buttons.length; after += 1) {
+                        if (!buttons[after].disabled) { next = buttons[after]; break; }
+                    }
+                    if (!next) {
+                        for (var before = currentIndex - 1; before >= 0; before -= 1) {
+                            if (!buttons[before].disabled) { next = buttons[before]; break; }
+                        }
+                    }
+                    if (next && typeof next.focus === 'function') {
+                        try { next.focus({ preventScroll: true }); }
+                        catch (_focusError) { next.focus(); }
+                    }
+                }
+                button.disabled = true;
+                button.textContent = 'Added';
+                var product = productById(id);
+                button.setAttribute('aria-label', 'Already added ' +
+                    (product && product.name ? product.name : ('product ' + id)));
+            }
 
             function actionEntryIndex(id) {
                 for (var i = 0; i < draft.action.entries.length; i += 1) {
@@ -704,24 +860,342 @@ window.NERO = window.NERO || {};
             function isProductSelect() { return draft.action.kind === 'product_select'; }
             function isOptionSelect() { return draft.action.kind === 'option_select'; }
             function isSelectAction() { return isProductSelect() || isOptionSelect(); }
+            function hasMenuLayout() {
+                return isSelectAction() && Array.isArray(draft.action.menus) && draft.action.menus.length > 0;
+            }
+            function selectMenuConfigs() {
+                if (!isSelectAction()) return [];
+                if (Array.isArray(draft.action.menus) && draft.action.menus.length) return draft.action.menus;
+                return [{ placeholder: String(draft.action.placeholder || 'Select…') }];
+            }
+            function selectMenuLimit() {
+                var componentLimits = limits && limits.components || {};
+                var value = Number(componentLimits.rows_max);
+                return isFinite(value) && value > 0 ? Math.floor(value) : 5;
+            }
+            function selectOptionsMinimum() {
+                var componentLimits = limits && limits.components || {};
+                var value = Number(componentLimits.select_options_min);
+                return isFinite(value) && value > 0 ? Math.floor(value) : 1;
+            }
+            function selectOptionsLimit() {
+                var componentLimits = limits && limits.components || {};
+                var value = Number(componentLimits.select_options_max);
+                return isFinite(value) && value > 0 ? Math.floor(value) : 25;
+            }
+            function actionMenuIndex(entry) {
+                var menuCount = selectMenuConfigs().length;
+                var value = Number(entry && entry.menu_index);
+                return hasMenuLayout() && isFinite(value) && Math.floor(value) === value &&
+                    value >= 0 && value < menuCount ? value : 0;
+            }
+            function actionMenuCounts() {
+                var menus = selectMenuConfigs();
+                var counts = [];
+                for (var i = 0; i < menus.length; i += 1) counts.push(0);
+                (draft.action.entries || []).forEach(function (entry) {
+                    if (counts.length) counts[actionMenuIndex(entry)] += 1;
+                });
+                return counts;
+            }
+            function suggestedActionMenuIndex() {
+                var counts = actionMenuCounts();
+                var max = selectOptionsLimit();
+                for (var i = 0; i < counts.length; i += 1) {
+                    if (counts[i] < max) return i;
+                }
+                return -1;
+            }
+            function remapMenuIndex(index, from, to) {
+                if (index === from) return to;
+                if (from < to && index > from && index <= to) return index - 1;
+                if (to < from && index >= to && index < from) return index + 1;
+                return index;
+            }
 
-            function updateActionControls() {
+            function refreshActionMenuTargetOptions(menus, counts) {
+                if (!actionMenuTargetSelect) return;
+                clear(actionMenuTargetSelect);
+                menus.forEach(function (_menu, index) {
+                    var option = make(doc, 'option', '', 'Select Menu ' + (index + 1) +
+                        ' (' + counts[index] + '/' + selectOptionsLimit() + ')');
+                    option.value = String(index);
+                    option.disabled = counts[index] >= selectOptionsLimit();
+                    actionMenuTargetSelect.appendChild(option);
+                });
+                var selectedMenu = Number(actionMenuTargetIndex);
+                if (!isFinite(selectedMenu) || Math.floor(selectedMenu) !== selectedMenu ||
+                        selectedMenu < 0 || selectedMenu >= menus.length || counts[selectedMenu] >= selectOptionsLimit()) {
+                    selectedMenu = suggestedActionMenuIndex();
+                    if (selectedMenu < 0) selectedMenu = 0;
+                    actionMenuTargetIndex = selectedMenu;
+                }
+                actionMenuTargetSelect.value = String(actionMenuTargetIndex);
+                actionMenuTargetSelect.disabled = suggestedActionMenuIndex() < 0;
+            }
+
+            function renderSelectMenuSettings() {
+                if (!actionMenuSettingsList) return;
+                clear(actionMenuSettingsList);
+                if (!isSelectAction()) return;
+
+                var menus = selectMenuConfigs();
+                var counts = actionMenuCounts();
+                var maxOptions = selectOptionsLimit();
+                var maxMenus = selectMenuLimit();
+                if (actionMenuCountLabel) {
+                    actionMenuCountLabel.textContent = menus.length + ' of ' + maxMenus + ' Select Menus';
+                }
+                if (actionAddMenuButton) {
+                    actionAddMenuButton.hidden = false;
+                    actionAddMenuButton.disabled = menus.length >= maxMenus;
+                    actionAddMenuButton.textContent = menus.length >= maxMenus
+                        ? 'Discord menu limit reached' : 'Add Select Menu';
+                }
+                if (actionMenuHint) actionMenuHint.textContent =
+                    'Each menu needs ' + selectOptionsMinimum() + '–' + maxOptions +
+                    ' choices. Discord allows up to ' + maxMenus +
+                    ' Select Menus (one per component row); choices can be reassigned and reordered below.';
+
+                menus.forEach(function (menu, index) {
+                    var item = make(doc, 'li', 'sd-action-menu');
+                    item.setAttribute('data-action-menu', String(index));
+                    var heading = make(doc, 'div', 'sd-action-menu-heading');
+                    heading.appendChild(make(doc, 'strong', 'sd-action-menu-title', 'Select Menu ' + (index + 1)));
+                    heading.appendChild(make(doc, 'span', 'sd-action-menu-count',
+                        counts[index] + '/' + maxOptions + ' choices'));
+                    item.appendChild(heading);
+
+                    var placeholderLabel = make(doc, 'label', 'sd-action-field-label', 'Placeholder');
+                    var placeholder = make(doc, 'input', 'form-input sd-action-input');
+                    placeholder.type = 'text';
+                    placeholder.maxLength = 150;
+                    placeholder.value = String(menu && menu.placeholder || '');
+                    placeholder.placeholder = 'Select Menu ' + (index + 1) + '…';
+                    placeholder.setAttribute('data-menu-field', 'placeholder');
+                    placeholder.setAttribute('data-menu-index', String(index));
+                    placeholder.setAttribute('aria-label', 'Select Menu ' + (index + 1) + ' placeholder');
+                    placeholderLabel.appendChild(placeholder);
+                    item.appendChild(placeholderLabel);
+
+                    var controls = make(doc, 'div', 'sd-action-menu-controls');
+                    [
+                        { operation: 'up', label: '↑', title: 'Move Select Menu up', disabled: index === 0 },
+                        { operation: 'down', label: '↓', title: 'Move Select Menu down', disabled: index === menus.length - 1 },
+                        { operation: 'remove', label: 'Remove menu', title: 'Remove Select Menu', disabled: menus.length <= 1 },
+                    ].forEach(function (control) {
+                        var button = make(doc, 'button', 'btn btn-secondary sd-action-button', control.label);
+                        button.type = 'button';
+                        button.disabled = control.disabled;
+                        button.title = control.title;
+                        button.setAttribute('data-menu-operation', control.operation);
+                        button.setAttribute('data-menu-index', String(index));
+                        controls.appendChild(button);
+                    });
+                    item.appendChild(controls);
+                    actionMenuSettingsList.appendChild(item);
+                });
+
+                if (actionMenuTargetRow) actionMenuTargetRow.hidden = menus.length <= 1;
+                refreshActionMenuTargetOptions(menus, counts);
+            }
+
+            function refreshSelectMenuOrderDom() {
+                if (!actionMenuSettingsList || !isSelectAction()) return;
+                var menus = selectMenuConfigs();
+                var counts = actionMenuCounts();
+                var maxOptions = selectOptionsLimit();
+                var maxMenus = selectMenuLimit();
+                if (actionMenuCountLabel) actionMenuCountLabel.textContent = menus.length + ' of ' + maxMenus + ' Select Menus';
+                if (actionAddMenuButton) {
+                    actionAddMenuButton.hidden = false;
+                    actionAddMenuButton.disabled = menus.length >= maxMenus;
+                    actionAddMenuButton.textContent = menus.length >= maxMenus
+                        ? 'Discord menu limit reached' : 'Add Select Menu';
+                }
+                if (actionMenuHint) actionMenuHint.textContent =
+                    'Each menu needs ' + selectOptionsMinimum() + '–' + maxOptions +
+                    ' choices. Discord allows up to ' + maxMenus +
+                    ' Select Menus (one per component row); choices can be reassigned and reordered below.';
+                menus.forEach(function (menu, index) {
+                    var item = actionMenuSettingsList.children[index];
+                    if (!item) return;
+                    item.setAttribute('data-action-menu', String(index));
+                    var title = item.querySelector('.sd-action-menu-title');
+                    if (title) title.textContent = 'Select Menu ' + (index + 1);
+                    var count = item.querySelector('.sd-action-menu-count');
+                    if (count) count.textContent = counts[index] + '/' + maxOptions + ' choices';
+                    var placeholder = item.querySelector('[data-menu-field="placeholder"]');
+                    if (placeholder) {
+                        placeholder.value = String(menu && menu.placeholder || '');
+                        placeholder.placeholder = 'Select Menu ' + (index + 1) + '…';
+                        placeholder.setAttribute('data-menu-index', String(index));
+                        placeholder.setAttribute('aria-label', 'Select Menu ' + (index + 1) + ' placeholder');
+                    }
+                    var controls = item.querySelectorAll('[data-menu-operation]');
+                    for (var controlIndex = 0; controlIndex < controls.length; controlIndex += 1) {
+                        var control = controls[controlIndex];
+                        var operation = control.getAttribute('data-menu-operation');
+                        control.setAttribute('data-menu-index', String(index));
+                        control.disabled = operation === 'up' ? index === 0
+                            : (operation === 'down' ? index === menus.length - 1 : menus.length <= 1);
+                    }
+                });
+                if (actionMenuTargetRow) actionMenuTargetRow.hidden = menus.length <= 1;
+                refreshActionMenuTargetOptions(menus, counts);
+            }
+
+            function refreshActionEntryOrderDom() {
+                if (!actionEntryList) return;
+                var entries = draft.action.entries || [];
+                var hasMultipleMenus = isSelectAction() && selectMenuConfigs().length > 1;
+                var counts = actionMenuCounts();
+                var menuPositions = counts.map(function () { return 0; });
+                entries.forEach(function (entry, index) {
+                    var item = actionEntryList.children[index];
+                    if (!item) return;
+                    item.setAttribute('data-action-entry', String(index));
+                    item.setAttribute('data-action-product-id', String(entry.product_id));
+                    var position = item.querySelector('.sd-action-index');
+                    if (position) position.textContent = String(index + 1) + '.';
+                    var controls = item.querySelectorAll('[data-action-operation]');
+                    for (var controlIndex = 0; controlIndex < controls.length; controlIndex += 1) {
+                        var control = controls[controlIndex];
+                        var operation = control.getAttribute('data-action-operation');
+                        control.setAttribute('data-action-index', String(index));
+                        control.disabled = operation === 'up' ? index === 0
+                            : (operation === 'down' ? index === entries.length - 1 : false);
+                    }
+                    if (!hasMultipleMenus) return;
+                    var menuIndex = actionMenuIndex(entry);
+                    menuPositions[menuIndex] += 1;
+                    var badge = item.querySelector('.sd-action-menu-badge');
+                    if (badge) badge.textContent = 'Select Menu ' + (menuIndex + 1) + ' · Choice ' + menuPositions[menuIndex];
+                    var assignment = item.querySelector('[data-action-field="menu_index"]');
+                    if (assignment) {
+                        for (var optionIndex = 0; optionIndex < assignment.children.length; optionIndex += 1) {
+                            var option = assignment.children[optionIndex];
+                            option.value = String(optionIndex);
+                            option.textContent = 'Select Menu ' + (optionIndex + 1) +
+                                ' (' + counts[optionIndex] + '/' + selectOptionsLimit() + ')';
+                            option.disabled = optionIndex !== menuIndex && counts[optionIndex] >= selectOptionsLimit();
+                        }
+                        assignment.value = String(menuIndex);
+                    }
+                });
+            }
+
+            function updateActionControls(skipMenuList) {
                 var productSelectMode = isProductSelect();
                 var optionSelectMode = isOptionSelect();
+                var menus = selectMenuConfigs();
+                var menuCount = menus.length;
+                var hasMultipleMenus = menuCount > 1;
                 if (actionKindSelect) actionKindSelect.value = draft.action.kind;
                 if (actionTitle) actionTitle.textContent = optionSelectMode ? 'Option Select' : (productSelectMode ? 'Product Select' : 'Purchase buttons');
                 if (actionHelp) actionHelp.textContent = optionSelectMode
-                    ? 'Choose one rostered root, then configure only its direct options. The root itself is not a choice.'
+                    ? 'Choose one rostered root, then configure its direct options. Each Select Menu routes its selected option through the existing Shop purchase flow.'
                     : (productSelectMode
-                        ? 'Let a member choose one rostered root product. Choices are select-only configuration; no purchase is executed.'
-                        : 'Map rostered products to green buttons. This only configures the in-memory action and never executes a purchase.');
+                        ? 'Let a member choose one rostered root product. Add, remove, reorder, and assign Select Menus as needed; each choice still buys only its selected product.'
+                        : 'Map rostered products to green buttons. Button labels accept Unicode emoji or a Discord custom emoji token such as <:name:id> or <a:name:id>, with or without surrounding text. This only configures the action and never executes a purchase.');
                 if (actionAddButton) actionAddButton.textContent = optionSelectMode ? 'Add direct option' : (productSelectMode ? 'Add product choice' : 'Add button');
                 if (actionEntryLabel) actionEntryLabel.textContent = optionSelectMode ? 'Direct option of selected root' : (productSelectMode ? 'Rostered root product' : 'Rostered product');
                 if (actionOptionRootRow) actionOptionRootRow.hidden = !optionSelectMode;
                 if (actionSelectSettings) actionSelectSettings.hidden = !isSelectAction();
-                if (actionPlaceholderInput) actionPlaceholderInput.value = draft.action.placeholder || '';
+                if (!skipMenuList) renderSelectMenuSettings();
                 if (actionEntryList) actionEntryList.setAttribute('aria-label',
                     optionSelectMode ? 'Ordered direct-option Select entries' : (productSelectMode ? 'Ordered Product Select entries' : 'Ordered purchase button entries'));
+                return hasMultipleMenus;
+            }
+
+            function addSelectMenu() {
+                if (!isSelectAction()) return;
+                var menus = selectMenuConfigs();
+                if (menus.length >= selectMenuLimit()) return;
+                if (!hasMenuLayout()) {
+                    draft.action.menus = menus.map(function (menu) {
+                        return { placeholder: String(menu && menu.placeholder || '') };
+                    });
+                    delete draft.action.placeholder;
+                    (draft.action.entries || []).forEach(function (entry) { entry.menu_index = 0; });
+                }
+                draft.action.menus.push({ placeholder: 'Select Menu ' + (draft.action.menus.length + 1) + '…' });
+                actionMenuTargetIndex = draft.action.menus.length - 1;
+                renderActionEntries();
+                invalidatePreview('Select Menu added. Assign at least one choice to every menu before validating.');
+                if (actionValidationLine) actionValidationLine.textContent =
+                    'Select Menu added. Assign at least one choice to every menu before validating.';
+            }
+
+            function reorderSelectMenu(index, direction, button) {
+                if (!hasMenuLayout()) return false;
+                var from = index;
+                var to = index + direction;
+                if (to < 0 || to >= draft.action.menus.length) return false;
+                var item = actionMenuSettingsList && actionMenuSettingsList.children[index];
+                if (!item) return false;
+                var viewState = captureViewState(button || item);
+                var hadFocus = item.contains(activeElement());
+                var menu = draft.action.menus.splice(from, 1)[0];
+                draft.action.menus.splice(to, 0, menu);
+                (draft.action.entries || []).forEach(function (entry) {
+                    entry.menu_index = remapMenuIndex(actionMenuIndex(entry), from, to);
+                });
+                actionMenuTargetIndex = remapMenuIndex(actionMenuTargetIndex, from, to);
+                moveListChild(actionMenuSettingsList, item, to);
+                refreshSelectMenuOrderDom();
+                refreshActionEntryOrderDom();
+                invalidatePreview('Select Menu order changed.');
+                if (actionValidationLine) actionValidationLine.textContent = 'Select Menu order changed.';
+                restoreViewState(viewState, hadFocus ? preferredRowControl(item, 'data-menu-operation', direction < 0 ? 'up' : 'down') : null);
+                return true;
+            }
+
+            function removeSelectMenu(index) {
+                if (!hasMenuLayout() || draft.action.menus.length <= 1 ||
+                        index < 0 || index >= draft.action.menus.length) return false;
+                var maxOptions = selectOptionsLimit();
+                var oldCounts = actionMenuCounts();
+                var movingCount = oldCounts[index];
+                var remainingCapacity = 0;
+                oldCounts.forEach(function (count, menuIndex) {
+                    if (menuIndex !== index) remainingCapacity += Math.max(0, maxOptions - count);
+                });
+                if (movingCount > remainingCapacity) {
+                    var blocked = 'This menu has ' + movingCount + ' choices and the remaining menus do not have enough room. Reassign or remove choices first; Discord allows up to ' + maxOptions + ' choices per menu.';
+                    if (actionValidationLine) actionValidationLine.textContent = blocked;
+                    if (previewStatus) previewStatus.textContent = blocked;
+                    return false;
+                }
+                var oldIndexes = (draft.action.entries || []).map(actionMenuIndex);
+                draft.action.menus.splice(index, 1);
+                var nextCounts = [];
+                for (var i = 0; i < draft.action.menus.length; i += 1) nextCounts.push(0);
+                var moving = [];
+                draft.action.entries.forEach(function (entry, entryIndex) {
+                    var oldIndex = oldIndexes[entryIndex];
+                    if (oldIndex === index) {
+                        moving.push(entry);
+                    } else {
+                        var nextIndex = oldIndex > index ? oldIndex - 1 : oldIndex;
+                        entry.menu_index = nextIndex;
+                        nextCounts[nextIndex] += 1;
+                    }
+                });
+                moving.forEach(function (entry) {
+                    var target = nextCounts.findIndex(function (count) { return count < maxOptions; });
+                    if (target >= 0) {
+                        entry.menu_index = target;
+                        nextCounts[target] += 1;
+                    }
+                });
+                if (actionMenuTargetIndex === index) actionMenuTargetIndex = Math.min(index, draft.action.menus.length - 1);
+                else if (actionMenuTargetIndex > index) actionMenuTargetIndex -= 1;
+                renderActionEntries();
+                invalidatePreview('Select Menu removed. Its choices were reassigned without changing product IDs.');
+                if (actionValidationLine) actionValidationLine.textContent =
+                    'Select Menu removed. Its choices were reassigned without changing product IDs.';
+                return true;
             }
 
             function rosterRootIds() {
@@ -730,10 +1204,14 @@ window.NERO = window.NERO || {};
                 });
             }
 
-            function renderActionEntries() {
+            function renderActionEntries(skipEntryList, skipMenuList) {
                 var productSelectMode = isProductSelect();
                 var optionSelectMode = isOptionSelect();
-                updateActionControls();
+                var menuConfigs = selectMenuConfigs();
+                var menuCount = menuConfigs.length;
+                var hasMultipleMenus = isSelectAction() && menuCount > 1;
+                var menuChoiceLimit = selectOptionsLimit();
+                updateActionControls(skipMenuList);
 
                 if (actionOptionRootSelect) {
                     clear(actionOptionRootSelect);
@@ -783,7 +1261,19 @@ window.NERO = window.NERO || {};
                     option.value = String(id);
                     actionProductSelect.appendChild(option);
                 });
-                actionProductSelect.disabled = !availableIds.length || draft.action.entries.length >= 25 || actionProductSelect.children.length < 2;
+                var canAddActionEntry = draft.action.entries.length < 25;
+                if (isSelectAction()) {
+                    var maxOptions = selectOptionsLimit();
+                    var counts = actionMenuCounts();
+                    var targetIndex = hasMultipleMenus
+                        ? Number(actionMenuTargetSelect && actionMenuTargetSelect.value)
+                        : (hasMenuLayout() ? actionMenuIndex({ menu_index: actionMenuTargetIndex }) : 0);
+                    canAddActionEntry = isFinite(targetIndex) && Math.floor(targetIndex) === targetIndex &&
+                        targetIndex >= 0 && targetIndex < counts.length && counts[targetIndex] < maxOptions;
+                }
+                actionProductSelect.disabled = !availableIds.length || !canAddActionEntry || actionProductSelect.children.length < 2;
+                if (actionAddButton) actionAddButton.disabled = actionProductSelect.disabled;
+                if (skipEntryList) return;
 
                 clear(actionEntryList);
                 draft.action.entries.forEach(function (entry, index) {
@@ -800,6 +1290,15 @@ window.NERO = window.NERO || {};
                     heading.appendChild(make(doc, 'span', 'sd-action-index', String(index + 1) + '.'));
                     heading.appendChild(make(doc, 'strong', 'sd-action-product', product ? (product.name || ('#' + entry.product_id)) : ('Product #' + entry.product_id)));
                     heading.appendChild(make(doc, 'span', 'sd-action-product-id', (optionSelectMode ? 'Direct option ID ' : 'Root product ID ') + entry.product_id));
+                    if (hasMultipleMenus) {
+                        var entryMenu = actionMenuIndex(entry);
+                        var menuPosition = 0;
+                        for (var prior = 0; prior <= index; prior += 1) {
+                            if (actionMenuIndex(draft.action.entries[prior]) === entryMenu) menuPosition += 1;
+                        }
+                        heading.appendChild(make(doc, 'span', 'sd-action-menu-badge',
+                            'Select Menu ' + (entryMenu + 1) + ' · Choice ' + menuPosition));
+                    }
                     if (!optionSelectMode && !isRostered(entry.product_id)) {
                         var orphan = make(doc, 'span', 'sd-action-orphan', 'Not in roster');
                         orphan.title = 'This product is no longer in the roster. The action entry itself is unchanged.';
@@ -807,10 +1306,29 @@ window.NERO = window.NERO || {};
                     }
                     item.appendChild(heading);
 
+                    if (hasMultipleMenus) {
+                        var assignedMenuIndex = actionMenuIndex(entry);
+                        var menuAssignmentLabel = make(doc, 'label', 'sd-action-field-label', 'Select Menu');
+                        var menuAssignment = make(doc, 'select', 'form-input sd-action-input');
+                        var currentCounts = actionMenuCounts();
+                        for (var groupIndex = 0; groupIndex < menuCount; groupIndex += 1) {
+                            var groupOption = make(doc, 'option', '', 'Select Menu ' + (groupIndex + 1) + ' (' + currentCounts[groupIndex] + '/' + menuChoiceLimit + ')');
+                            groupOption.value = String(groupIndex);
+                            groupOption.disabled = groupIndex !== assignedMenuIndex && currentCounts[groupIndex] >= menuChoiceLimit;
+                            menuAssignment.appendChild(groupOption);
+                        }
+                        menuAssignment.value = String(assignedMenuIndex);
+                        menuAssignment.setAttribute('data-action-field', 'menu_index');
+                        menuAssignment.setAttribute('aria-label', 'Select Menu for ' + (product ? product.name : ('product ' + entry.product_id)));
+                        menuAssignmentLabel.appendChild(menuAssignment);
+                        item.appendChild(menuAssignmentLabel);
+                    }
+
                     var labelLabel = make(doc, 'label', 'sd-action-field-label', isSelectAction() ? (optionSelectMode ? 'Option label (optional)' : 'Select label (optional)') : 'Button label (optional)');
                     var labelInput = make(doc, 'input', 'form-input sd-action-input');
                     labelInput.type = 'text'; labelInput.value = entry.label || '';
                     labelInput.placeholder = optionSelectMode ? '{{product.name}} — {{product.price}} {{product.currency}}' : (productSelectMode ? '{{product.name}}' : 'Buy {{product.name}}');
+                    if (!isSelectAction()) labelInput.title = 'Use a custom Discord token such as <:name:id> or <a:name:id> to add a custom button emoji; an emoji-only label is supported.';
                     labelInput.setAttribute('data-action-field', 'label');
                     labelInput.setAttribute('aria-label', (isSelectAction() ? 'Select label for ' : 'Button label for ') + (product ? product.name : ('product ' + entry.product_id)));
                     labelLabel.appendChild(labelInput); item.appendChild(labelLabel);
@@ -862,7 +1380,7 @@ window.NERO = window.NERO || {};
                     }) : [];
                     renderActionEntries();
                     if (actionValidationLine) actionValidationLine.textContent = optionFamily.length
-                        ? 'Loaded ' + optionFamily.length + ' direct options. Select at least 2.'
+                        ? 'Loaded ' + optionFamily.length + ' direct options. Each Select Menu needs at least one choice.'
                         : 'This root has no direct options to select.';
                 }).catch(function (error) {
                     if (destroyed || ctx.isDestroyed() || sequence !== optionFamilySequence) return;
@@ -877,7 +1395,7 @@ window.NERO = window.NERO || {};
                 var productSelectMode = isProductSelect();
                 var optionSelectMode = isOptionSelect();
                 var selectMode = productSelectMode || optionSelectMode;
-                var minEntries = selectMode ? 2 : 1;
+                var minEntries = selectMode ? selectOptionsMinimum() : 1;
                 if (optionSelectMode && (optionRootId === null || !isRostered(optionRootId))) {
                     clearPreviewOutput();
                     var rootRequired = 'Choose a rostered root product for Option Select.';
@@ -885,15 +1403,31 @@ window.NERO = window.NERO || {};
                     if (previewStatus) previewStatus.textContent = rootRequired;
                     return;
                 }
-                if (!draft.products.length || draft.action.entries.length < minEntries) {
+                var counts = actionMenuCounts();
+                var minOptions = selectOptionsMinimum();
+                var maxOptions = selectOptionsLimit();
+                var menuCountInvalid = selectMode && (
+                    !counts.length || counts.length > selectMenuLimit() ||
+                    counts.some(function (count) { return count < minOptions || count > maxOptions; })
+                );
+                var buttonEntryInvalid = !selectMode &&
+                    (draft.action.entries.length < 1 || draft.action.entries.length > 25);
+                if (!draft.products.length || menuCountInvalid || buttonEntryInvalid) {
                     clearPreviewOutput();
+                    var menuDetails = counts.map(function (count, index) {
+                        return 'Menu ' + (index + 1) + ': ' + count;
+                    }).join('; ');
                     var incomplete = !draft.products.length
                         ? 'Add root products to Region A and configure an action before previewing.'
-                        : (optionSelectMode
-                            ? 'Add at least 2 direct options of the selected root before previewing.'
-                            : (productSelectMode
-                                ? 'Add at least 2 rostered root products as Product Select choices before previewing.'
-                                : 'Add at least one rostered product as a button before previewing.'));
+                        : (menuCountInvalid
+                            ? 'Every Select Menu needs ' + minOptions + '–' + maxOptions +
+                                ' choices, with no more than ' + selectMenuLimit() +
+                                ' menus. ' + menuDetails + '.'
+                            : (optionSelectMode
+                                ? 'Add at least ' + minEntries + ' direct option of the selected root before previewing.'
+                                : (productSelectMode
+                                    ? 'Add at least ' + minEntries + ' rostered root product as a Product Select choice before previewing.'
+                                    : 'Add at least one rostered product as a button before previewing.')));
                     if (actionValidationLine) actionValidationLine.textContent = incomplete;
                     if (previewStatus) previewStatus.textContent = incomplete;
                     return;
@@ -901,19 +1435,31 @@ window.NERO = window.NERO || {};
                 if (actionValidationLine) actionValidationLine.textContent = 'Resolving complete design through the existing Shop pipeline…';
                 if (previewStatus) previewStatus.textContent = 'Loading complete-design preview…';
                 clearPreviewOutput();
+                var configuredMenus = hasMenuLayout();
                 var action = {
                     kind: draft.action.kind,
                     entries: draft.action.entries.map(function (entry) {
                         var built = { product_id: entry.product_id, label: entry.label || '', emoji: entry.emoji || '' };
                         if (selectMode) built.description = entry.description || '';
+                        if (configuredMenus) built.menu_index = actionMenuIndex(entry);
                         return built;
                     }),
                 };
-                if (selectMode) action.placeholder = draft.action.placeholder || '';
+                if (configuredMenus) {
+                    action.menus = draft.action.menus.map(function (menu) {
+                        return { placeholder: String(menu && menu.placeholder || '') };
+                    });
+                } else if (selectMode) {
+                    action.placeholder = draft.action.placeholder || '';
+                }
                 requestJSON(PREVIEW_URL, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
+                        // Saved Designs get stable component IDs in both Preview
+                        // and publication. Unsaved drafts use the same zero
+                        // context as the server's existing preview default.
+                        id: currentDesignId == null ? 0 : currentDesignId,
                         presentation: {
                             mode: draft.presentation.mode,
                             content: draft.presentation.content,
@@ -955,20 +1501,38 @@ window.NERO = window.NERO || {};
             function addActionEntry() {
                 var rawId = actionProductSelect.value;
                 var id = parseInt(rawId, 10);
-                if (!rawId || !isFinite(id) || actionEntryIndex(id) !== -1 || draft.action.entries.length >= 25) return;
+                var menuIndex = isSelectAction()
+                    ? Number(actionMenuTargetSelect && actionMenuTargetSelect.value || actionMenuTargetIndex)
+                    : 0;
+                if (!rawId || !isFinite(id) || actionEntryIndex(id) !== -1) return;
+                if (!isSelectAction() && draft.action.entries.length >= 25) return;
+                if (isSelectAction()) {
+                    var counts = actionMenuCounts();
+                    if (!isFinite(menuIndex) || Math.floor(menuIndex) !== menuIndex ||
+                            menuIndex < 0 || menuIndex >= counts.length ||
+                            counts[menuIndex] >= selectOptionsLimit()) return;
+                }
                 var product = productById(id);
                 if (isProductSelect() && (!isRostered(id) || !product || product.option_of_id !== null)) return;
                 if (isOptionSelect() && (!optionRootId || !isRostered(optionRootId) || !optionFamily.some(function (row) { return row.id === id && Number(row.option_of_id) === optionRootId; }))) return;
                 if (!isSelectAction() && !isRostered(id)) return;
                 var entry = { product_id: id, label: '', emoji: '' };
                 if (isSelectAction()) entry.description = '';
+                if (hasMenuLayout()) entry.menu_index = menuIndex;
                 draft.action.entries.push(entry);
+                var countsAfterAdd = actionMenuCounts();
+                // Keep adding to the menu the user selected. Only advance when
+                // that menu reaches Discord's per-menu limit; otherwise a
+                // valid non-full menu would unexpectedly jump back to Menu 1.
+                actionMenuTargetIndex = countsAfterAdd[menuIndex] < selectOptionsLimit()
+                    ? menuIndex : suggestedActionMenuIndex();
+                if (actionMenuTargetIndex < 0) actionMenuTargetIndex = menuIndex;
                 renderActionEntries();
                 showActionContext(draft.action.entries.length - 1);
                 invalidatePreview();
-                if (actionValidationLine) actionValidationLine.textContent = isOptionSelect()
-                    ? 'Direct option added. Add at least 2 options of this root before validating.'
-                    : (isProductSelect() ? 'Product choice added. Add at least 2 root choices before validating.' : 'Button added. Validate when the mapping is ready.');
+                if (actionValidationLine) actionValidationLine.textContent = isSelectAction()
+                    ? 'Choice added to Select Menu ' + (menuIndex + 1) + '. Each configured menu needs at least ' + selectOptionsMinimum() + ' choice before validating.'
+                    : 'Button added. Validate when the mapping is ready.';
             }
 
             function syncPresentation() {
@@ -1055,7 +1619,13 @@ window.NERO = window.NERO || {};
                 if (button.disabled) return;
                 var id = parseInt(rawId, 10); var product = productById(id);
                 if (!isFinite(id) || isRostered(id) || !isRootProduct(product)) return;
-                draft.products.push(id); renderCatalog(); showProductContext(id); invalidatePreview(); setStatus('Added ' + (product.name || ('product ' + id)) + ' to the root roster.');
+                draft.products.push(id);
+                markAvailableProductAdded(id, button);
+                renderRoster();
+                renderActionEntries();
+                showProductContext(id);
+                invalidatePreview();
+                setStatus('Added ' + (product.name || ('product ' + id)) + ' to the root roster.');
             });
             ctx.on(rosterList, 'click', function (event) {
                 var button = event.target; if (!button || !button.getAttribute) return;
@@ -1066,10 +1636,37 @@ window.NERO = window.NERO || {};
                     return;
                 }
                 if (index < 0) return;
-                if (action === 'remove') draft.products.splice(index, 1);
-                else if (action === 'up' && index > 0) { var before = draft.products[index - 1]; draft.products[index - 1] = draft.products[index]; draft.products[index] = before; }
-                else if (action === 'down' && index < draft.products.length - 1) { var after = draft.products[index + 1]; draft.products[index + 1] = draft.products[index]; draft.products[index] = after; }
-                else return;
+                if (action === 'up' || action === 'down') {
+                    var targetIndex = action === 'up' ? index - 1 : index + 1;
+                    if (targetIndex < 0 || targetIndex >= draft.products.length) return;
+                    var row = null;
+                    for (var rowIndex = 0; rowIndex < rosterList.children.length; rowIndex += 1) {
+                        if (Number(rosterList.children[rowIndex].getAttribute('data-roster-id')) === id) {
+                            row = rosterList.children[rowIndex];
+                            break;
+                        }
+                    }
+                    if (!row) return;
+                    var viewState = captureViewState(button);
+                    var hadFocus = row.contains(activeElement());
+                    var adjacent = draft.products[targetIndex];
+                    draft.products[targetIndex] = draft.products[index];
+                    draft.products[index] = adjacent;
+                    moveListChild(rosterList, row, targetIndex);
+                    refreshRosterOrderDom();
+                    var selectedRootChoice = actionOptionRootSelect && actionOptionRootSelect.value;
+                    var selectedActionProduct = actionProductSelect && actionProductSelect.value;
+                    renderActionEntries(true, true);
+                    if (actionOptionRootSelect && selectedRootChoice !== undefined) actionOptionRootSelect.value = selectedRootChoice;
+                    if (actionProductSelect && selectedActionProduct !== undefined) actionProductSelect.value = selectedActionProduct;
+                    showProductContext(id);
+                    invalidatePreview();
+                    setStatus('Product roster updated.');
+                    restoreViewState(viewState, hadFocus ? preferredRowControl(row, 'data-roster-action', action) : null);
+                    return;
+                }
+                if (action !== 'remove') return;
+                draft.products.splice(index, 1);
                 renderCatalog(); showProductContext(id); invalidatePreview(); setStatus('Product roster updated.');
             });
             renderActionEntries();
@@ -1079,6 +1676,7 @@ window.NERO = window.NERO || {};
                     ? actionKindSelect.value : 'buttons';
                 if (previousKind !== nextKind && (previousKind === 'option_select' || nextKind === 'option_select')) {
                     draft.action.entries = [];
+                    actionMenuTargetIndex = 0;
                     optionFamilySequence += 1;
                     optionFamily = [];
                 }
@@ -1089,8 +1687,8 @@ window.NERO = window.NERO || {};
                 setContextInspector('Purchase action', ['Action kind: ' + nextKind, 'Edit entries in the center workspace.']);
                 invalidatePreview();
                 if (actionValidationLine) actionValidationLine.textContent = isOptionSelect()
-                    ? 'Choose a rostered root, then select at least 2 of its direct options.'
-                    : (isProductSelect() ? 'Product Select requires at least 2 rostered root choices.' : 'Buttons require at least one rostered product.');
+                    ? 'Choose a rostered root, then add at least one of its direct options to every Select Menu.'
+                    : (isProductSelect() ? 'Product Select requires at least one rostered root choice in every Select Menu.' : 'Buttons require at least one rostered product.');
             });
             ctx.on(actionOptionRootSelect, 'change', function () {
                 var rawRootId = actionOptionRootSelect.value;
@@ -1101,18 +1699,46 @@ window.NERO = window.NERO || {};
                 // Entry ids are family-specific. Changing the anchor clears
                 // the old family's options rather than mixing family choices.
                 draft.action.entries = [];
+                actionMenuTargetIndex = 0;
                 optionFamily = [];
                 renderActionEntries();
                 invalidatePreview();
                 loadOptionFamily(optionRootId);
                 if (actionValidationLine && optionRootId === null) actionValidationLine.textContent = 'Choose a rostered root product.';
             });
-            ctx.on(actionPlaceholderInput, 'input', function () {
-                draft.action.placeholder = actionPlaceholderInput.value;
+            ctx.on(actionMenuSettingsList, 'input', function (event) {
+                var input = event.target;
+                if (!input || !input.getAttribute || input.getAttribute('data-menu-field') !== 'placeholder') return;
+                var index = Number(input.getAttribute('data-menu-index'));
+                if (!isSelectAction() || !isFinite(index) || Math.floor(index) !== index || index < 0) return;
+                if (hasMenuLayout()) {
+                    if (!draft.action.menus[index]) return;
+                    draft.action.menus[index].placeholder = input.value;
+                } else if (index === 0) {
+                    draft.action.placeholder = input.value;
+                } else return;
                 invalidatePreview();
-                if (actionValidationLine) actionValidationLine.textContent = isOptionSelect()
-                    ? 'Option Select placeholder changed. Validate to refresh the preview.'
-                    : 'Product Select placeholder changed. Validate to refresh the preview.';
+                if (actionValidationLine) actionValidationLine.textContent =
+                    'Select Menu ' + (index + 1) + ' placeholder changed. Validate to refresh the preview.';
+            });
+            ctx.on(actionMenuSettingsList, 'click', function (event) {
+                var button = event.target;
+                if (!button || !button.getAttribute) return;
+                var operation = button.getAttribute('data-menu-operation');
+                var index = Number(button.getAttribute('data-menu-index'));
+                if (!operation || !isFinite(index) || Math.floor(index) !== index) return;
+                if (operation === 'up') reorderSelectMenu(index, -1, button);
+                else if (operation === 'down') reorderSelectMenu(index, 1, button);
+                else if (operation === 'remove') removeSelectMenu(index);
+            });
+            ctx.on(actionAddMenuButton, 'click', addSelectMenu);
+            ctx.on(actionMenuTargetSelect, 'change', function () {
+                var index = Number(actionMenuTargetSelect.value);
+                var counts = actionMenuCounts();
+                if (!isSelectAction() || !isFinite(index) || Math.floor(index) !== index ||
+                        index < 0 || index >= counts.length || counts[index] >= selectOptionsLimit()) return;
+                actionMenuTargetIndex = index;
+                renderActionEntries();
             });
             ctx.on(actionAddButton, 'click', addActionEntry);
             ctx.on(root.querySelector('#sd-action-validate'), 'click', validateActionDraft);
@@ -1135,6 +1761,27 @@ window.NERO = window.NERO || {};
                         ? 'Product Select configuration changed. Validate to check it with the existing Shop pipeline.'
                         : 'Button configuration changed. Validate to check it with the existing Shop pipeline.');
             });
+            ctx.on(actionEntryList, 'change', function (event) {
+                var select = event.target;
+                if (!select || !select.getAttribute || select.getAttribute('data-action-field') !== 'menu_index' || !hasMenuLayout()) return;
+                var parent = select.parentNode;
+                while (parent && parent !== actionEntryList && !parent.hasAttribute('data-action-entry')) parent = parent.parentNode;
+                if (!parent || parent === actionEntryList) return;
+                var index = parseInt(parent.getAttribute('data-action-entry'), 10);
+                var menuIndex = Number(select.value);
+                var counts = actionMenuCounts();
+                if (!isFinite(index) || !draft.action.entries[index] || !isFinite(menuIndex) ||
+                        Math.floor(menuIndex) !== menuIndex || menuIndex < 0 || menuIndex >= counts.length) return;
+                var previousMenu = actionMenuIndex(draft.action.entries[index]);
+                if (menuIndex !== previousMenu && counts[menuIndex] >= selectOptionsLimit()) return;
+                draft.action.entries[index].menu_index = menuIndex;
+                actionMenuTargetIndex = menuIndex;
+                renderActionEntries();
+                showActionContext(index);
+                invalidatePreview();
+                if (actionValidationLine) actionValidationLine.textContent =
+                    'Choice moved to Select Menu ' + (menuIndex + 1) + '. Validate to refresh the preview.';
+            });
             ctx.on(actionEntryList, 'click', function (event) {
                 var button = event.target;
                 if (!button || !button.getAttribute) return;
@@ -1144,12 +1791,26 @@ window.NERO = window.NERO || {};
                 var operation = button.getAttribute('data-action-operation');
                 var index = parseInt(button.getAttribute('data-action-index'), 10);
                 if (!operation || !isFinite(index) || !draft.action.entries[index]) return;
-                if (operation === 'remove') draft.action.entries.splice(index, 1);
-                else if (operation === 'up' && index > 0) {
-                    var before = draft.action.entries[index - 1]; draft.action.entries[index - 1] = draft.action.entries[index]; draft.action.entries[index] = before;
-                } else if (operation === 'down' && index < draft.action.entries.length - 1) {
-                    var after = draft.action.entries[index + 1]; draft.action.entries[index + 1] = draft.action.entries[index]; draft.action.entries[index] = after;
-                } else return;
+                if (operation === 'up' || operation === 'down') {
+                    var targetIndex = operation === 'up' ? index - 1 : index + 1;
+                    if (targetIndex < 0 || targetIndex >= draft.action.entries.length || !entryNode || entryNode === actionEntryList) return;
+                    var viewState = captureViewState(button);
+                    var hadFocus = entryNode.contains(activeElement());
+                    var adjacent = draft.action.entries[targetIndex];
+                    draft.action.entries[targetIndex] = draft.action.entries[index];
+                    draft.action.entries[index] = adjacent;
+                    moveListChild(actionEntryList, entryNode, targetIndex);
+                    refreshActionEntryOrderDom();
+                    showActionContext(targetIndex);
+                    invalidatePreview();
+                    if (actionValidationLine) actionValidationLine.textContent = isSelectAction()
+                        ? 'Select entry order changed. Validate when the mapping is ready.'
+                        : 'Button order changed. Validate when the mapping is ready.';
+                    restoreViewState(viewState, hadFocus ? preferredRowControl(entryNode, 'data-action-operation', operation) : null);
+                    return;
+                }
+                if (operation !== 'remove') return;
+                draft.action.entries.splice(index, 1);
                 renderActionEntries();
                 if (draft.action.entries[index]) showActionContext(index);
                 else if (draft.action.entries.length) showActionContext(draft.action.entries.length - 1);
@@ -1192,6 +1853,33 @@ window.NERO = window.NERO || {};
                 draft.action = cloneJson(record.design.action);
                 if (!Array.isArray(draft.action.entries)) draft.action.entries = [];
                 if (!draft.action.kind) draft.action.kind = 'buttons';
+                if (Object.prototype.hasOwnProperty.call(draft.action, 'menus')) {
+                    if ((draft.action.kind !== 'product_select' && draft.action.kind !== 'option_select') ||
+                            !Array.isArray(draft.action.menus) || draft.action.menus.length < 1 ||
+                            draft.action.menus.length > selectMenuLimit() ||
+                            !draft.action.menus.every(function (menu) { return menu && typeof menu === 'object' && !Array.isArray(menu); })) {
+                        suppressDirty = false;
+                        setDesignStatus('This saved design has an unsupported Select Menu configuration.', true);
+                        return false;
+                    }
+                    draft.action.menus = draft.action.menus.map(function (menu, index) {
+                        return { placeholder: String(menu.placeholder || ('Select Menu ' + (index + 1) + '…')) };
+                    });
+                    draft.action.entries.forEach(function (entry) {
+                        if (!entry || typeof entry !== 'object') return;
+                        var menuIndex = Number(entry.menu_index);
+                        if (!isFinite(menuIndex) || Math.floor(menuIndex) !== menuIndex ||
+                                menuIndex < 0 || menuIndex >= draft.action.menus.length) menuIndex = 0;
+                        entry.menu_index = menuIndex;
+                    });
+                    actionMenuTargetIndex = suggestedActionMenuIndex();
+                    if (actionMenuTargetIndex < 0) actionMenuTargetIndex = 0;
+                } else {
+                    draft.action.entries.forEach(function (entry) {
+                        if (entry && Object.prototype.hasOwnProperty.call(entry, 'menu_index')) delete entry.menu_index;
+                    });
+                    actionMenuTargetIndex = 0;
+                }
                 draft.presentation = cloneJson(record.design.presentation);
                 modeSelect.value = draft.presentation.mode === 'frame' ? 'frame' : 'per_product';
                 if (designNameInput) designNameInput.value = record.name || '';
@@ -1235,6 +1923,7 @@ window.NERO = window.NERO || {};
                 baselineSnapshot = null;
                 optionRootId = null;
                 optionFamily = [];
+                actionMenuTargetIndex = 0;
                 optionFamilySequence += 1;
                 if (designNameInput) designNameInput.value = '';
                 if (templateSelect) templateSelect.value = '';

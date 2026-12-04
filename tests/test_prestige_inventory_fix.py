@@ -480,18 +480,21 @@ class PrestigeInventoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(wallet.TAB_META[wallet.TAB_COLORS]["emoji"], "<:colorsbuttnonero:1577807407646507038>")
         self.assertEqual(wallet.TAB_META[wallet.TAB_POTIONS]["emoji"], "<:xp_potion:1576417373206872065>")
         self.assertEqual(wallet.TAB_META[wallet.TAB_TITLES]["emoji"], "<:NameTag:1562903247998427156>")
-        self.assertEqual(wallet.TAB_META[wallet.TAB_PRESTIGE]["emoji"], "⭐")
+        prestige_emoji = "<:PRESTIGEVI:1575899124119773355>"
+        self.assertEqual(wallet.TAB_META[wallet.TAB_PRESTIGE]["emoji"], prestige_emoji)
         self.assertEqual(wallet.TAB_META[wallet.TAB_EQUIPPED]["emoji"], "✨")
         self.assertEqual(wallet.TAB_META[wallet.TAB_HISTORY]["emoji"], "📜")
-        # check as_partial_emoji helper works for prestige button
+        # The configured Prestige custom emoji must parse to the same payload
+        # consumed by the runtime button; neighboring tab icons stay unchanged.
         from utils.emoji import as_partial_emoji
         pe=as_partial_emoji("<:Teko_Item:1570928394454040597>")
         self.assertIsNotNone(pe)
         self.assertEqual(pe.id, 1570928394454040597)
-        # prestige tab button uses ⭐ unicode, as_partial_emoji should parse unicode as PartialEmoji with name
-        pe2=as_partial_emoji("⭐")
-        # unicode emoji: PartialEmoji.name == ⭐, id None — should not be None
+        pe2=as_partial_emoji(prestige_emoji)
         self.assertIsNotNone(pe2)
+        self.assertEqual(pe2.id, 1575899124119773355)
+        self.assertEqual(pe2.name, "PRESTIGEVI")
+        self.assertFalse(pe2.animated)
 
     # 16. Prestige flow via Inventory detail
     async def test_16_prestige_flow(self):

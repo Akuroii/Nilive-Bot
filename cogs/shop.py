@@ -9,6 +9,7 @@ from utils.formatters import snapshot_user, now_iso
 from utils.economy_safe import safe_deduct, safe_decrement_stock, InsufficientBalance
 from utils.currency import get_currency_config, for_currency
 from utils.emoji import CHECK_EMOJI
+from utils.discord_limits import COMPONENT_ROWS_MAX
 from utils.timed_ownership import (
     open_purchase, update_purchase, claim_purchase_transition,
     refund_purchase, format_remaining, parse_time, CATEGORY_COLOR,
@@ -2018,7 +2019,12 @@ class Shop(commands.Cog):
             # context_id identifies the Select component; the selected value
             # remains the existing shop_buy_<item_id> purchase handle.
             context_id = custom_id[len(select_prefix):]
-            if not context_id.isascii() or not context_id.isdigit():
+            context_parts = context_id.split("_")
+            if (len(context_parts) not in (1, 2)
+                    or not all(part.isascii() and part.isdigit() for part in context_parts)
+                    or (len(context_parts) == 2 and
+                        (int(context_parts[1]) >= COMPONENT_ROWS_MAX
+                         or context_parts[1] != str(int(context_parts[1]))))):
                 return
 
             values = data.get("values")

@@ -42,6 +42,11 @@ function selectActionProduct(root, id) {
     root.querySelector('#sd-action-add').dispatch('click');
 }
 async function tick() { await new Promise(resolve => setTimeout(resolve, 0)); }
+function selectPlaceholder(root, index) {
+    return root.querySelector('#sd-action-menus').querySelectorAll('input').find(function (input) {
+        return input.getAttribute('data-menu-index') === String(index || 0);
+    });
+}
 
 async function main() {
     const dom = createDom();
@@ -164,7 +169,11 @@ async function main() {
     assert(root.querySelector('#sd-action-product').children.map(option => option.value).join(',') === ',2', 'Product Select choices exclude option rows and remain limited to rostered roots');
     const previewCountBeforeMinimum = calls.filter(call => call.url === '/api/shop-publisher/preview').length;
     root.querySelector('#sd-action-validate').dispatch('click');
-    assert(calls.filter(call => call.url === '/api/shop-publisher/preview').length === previewCountBeforeMinimum && root.querySelector('#sd-action-validation').textContent.includes('at least 2'), 'Product Select enforces its two-entry minimum before preview');
+    await tick();
+    const oneChoiceCall = calls.filter(call => call.url === '/api/shop-publisher/preview').slice(-1)[0];
+    assert(calls.filter(call => call.url === '/api/shop-publisher/preview').length === previewCountBeforeMinimum + 1 &&
+        oneChoiceCall.body.action.entries.length === 1,
+        'a Product Select with Discord’s minimum one option reaches the preview pipeline');
     selectActionProduct(root, 2);
     const productSelectEntries = root.querySelector('#sd-action-entries');
     const selectedEntry = productSelectEntries.querySelectorAll('[data-action-entry]').find(entry => entry.getAttribute('data-action-product-id') === '2');
@@ -175,8 +184,8 @@ async function main() {
     selectLabel.value = 'Choose {{product.name}}'; productSelectEntries.dispatch('input', { target: selectLabel });
     description.value = 'Select the {{product.name}}'; productSelectEntries.dispatch('input', { target: description });
     emoji.value = '🗡️'; productSelectEntries.dispatch('input', { target: emoji });
-    const placeholder = root.querySelector('#sd-action-placeholder');
-    placeholder.value = 'Pick one'; placeholder.dispatch('input');
+    const placeholder = selectPlaceholder(root, 0);
+    placeholder.value = 'Pick one'; root.querySelector('#sd-action-menus').dispatch('input', { target: placeholder });
     root.querySelector('#sd-action-validate').dispatch('click');
     await tick();
     const selectCall = calls.filter(call => call.url === '/api/shop-publisher/preview').slice(-1)[0];
@@ -198,7 +207,9 @@ async function main() {
     assert(root.querySelector('#sd-action-product').children.map(option => option.value).join(',') === ',8,10', 'only direct options of the selected family are offered; root, other-family option, and chained option are excluded');
     const noOptionPreviewCount = calls.filter(call => call.url === '/api/shop-publisher/preview').length;
     root.querySelector('#sd-action-validate').dispatch('click');
-    assert(calls.filter(call => call.url === '/api/shop-publisher/preview').length === noOptionPreviewCount && root.querySelector('#sd-action-validation').textContent.includes('at least 2 direct options'), 'Option Select enforces its minimum before Preview');
+    assert(calls.filter(call => call.url === '/api/shop-publisher/preview').length === noOptionPreviewCount &&
+        root.querySelector('#sd-action-validation').textContent.includes('Menu 1: 0'),
+        'Option Select requires at least one choice in each configured menu');
     root.querySelector('#sd-action-product').value = '8'; root.querySelector('#sd-action-add').dispatch('click');
     root.querySelector('#sd-action-product').value = '10'; root.querySelector('#sd-action-add').dispatch('click');
     const optionEntries = root.querySelector('#sd-action-entries');
@@ -211,7 +222,8 @@ async function main() {
     optionLabel.value = 'Thirty days'; optionEntries.dispatch('input', { target: optionLabel });
     optionDescription.value = 'A month'; optionEntries.dispatch('input', { target: optionDescription });
     optionEmoji.value = '📅'; optionEntries.dispatch('input', { target: optionEmoji });
-    placeholder.value = 'Choose duration'; placeholder.dispatch('input');
+    const optionPlaceholder = selectPlaceholder(root, 0);
+    optionPlaceholder.value = 'Choose duration'; root.querySelector('#sd-action-menus').dispatch('input', { target: optionPlaceholder });
     root.querySelector('#sd-action-validate').dispatch('click');
     await tick();
     const optionCall = calls.filter(call => call.url === '/api/shop-publisher/preview').slice(-1)[0];

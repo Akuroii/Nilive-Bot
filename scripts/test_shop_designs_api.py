@@ -181,6 +181,144 @@ class ShopDesignsApiTests(unittest.TestCase):
         self.assertEqual(loaded["design"]["action"], expected_action)
         self.assertEqual(set(record["design"]), {"presentation", "products", "action"})
 
+    def test_three_product_select_menus_round_trip_without_commerce_snapshots(self):
+        color_ids = [seed_product(f"Color {index:02d}", "color", index * 100)
+                     for index in range(1, 21)]
+        draft = draft_for(color_ids[0], products=color_ids)
+        draft["action"] = {
+            "kind": "product_select",
+            "menus": [{"placeholder": "Choose first colors"},
+                      {"placeholder": "Choose middle colors"},
+                      {"placeholder": "Choose final colors"}],
+            "entries": [
+                {"product_id": product_id,
+                 "menu_index": 0 if index < 6 else (1 if index < 13 else 2),
+                 "label": f"Color {index + 1:02d}", "description": f"Price {index + 1}",
+                 "emoji": "🎨", "custom_id": "discard", "price": 999999}
+                for index, product_id in enumerate(color_ids)
+            ],
+        }
+        response = self.post({"name": "Color menus", "design": draft})
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        expected_action = {
+            "kind": "product_select",
+            "menus": [{"placeholder": "Choose first colors"},
+                      {"placeholder": "Choose middle colors"},
+                      {"placeholder": "Choose final colors"}],
+            "entries": [
+                {"product_id": product_id,
+                 "menu_index": 0 if index < 6 else (1 if index < 13 else 2),
+                 "label": f"Color {index + 1:02d}", "description": f"Price {index + 1}",
+                 "emoji": "🎨"}
+                for index, product_id in enumerate(color_ids)
+            ],
+        }
+        saved = response.get_json()["design"]["design"]["action"]
+        self.assertEqual(saved, expected_action)
+        loaded = self.get().get_json()["designs"][0]["design"]["action"]
+        self.assertEqual(loaded, expected_action)
+        self.assertEqual(rows("SELECT id,name,price,type FROM shop_items WHERE id IN (" +
+                             ",".join("?" for _ in color_ids) + ") ORDER BY id", color_ids),
+                         [(product_id, f"Color {index:02d}", index * 100, "color")
+                          for index, product_id in enumerate(color_ids, 1)])
+
+    def test_five_select_menus_accept_25_choices_each_and_round_trip_config_only(self):
+        product_ids = [seed_product(f"Color {index:03d}", "color", index * 10)
+                       for index in range(1, 126)]
+        draft = {
+            "presentation": {"mode": "frame", "content": "Choose an item", "embeds": []},
+            "products": product_ids,
+            "action": {
+                "kind": "product_select",
+                "menus": [{"placeholder": f"Menu {index + 1}"} for index in range(5)],
+                "entries": [
+                    {"product_id": product_id, "menu_index": (index // 25),
+                     "label": f"Color {index + 1:03d}",
+                     "custom_id": "must-not-persist", "price": 999999}
+                    for index, product_id in enumerate(product_ids)
+                ],
+            },
+        }
+        response = self.post({"name": "Five full menus", "design": draft})
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        saved = response.get_json()["design"]["design"]["action"]
+        self.assertEqual(len(saved["menus"]), 5)
+        self.assertEqual(len(saved["entries"]), 125)
+        self.assertEqual([sum(entry["menu_index"] == menu_index
+                              for entry in saved["entries"])
+                          for menu_index in range(5)], [25] * 5)
+        self.assertNotIn("custom_id", saved["entries"][0])
+        self.assertNotIn("price", saved["entries"][0])
+        self.assertEqual(self.get().get_json()["designs"][0]["design"]["action"], saved,
+                         "the saved-design read restores every one of the 125 choices")
+
+    def test_two_select_menus_reject_missing_or_out_of_range_menu_indexes(self):
+        color_ids = [seed_product(f"Color {index:02d}", "color", 1)
+                     for index in range(1, 5)]
+        draft = draft_for(color_ids[0], products=color_ids)
+        draft["action"] = {
+            "kind": "product_select",
+            "menus": [{"placeholder": "Menu 1"}, {"placeholder": "Menu 2"}],
+            "entries": [{"product_id": product_id, "menu_index": 0 if index < 2 else 2}
+                        for index, product_id in enumerate(color_ids)],
+        }
+        response = self.post({"name": "Bad color menus", "design": draft})
+        self.assertEqual(response.status_code, 400)
+        codes = {problem["code"] for problem in response.get_json()["problems"]}
+        self.assertIn("invalid_menu_index", codes)
+        self.assertIn("action_menu_entry_count", codes)
+        self.assertEqual(rows("SELECT COUNT(*) FROM shop_designs"), [(0,)])
+
+    def test_select_menu_counts_follow_discord_limits_not_a_design_template(self):
+        color_ids = [seed_product(f"Color {index:02d}", "color", index * 100)
+                     for index in range(1, 21)]
+        base = draft_for(color_ids[0], products=color_ids)
+        base["action"] = {
+            "kind": "product_select",
+            "menus": [{"placeholder": "First group"}, {"placeholder": "Second group"}],
+            "entries": [
+                {"product_id": product_id, "menu_index": 0 if index < 9 else 1}
+                for index, product_id in enumerate(color_ids)
+            ],
+        }
+        uneven = self.post({"name": "Uneven color menus", "design": base})
+        self.assertEqual(uneven.status_code, 200, uneven.get_data(as_text=True))
+        self.assertEqual(uneven.get_json()["design"]["design"]["action"]["menus"],
+                         base["action"]["menus"])
+        self.assertEqual(uneven.get_json()["design"]["design"]["action"]["entries"],
+                         base["action"]["entries"])
+
+        one_per_menu = draft_for(color_ids[0], products=color_ids)
+        one_per_menu["action"] = {
+            "kind": "product_select",
+            "menus": [{"placeholder": "Only one"}, {"placeholder": "Also one"}],
+            "entries": [{"product_id": color_ids[0], "menu_index": 0},
+                        {"product_id": color_ids[1], "menu_index": 1}],
+        }
+        self.assertEqual(self.post({"name": "One choice each", "design": one_per_menu}).status_code, 200,
+                         "Discord permits a Select with one option")
+
+        empty_menu = json.loads(json.dumps(one_per_menu))
+        empty_menu["action"]["entries"].pop()
+        response = self.post({"name": "Empty menu", "design": empty_menu})
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("action_menu_entry_count",
+                      [problem["code"] for problem in response.get_json()["problems"]])
+
+        six_menus = draft_for(color_ids[0], products=color_ids[:6])
+        six_menus["action"] = {
+            "kind": "product_select",
+            "menus": [{"placeholder": f"Menu {index + 1}"} for index in range(6)],
+            "entries": [{"product_id": product_id, "menu_index": index}
+                        for index, product_id in enumerate(color_ids[:6])],
+        }
+        response = self.post({"name": "Too many menus", "design": six_menus})
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("action_menu_count",
+                      [problem["code"] for problem in response.get_json()["problems"]])
+        self.assertEqual(rows("SELECT COUNT(*) FROM shop_designs"), [(2,)],
+                         "only the two valid menu designs are persisted")
+
     def test_option_select_action_round_trips_direct_options_only(self):
         root = seed_product("Health Potion", "potion", 100)
         option7 = seed_product("7 Days", "potion", 25)
