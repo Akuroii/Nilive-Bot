@@ -127,7 +127,7 @@ def _is_prestige_entry(it: dict) -> bool:
 # `singular` -- used in the select placeholder.
 TAB_META = {
     TAB_ITEMS:    {"label": "Items",    "smallcaps": "ɪᴛᴇᴍꜱ",   "singular": "item",  "emoji": "<:Teko_Item:1570928394454040597>"},
-    TAB_COLORS:   {"label": "Colors",   "smallcaps": "ᴄᴏʟᴏʀꜱ",  "singular": "color", "emoji": "<:colorsbuttnonero:1576417106386485358>"},
+    TAB_COLORS:   {"label": "Colors",   "smallcaps": "ᴄᴏʟᴏʀꜱ",  "singular": "color", "emoji": "<:colorsbuttnonero:1577807407646507038>"},
     TAB_POTIONS:  {"label": "Potions",  "smallcaps": "ᴘᴏᴛɪᴏɴꜱ", "singular": "potion", "emoji": "<:xp_potion:1576417373206872065>"},
     TAB_TITLES:   {"label": "Titles",   "smallcaps": "ᴛɪᴛʟᴇꜱ",  "singular": "title", "emoji": "<:NameTag:1562903247998427156>"},
     TAB_PRESTIGE: {"label": "Prestige", "smallcaps": "ᴘʀᴇꜱᴛɪɢᴇ", "singular": "prestige", "emoji": "⭐"},
@@ -877,6 +877,25 @@ async def open_streak_panel(interaction: discord.Interaction,
 # unprepared icon is an ordinary state (legacy custom emoji, then the
 # rarity glyph). A raw http(s) URL is never emitted as inline content.
 
+def _inventory_author_icon(user) -> str:
+    """The invoking member's avatar, or the configured Author Icon URL.
+
+    The panel's author line names the member whose Inventory it is, so their
+    own avatar belongs there. `INVENTORY_AUTHOR_ICON` stays the configured
+    fallback and is unchanged: it is used whenever the member has no usable
+    avatar URL (a DM context, a partial user, a webhook author), so the panel
+    never loses its author image. `display_avatar` is preferred because it is
+    never None in discord.py and already resolves guild/preset avatars; the
+    plain `avatar`/`default_avatar` properties are tried next.
+    """
+    for attr in ("display_avatar", "avatar", "default_avatar"):
+        candidate = getattr(user, attr, None)
+        url = getattr(candidate, "url", None)
+        if isinstance(url, str) and url.startswith(("http://", "https://")):
+            return url
+    return INVENTORY_AUTHOR_ICON
+
+
 def _brand_inventory(embed: discord.Embed, interaction, tab: str,
                      footer: str | None = None) -> None:
     """Author line + branded footer, exactly as agreed.
@@ -894,7 +913,7 @@ def _brand_inventory(embed: discord.Embed, interaction, tab: str,
     username = getattr(user, "name", None) or getattr(user, "display_name", None) or "Inventory"
     embed.color = INVENTORY_COLOR
     embed.set_author(name=f"{bot_name}: {TAB_AUTHOR_WORD[tab]} {username}"[:256],
-                     icon_url=INVENTORY_AUTHOR_ICON)
+                     icon_url=_inventory_author_icon(user))
     text = f"{INVENTORY_FOOTER_TEXT} · {footer}" if footer else INVENTORY_FOOTER_TEXT
     embed.set_footer(text=text[:2048], icon_url=INVENTORY_FOOTER_ICON)
 
@@ -1484,6 +1503,123 @@ def _equipped_slots(decorated_all, equipped, equipped_title_name):
     return {"role": role_slot, "title": title_slot}
 
 
+def _is_emoji_rejection(exc: BaseException) -> bool:
+    """True when Discord refused the payload solely over a custom emoji.
+
+    A malformed token never reaches Discord (`as_partial_emoji` drops it), but
+    a *well-formed* token for a deleted or unreachable emoji does. Discord
+    answers `Invalid emoji` / code 10014, and the whole panel is rejected with
+    it — so this is the only signal available for that case.
+    """
+    if getattr(exc, "code", None) == 10014:
+        return True
+    text = f"{exc}".lower()
+    return "invalid emoji" in text or "10014" in text
+
+
+def _strip_select_options(view, only=None) -> bool:
+    """Remove custom emoji from every `SelectOption`; True if any went.
+
+    A select keeps its options as plain data, so `child.emoji` is only the
+    placeholder glyph — stripping `view.children` left a deleted emoji sitting
+    inside the option list and the retry failed for exactly the same reason,
+    with the same `Invalid emoji` (10014).
+
+    Only id-bearing glyphs are removed: a unicode emoji such as "⭐" cannot be
+    deleted from the application and always renders, so flattening it would be
+    destroying valid content.
+    """
+    removed = False
+    for child in view.children:
+        if only is not None and not isinstance(child, only):
+            continue
+        options = getattr(child, "options", None)
+        if not isinstance(options, (list, tuple)):
+            continue
+        for option in options:
+            if getattr(getattr(option, "emoji", None), "id", None) is None:
+                continue
+            try:
+                # SelectOption is a dataclass; mutate the public field only so
+                # label, value and callback identity are all preserved.
+                option.emoji = None
+            except Exception:
+                continue
+            removed = True
+    return removed
+
+
+def _strip_view_emoji(view, only=None) -> bool:
+    """Remove custom emoji from a view so it can render; True if any went.
+
+    Only *custom* (id-bearing) glyphs are removed. A unicode emoji cannot be
+    "deleted from the app" and always renders, so it is left alone — the point
+    of the fallback is to remove what Discord actually refused, not to flatten
+    the panel into plain text.
+
+    Select options are handled by :func:`_strip_select_options`; this function
+    covers the components' own `emoji` attribute (buttons, and a select's
+    placeholder icon).
+    """
+    def _is_custom(glyph) -> bool:
+        return getattr(glyph, "id", None) is not None
+
+    removed = False
+    for child in view.children:
+        if only is not None and not isinstance(child, only):
+            continue
+        glyph = getattr(child, "emoji", None)
+        if glyph is not None and _is_custom(glyph):
+            child.emoji = None
+            removed = True
+    return removed
+
+
+async def _send_inventory_payload(interaction: discord.Interaction, *,
+                                  embed, view, first: bool):
+    """Send or edit an Inventory panel, degrading rather than failing.
+
+    Discord only validates a custom emoji when the payload is rendered, so an
+    emoji that has been deleted (or is no longer reachable by the bot) can
+    reject a perfectly good panel. The decorated payload is always attempted
+    first, then the same panel is retried with tab glyphs removed, then with
+    every custom glyph removed. Labels, layout, page state and callbacks are
+    untouched throughout; only decoration is lost, and only after Discord has
+    actually refused it.
+    """
+    async def _attempt() -> None:
+        if first:
+            await interaction.response.send_message(
+                embed=embed, view=view, ephemeral=True)
+        else:
+            await interaction.response.edit_message(embed=embed, view=view)
+
+    try:
+        await _attempt()
+        return
+    except Exception as exc:
+        if not _is_emoji_rejection(exc):
+            raise
+        refusal = exc
+    # Stage 1 — the panel's own chrome: tab glyphs and the icon inside every
+    # SelectOption. Both are bot-supplied decoration, and both are the usual
+    # suspects, so they go first and the item/currency icons survive.
+    stripped = _strip_view_emoji(view, only=InventoryTabButton)
+    stripped = _strip_select_options(view) or stripped
+    if not stripped:
+        raise refusal
+    try:
+        await _attempt()
+        return
+    except Exception as exc:
+        if not _is_emoji_rejection(exc):
+            raise
+    # Stage 2 — every custom glyph left on a component.
+    if not _strip_view_emoji(view):
+        raise refusal
+    await _attempt()
+
+
 async def open_inventory_panel(interaction: discord.Interaction,
                                guild_id: int, user_id: int, tab: str,
                                *, first: bool = False, page: int = 0):
@@ -1502,11 +1638,11 @@ async def open_inventory_panel(interaction: discord.Interaction,
         embed = build_history_embed(events, started)
         _brand_inventory(embed, interaction, tab)
         view = InventoryView(guild_id, user_id, tab, [], None, None, page, pages)
+        await _send_inventory_payload(interaction, embed=embed, view=view,
+                                      first=first)
         if first:
-            await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
             view.message = await interaction.original_response()
         else:
-            await interaction.response.edit_message(embed=embed, view=view)
             view.message = interaction.message
         return
     await cleanup_unowned_title(guild_id, user_id)
@@ -1558,11 +1694,11 @@ async def open_inventory_panel(interaction: discord.Interaction,
                                   active_effects=active_effects,
                                   pending_rewards=pending_rewards)
     _brand_inventory(embed, interaction, tab)
+    await _send_inventory_payload(interaction, embed=embed, view=view,
+                                  first=first)
     if first:
-        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
         view.message = await interaction.original_response()
     else:
-        await interaction.response.edit_message(embed=embed, view=view)
         view.message = interaction.message
 
 

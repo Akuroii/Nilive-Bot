@@ -47,6 +47,30 @@ class EmbedTests(unittest.TestCase):
         self.assertEqual(buttons[wallet.TAB_HISTORY].label, "ʜɪꜱᴛᴏʀʏ")
         view.stop()
 
+    def test_colors_button_uses_the_exact_required_emoji(self):
+        """The COLORS glyph is an exact token, not "an emoji that parses".
+
+        A wrong-but-valid snowflake produces a working button with the wrong
+        picture, so the assertion pinned at the dict level alone would still
+        pass if someone reused a neighbouring ID. This checks the string the
+        payload actually carries, and the id discord.py will render.
+        """
+        required = "<:colorsbuttnonero:1577807407646507038>"
+        self.assertEqual(wallet.TAB_META[wallet.TAB_COLORS]["emoji"], required)
+        view = wallet.InventoryView(1, 2, wallet.TAB_ITEMS, [], None, None, 0, 1)
+        colors = next(x for x in view.children
+                      if isinstance(x, wallet.InventoryTabButton)
+                      and x.tab == wallet.TAB_COLORS)
+        self.assertEqual(str(colors.emoji), required)
+        self.assertEqual(colors.emoji.id, 1577807407646507038)
+        self.assertEqual(colors.emoji.name, "colorsbuttnonero")
+        self.assertFalse(colors.emoji.animated)
+        # The neighbouring tab glyphs must not have been disturbed.
+        self.assertEqual(
+            wallet.TAB_META[wallet.TAB_ITEMS]["emoji"],
+            "<:Teko_Item:1570928394454040597>")
+        view.stop()
+
     def test_brand_author_uses_the_agreed_author_word(self):
         interaction = SimpleNamespace(
             client=SimpleNamespace(user=SimpleNamespace(name="Nero")),
@@ -55,7 +79,11 @@ class EmbedTests(unittest.TestCase):
         embed = discord.Embed()
         wallet._brand_inventory(embed, interaction, wallet.TAB_TITLES)
         self.assertEqual(embed.author.name, "Nero: \U0001d413\U0001d408\U0001d413\U0001d40b\U0001d404\U0001d412 Shadow")
-        self.assertEqual(embed.author.icon_url, wallet.INVENTORY_AUTHOR_ICON)
+        # The author line names the member, so it carries THEIR avatar. The
+        # configured INVENTORY_AUTHOR_ICON is only the fallback (next test).
+        self.assertEqual(
+            embed.author.icon_url, wallet.INVENTORY_AUTHOR_ICON,
+            "a member with no avatar URL must fall back to the configured icon")
         self.assertEqual(embed.color.value, wallet.INVENTORY_COLOR)
         # The footer is the branded line, exactly — never a page counter.
         self.assertEqual(embed.footer.text, wallet.INVENTORY_FOOTER_TEXT)
@@ -74,6 +102,182 @@ class EmbedTests(unittest.TestCase):
         self.assertNotIn("✦ Shadow ✦", embed.author.name)
         # bot side likewise: account name first
         self.assertTrue(embed.author.name.startswith("Nero:"), embed.author.name)
+
+    def test_brand_author_shows_the_invoking_members_avatar(self):
+        """The Designer preview must show the caller's own avatar."""
+        avatar = "https://cdn.discordapp.com/avatars/42/abc123.png"
+        interaction = SimpleNamespace(
+            client=SimpleNamespace(user=SimpleNamespace(name="Nero")),
+            user=SimpleNamespace(name="Shadow", display_name="Shadow",
+                                display_avatar=SimpleNamespace(url=avatar)),
+            guild_id=1)
+        embed = discord.Embed()
+        wallet._brand_inventory(embed, interaction, wallet.TAB_TITLES)
+        self.assertEqual(embed.author.icon_url, avatar)
+        # The configured setting itself is untouched.
+        self.assertNotEqual(wallet.INVENTORY_AUTHOR_ICON, avatar)
+
+    def test_brand_author_falls_back_when_the_member_has_no_avatar(self):
+        interaction = SimpleNamespace(
+            client=SimpleNamespace(user=SimpleNamespace(name="Nero")),
+            user=SimpleNamespace(name="Shadow", display_name="Shadow",
+                                display_avatar=None),
+            guild_id=1)
+        embed = discord.Embed()
+        wallet._brand_inventory(embed, interaction, wallet.TAB_TITLES)
+        self.assertEqual(embed.author.icon_url, wallet.INVENTORY_AUTHOR_ICON)
+
+    def test_brand_author_never_emits_a_non_http_avatar_url(self):
+        interaction = SimpleNamespace(
+            client=SimpleNamespace(user=SimpleNamespace(name="Nero")),
+            user=SimpleNamespace(name="Shadow", display_name="Shadow",
+                                display_avatar=SimpleNamespace(url="")),
+            guild_id=1)
+        embed = discord.Embed()
+        wallet._brand_inventory(embed, interaction, wallet.TAB_TITLES)
+        self.assertEqual(embed.author.icon_url, wallet.INVENTORY_AUTHOR_ICON)
+
+    def test_deleted_custom_emoji_on_a_select_option_degrades(self):
+        """A select keeps its options as plain data.
+
+        Stripping only `view.children` left a deleted emoji sitting inside the
+        option list, so the retry was rejected for exactly the same reason.
+        """
+        import asyncio as _asyncio
+
+        refusal = discord.HTTPException(
+            type("R", (), {"status": 400, "reason": "Bad Request"})(),
+            {"code": 10014, "message": "Invalid emoji"})
+        dead = "<:dead:1576417106386485358>"
+
+        class _Response:
+            def __init__(self):
+                self.attempts = 0
+                self.payload = None
+
+            async def send_message(self, **kwargs):
+                self.attempts += 1
+                if self.attempts == 1:
+                    raise refusal
+                self.payload = kwargs
+
+        def _entry():
+            return {"item_name": "Dead", "entry_key": "k1", "app_emoji": dead,
+                    "rarity": "common", "item_type": "custom",
+                    "quantity": 1, "metadata": {}}
+
+        async def _run():
+            response = _Response()
+            view = wallet.InventoryView(1, 42, wallet.TAB_ITEMS, [],
+                                        None, None, 0, 1)
+            select = wallet.InventoryItemSelect(
+                1, 42, wallet.TAB_ITEMS, [_entry()], None, None, 0)
+            view.add_item(select)
+            labels = [o.label for o in list(select.options)]
+            values = [o.value for o in list(select.options)]
+            await wallet._send_inventory_payload(
+                SimpleNamespace(response=response),
+                embed=discord.Embed(), view=view, first=True)
+            return response, select, labels, values
+
+        response, select, labels, values = _asyncio.run(_run())
+        self.assertEqual(response.attempts, 2)
+        self.assertIsNotNone(response.payload, "the panel was never delivered")
+        options = list(select.options)
+        self.assertTrue(options)
+        self.assertTrue(all(o.emoji is None for o in options),
+                        "the dead select-option emoji survived the retry")
+        self.assertEqual([o.label for o in options], labels,
+                         "labels were not preserved")
+        self.assertEqual([o.value for o in options], values,
+                         "values (and therefore callbacks) were not preserved")
+        self.assertTrue(callable(select.callback))
+
+    def test_unicode_emoji_is_not_stripped(self):
+        """The fallback removes what Discord refused, not valid decoration."""
+        view = wallet.InventoryView(1, 42, wallet.TAB_ITEMS, [],
+                                    None, None, 0, 1)
+        star = next(c for c in view.children
+                    if isinstance(c, wallet.InventoryTabButton)
+                    and c.tab == wallet.TAB_PRESTIGE)
+        self.assertEqual(str(star.emoji), "⭐")
+        wallet._strip_view_emoji(view)
+        self.assertEqual(str(star.emoji), "⭐",
+                         "a unicode emoji was destroyed by the fallback")
+
+    def test_deleted_custom_emoji_does_not_break_the_panel(self):
+        """Discord rejects a well-formed token for a deleted emoji (10014).
+
+        The panel must survive by dropping decoration, never by failing.
+        """
+        import asyncio as _asyncio
+
+        refusal = discord.HTTPException(
+            type("R", (), {"status": 400, "reason": "Bad Request"})(),
+            {"code": 10014, "message": "Invalid emoji"})
+
+        class _Response:
+            def __init__(self):
+                self.attempts = 0
+                self.payload = None
+
+            async def send_message(self, **kwargs):
+                self.attempts += 1
+                if self.attempts == 1:
+                    raise refusal
+                self.payload = kwargs
+
+        async def _run():
+            response = _Response()
+            view = wallet.InventoryView(1, 42, wallet.TAB_ITEMS, [],
+                                        None, None, 0, 1)
+            await wallet._send_inventory_payload(
+                SimpleNamespace(response=response),
+                embed=discord.Embed(), view=view, first=True)
+            return response, view
+
+        response, view = _asyncio.run(_run())
+        self.assertEqual(response.attempts, 2)
+        self.assertIsNotNone(response.payload)
+        tabs = [c for c in view.children
+                if isinstance(c, wallet.InventoryTabButton)]
+        self.assertTrue(tabs)
+        # Custom (id-bearing) glyphs are the only thing Discord can refuse, so
+        # they are what gets dropped. A unicode glyph such as "⭐" always
+        # renders and is deliberately left alone — see
+        # test_unicode_emoji_is_not_stripped.
+        self.assertTrue(
+            all(getattr(c.emoji, "id", None) is None for c in tabs),
+            "an unusable custom glyph survived the retry")
+        self.assertTrue(any(str(c.emoji) in ("⭐", "✨", "📜") for c in tabs),
+                        "valid unicode decoration was destroyed too")
+        self.assertTrue(all(c.label for c in tabs), "labels survive")
+
+    def test_panel_does_not_swallow_unrelated_discord_errors(self):
+        """Only an emoji rejection may be retried; anything else propagates."""
+        import asyncio as _asyncio
+
+        failure = discord.HTTPException(
+            type("R", (), {"status": 403, "reason": "Forbidden"})(),
+            {"code": 50013, "message": "Missing Permissions"})
+
+        class _Response:
+            attempts = 0
+
+            async def send_message(self, **kwargs):
+                _Response.attempts += 1
+                raise failure
+
+        async def _run():
+            view = wallet.InventoryView(1, 42, wallet.TAB_ITEMS, [],
+                                        None, None, 0, 1)
+            await wallet._send_inventory_payload(
+                SimpleNamespace(response=_Response()),
+                embed=discord.Embed(), view=view, first=True)
+
+        with self.assertRaises(discord.HTTPException):
+            _asyncio.run(_run())
+        self.assertEqual(_Response.attempts, 1, "no blind retry on permissions")
 
     def test_list_names_are_capped_at_48_chars_with_an_ellipsis(self):
         long_name = "A" * 80

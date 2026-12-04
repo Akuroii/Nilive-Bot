@@ -592,22 +592,25 @@ async def _process_purchase(interaction: discord.Interaction,
                 (guild_id, user_id))).fetchone()
         balance = int(row[0]) if row and row[0] else 0
         roman = tier_label(int(prestige_tier))
+        coin = f"{cc['emoji']} **{cc['name']}**"
+        dia = f"{cur['diamonds']['emoji']} {cur['diamonds']['name']}"
         warning = discord.Embed(
             title=f"<a:warning:1576409585596760177> Confirm Prestige {roman} — تأكيد برستيج {roman}",
             description=(
-                f"**EN:** Buying **Prestige {roman}** will reset your {cc['emoji']} **{cc['name']}** to **0**.\n"
-                f"You currently have **{balance:,}** {cc['emoji']} **{cc['name']}**.\n\n"
-                f"**AR:** سيؤدي شراء **برستيج {roman}** إلى تصفير {cc['emoji']} **{cc['name']}** الخاص بك إلى **0**.\n"
-                f"رصيدك الحالي **{balance:,}** {cc['emoji']} **{cc['name']}**."),
+                f"**EN:** This purchase will reset your {coin} to **0**.\n"
+                f"Balance: **{balance:,}**\n\n"
+                f"**AR:** سيؤدي شراء **برستيج {roman}** إلى تصفير {coin} إلى **0**.\n"
+                f"رصيدك: **{balance:,}**."),
             color=0xE67E22)
         warning.add_field(
             name="Not affected | غير المتأثر",
             value=(
-                f"EN: Your level, XP, {cur['diamonds']['emoji']} {cur['diamonds']['name']}, Streak and daily claims stay as they are.\n"
-                f"AR: المستوى، نقاط الخبرة، {cur['diamonds']['emoji']} {cur['diamonds']['name']}، التتابع والمطالبات اليومية تبقى كما هي."
-            ),
+                f"EN: Level, XP, {dia}, Streak and daily claims are unchanged.\n"
+                f"AR: المستوى، نقاط الخبرة، {dia}، التتابع والمطالبات اليومية تبقى كما هي."),
             inline=False)
-        warning.set_footer(text="This cannot be undone. Confirm within 60 seconds. | لا يمكن التراجع عن هذا. أكد خلال 60 ثانية.")
+        warning.set_footer(
+            text="Cannot be undone · Confirm within 60 seconds | "
+                 "لا يمكن التراجع · أكد خلال 60 ثانية")
         view = PrestigeConfirmView(user_id, guild_id, iid, name, int(prestige_tier), price)
         await interaction.response.send_message(
             embed=warning, ephemeral=True, view=view)

@@ -77,16 +77,50 @@ def member(booster=False, user=USER):
 
 
 def bot_for(person, guild=GUILD):
-    server = SimpleNamespace(id=guild, owner_id=99, get_role=lambda _id: None,
-                             get_member=lambda uid: person if uid == person.id else None)
+    # `fetch_member` mirrors a live Discord fetch for the same person by
+    # default (the member is still present). Production code that requires an
+    # authoritative, just-fetched member — Booster-gated Prestige VI activation
+    # above all — therefore exercises the same path it does against the real
+    # gateway. A test for a removed or stale member replaces
+    # `server.fetch_member` with its own AsyncMock/raiser; it never relies on
+    # the production code falling back to the cache.
+    async def _fetch_member(uid, _person=person):
+        if uid == _person.id:
+            return _person
+        raise LookupError(f"member {uid} not found")
+
+    server = SimpleNamespace(
+        id=guild, owner_id=99, get_role=lambda _id: None,
+        get_member=lambda uid: person if uid == person.id else None,
+        fetch_member=AsyncMock(side_effect=_fetch_member),
+        # A real guild object always has these; the Guild-Install gate reads
+        # them to tell a full guild (proof of membership) from a partial stub.
+        unavailable=False, roles=[SimpleNamespace(id=guild + 1)])
+    # A real `discord.Member` always knows its guild. The effective-tier path
+    # needs that handle to take an authoritative confirmation fetch, so a
+    # double without it models a member that cannot exist.
+    person.guild = server
     return SimpleNamespace(get_guild=lambda gid: server if gid == guild else None)
 
 
 def interaction(booster=False, user=USER, guild=GUILD):
+    """A stand-in interaction that satisfies the Guild-Install gate.
+
+    Production authorization requires a Guild Install whose
+    `authorizing_integration_owners` names this guild, plus actual bot
+    membership. A real gateway interaction always carries both; this fixture
+    gives the double the same contract so the existing suites keep exercising
+    the paths they were written for, instead of every one of them tripping the
+    new gate. Install-context behaviour itself is covered by
+    `scripts/test_guild_install_only.py`, not here.
+    """
     person = member(booster, user)
     bot = bot_for(person, guild)
+    server = bot.get_guild(guild)
     return SimpleNamespace(
-        user=person, guild=bot.get_guild(guild), client=bot,
+        user=person, guild=server, guild_id=guild, client=bot,
+        _integration_owners={0: guild},
+        type=2, id=1, command=None,
         response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock(),
                                  is_done=lambda: False),
         followup=SimpleNamespace(send=AsyncMock()),

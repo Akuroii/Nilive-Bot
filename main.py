@@ -109,7 +109,37 @@ class NeroCommandTree(discord.app_commands.CommandTree):
     restrictions, cooldowns) is unchanged from the old function.
     """
 
+    def __init__(self, client):
+        # GUILD-INSTALL-ONLY, layer 2 of 2. The runtime gate below is what
+        # actually refuses a User-Install invocation; this stops the command
+        # definitions from ever being published to User-Install clients in the
+        # first place, so the option is not offered to begin with.
+        #
+        # `allowed_installs`/`allowed_contexts` are merged into every command
+        # payload the tree syncs. Both must be declared together: Discord
+        # rejects a USER_INSTALL command restricted to guild contexts, so the
+        # default must be `contexts=[guild]` for `integration_types` to be
+        # narrowed to guild_install at all. No command in this repository sets
+        # its own allowed_installs/allowed_contexts, so this covers them all.
+        super().__init__(
+            client,
+            allowed_installs=discord.app_commands.AppInstallationType(guild=True, user=False),
+            allowed_contexts=discord.app_commands.AppCommandContext(
+                guild=True, dm_channel=False, private_channel=False),
+        )
+
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        # GUILD-INSTALL-ONLY: every application command (and autocomplete that
+        # reaches here) is authorized against its installation context before
+        # any command-specific gating, database read or callback runs. The
+        # same check is installed on the dispatch paths this method never sees
+        # (autocomplete, buttons, selects, modals) by
+        # utils.security_gate.install_interaction_guards().
+        from utils.security_gate import enforce_interaction
+
+        if not await enforce_interaction(interaction):
+            return False
+
         if interaction.guild is None or interaction.command is None:
             return True
 
@@ -149,10 +179,32 @@ class NeroCommandTree(discord.app_commands.CommandTree):
             return False
 
         return True
+# GUILD-INSTALL-ONLY: install the hooks BEFORE the client exists.
+#
+# `ConnectionState.__init__` captures a *bound* `dispatch` method when the
+# client is constructed (`Client._get_state` passes `self.dispatch`), and the
+# gateway event loop calls `state.dispatch` directly. A bound method keeps the
+# `__func__` it was created with, so patching the class afterwards does NOT
+# reach an existing client.
+#
+# The class matters, and not the obvious one: for `commands.Bot` the MRO is
+# Bot -> BotBase -> GroupMixin -> Generic -> Client. `Bot` does not define
+# `dispatch`; `BotBase` does. `_dispatch_classes()` therefore walks the MRO and
+# gates every class that owns one.
+#
+# Installing before construction means the connection is built from an
+# already-gated class and needs no rebinding at all. The `boot_guards(bot)` call
+# after construction is defence in depth, not the mechanism: it rebinds the
+# connection only if it is somehow still ungated. Both calls are idempotent, so
+# they cannot stack wrappers.
+from utils.security_gate import boot_guards
+boot_guards()
+
 # owner_ids makes bot.is_owner() follow OWNER_ID + DEV_ID (the same trust set the dashboard
 # uses) instead of whoever owns the application in the Discord Developer Portal.
 bot = commands.Bot(command_prefix="!", intents=intents, tree_cls=NeroCommandTree,
                    case_insensitive=True, owner_ids=set(TRUSTED_DISCORD_IDS))
+boot_guards(bot)
 bot.gateway_coordinator = GuildLifecycleCoordinator(bot)
 
 _status_index = 0

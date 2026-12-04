@@ -47,7 +47,16 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 value.clear()
         execute("INSERT INTO command_toggles (guild_id,command_name,enabled,cooldown_seconds) "
                 "VALUES (?,'rank',1,60)", (GUILD,))
+        # test_phase2_backend imports `main` a second time (its
+        # normal-entrypoint test), which builds a *different* Bot. The
+        # interaction must therefore point at the client that is actually
+        # checking it, or Guild-Install membership cannot be verified. A real
+        # gateway interaction is always bound to the client that received it.
         self.itx = interaction()
+        self.itx.client = self.bot
+        # The gate proves membership from the client's guild cache, exactly as
+        # it does in production; register the fixture guild there.
+        self.bot._connection._guilds[GUILD] = self.itx.guild
         self.itx.command = SimpleNamespace(qualified_name="rank")
         self.itx.channel_id = 8301
         self.ctx = SimpleNamespace(guild=self.itx.guild, author=self.itx.user,

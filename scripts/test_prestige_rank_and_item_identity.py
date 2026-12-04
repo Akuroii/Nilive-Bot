@@ -66,10 +66,19 @@ def prestige_world(*, boosting=False, user=USER, guild_id=GUILD):
     me = SimpleNamespace(
         id=5, top_role=Role(9899, "bot", position=100),
         guild_permissions=SimpleNamespace(manage_roles=True, administrator=True))
+    # Prestige VI activation requires an authoritative, just-fetched member;
+    # a client that cannot fetch (or a cache read) is never accepted as
+    # Booster evidence. The fixture therefore answers a real fetch.
+    async def fetch_member(uid):
+        if uid != user:
+            raise LookupError(f"unknown member {uid}")
+        return member
+
     guild = SimpleNamespace(
         id=guild_id, name="Scratch", me=me, roles=roles, owner_id=99,
-        premium_subscriber_role=None,
+        premium_subscriber_role=None, unavailable=False,
         get_member=lambda uid: member if uid == user else None,
+        fetch_member=fetch_member,
         get_role=lambda rid: next((r for r in roles if r.id == int(rid)), None))
     member.guild = guild
     bot = SimpleNamespace(
