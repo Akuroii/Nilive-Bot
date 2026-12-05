@@ -2436,6 +2436,37 @@ async def init_db():
             print(f"[MIGRATION] dashboard_users unique index: {e}")
 
         await db.execute("""
+            CREATE TABLE IF NOT EXISTS dashboard_oauth_tokens (
+                oauth_session_id        TEXT PRIMARY KEY,
+                user_id                 INTEGER NOT NULL,
+                encrypted_access_token  TEXT NOT NULL,
+                encrypted_refresh_token TEXT,
+                scopes                  TEXT NOT NULL,
+                token_expires_at        INTEGER NOT NULL,
+                session_expires_at      INTEGER NOT NULL,
+                updated_at              INTEGER NOT NULL
+            )
+        """)
+        await db.execute("""
+            CREATE INDEX IF NOT EXISTS idx_oauth_tokens_session_exp
+            ON dashboard_oauth_tokens(session_expires_at)
+        """)
+
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS command_access_policies (
+                guild_id           INTEGER NOT NULL,
+                command_name       TEXT NOT NULL,
+                discord_command_id TEXT NOT NULL,
+                access_mode        TEXT NOT NULL
+                                   CHECK (access_mode IN ('everyone', 'administrators', 'roles')),
+                role_ids_json      TEXT NOT NULL DEFAULT '[]',
+                updated_by         INTEGER NOT NULL,
+                updated_at         TEXT NOT NULL,
+                PRIMARY KEY (guild_id, command_name)
+            )
+        """)
+
+        await db.execute("""
             CREATE TABLE IF NOT EXISTS audit_log (
                 id                INTEGER PRIMARY KEY AUTOINCREMENT,
                 guild_id          INTEGER NOT NULL,

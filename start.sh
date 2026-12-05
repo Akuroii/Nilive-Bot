@@ -48,6 +48,14 @@ if ! python3 -m utils.startup_barrier; then
     exit 1
 fi
 
+if [ -f "dashboard/oauth_vault.py" ]; then
+    echo "[start.sh] Running OAuth token vault encryption pre-flight..."
+    if ! python3 -m dashboard.oauth_vault; then
+        echo "[start.sh] FATAL: OAuth token vault encryption pre-flight failed. Container aborting."
+        exit 1
+    fi
+fi
+
 # 2. Bot Supervisor Loop (PGID = BOT_SUPERVISOR_PID)
 supervise_bot() {
     while true; do

@@ -191,19 +191,31 @@ class NeroCommandTree(discord.app_commands.CommandTree):
         # whether a member may run something, or double up on rate limiting.
         # Imported lazily (same reason as cogs.health below): main.py must not
         # need cogs/* at module import time.
-        from utils.command_gating import evaluate_toggle_row, load_toggle_row
+        from utils.command_gating import check_command_toggles
 
-        row = await load_toggle_row(interaction.guild.id, cmd_name)
         now = time.time()
-        allowed, msg = evaluate_toggle_row(
-            row,
+        member = interaction.user
+        if (
+            not hasattr(member, "guild_permissions")
+            and hasattr(interaction.guild, "get_member")
+            and getattr(member, "id", None) is not None
+        ):
+            resolved = interaction.guild.get_member(member.id)
+            if resolved is not None:
+                member = resolved
+
+        allowed, msg = await check_command_toggles(
             guild_id=interaction.guild.id,
             command_name=cmd_name,
-            member=interaction.user,
+            member=member,
             channel_id=interaction.channel_id,
-            guild_owner_id=interaction.guild.owner_id,
             cooldowns=_command_cooldowns,
             now=now,
+            guild_owner_id=getattr(interaction.guild, "owner_id", None),
+            guild=interaction.guild,
+            tree=self,
+            command_obj=interaction.command,
+            allow_context_menu=True,
         )
         # Pruning used to happen only when a cooldown was actually hit, which
         # meant a busy bot with mostly-unlimited commands never pruned at all.
@@ -392,6 +404,21 @@ async def on_resumed():
 async def on_disconnect():
     print("[GATEWAY] Disconnected from Discord Gateway; invalidating authorization...")
     await bot.gateway_coordinator.on_disconnect_async()
+
+
+@bot.event
+async def on_raw_app_command_permissions_update(
+    payload: discord.RawAppCommandPermissionsUpdateEvent,
+):
+    """Invalidate cached guild command permissions when edited in Discord Integrations."""
+    guild_obj = getattr(payload, "guild", None)
+    guild_id = getattr(guild_obj, "id", None)
+    if guild_id is None:
+        return
+    from dashboard.utils.discord_command_permissions import (
+        record_external_guild_command_permissions_update,
+    )
+    record_external_guild_command_permissions_update(guild_id, db_path=DB_PATH)
 
 
 @bot.event

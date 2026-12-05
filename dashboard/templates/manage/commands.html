@@ -256,6 +256,20 @@
                             <span class="ns-spinner"></span> Loading settings…
                         </div>
                         <div class="cmd-edit-fields" id="edit-fields-{{ cmd }}" style="display:none;">
+                            <section class="access-manager" data-access-command="{{ cmd }}" aria-label="Command access policy">
+                                <h4>Discord command access</h4>
+                                <p class="access-summary" id="access-summary-{{ cmd }}">Loading authoritative access policy…</p>
+                                <div class="access-details" id="access-details-{{ cmd }}"></div>
+                                <label class="form-label" for="access-mode-{{ cmd }}">Access mode</label>
+                                <select class="form-select" id="access-mode-{{ cmd }}" disabled>
+                                    <option value="everyone">Everyone</option><option value="administrators">Administrators only</option><option value="roles">Selected Discord roles</option>
+                                </select>
+                                <label class="form-label" for="access-roles-{{ cmd }}">Eligible roles (select 1–99)</label>
+                                <select class="form-input access-role-select" id="access-roles-{{ cmd }}" multiple disabled></select>
+                                <div class="access-status" id="access-status-{{ cmd }}" role="status" aria-live="polite"></div>
+                                <button type="button" class="btn btn-sm btn-primary" id="access-save-{{ cmd }}" disabled onclick="saveAccessPolicy('{{ cmd }}', this)">Save access policy</button>
+                                <button type="button" class="btn btn-sm btn-secondary" onclick="refreshAccessPolicy('{{ cmd }}')">Refresh access status</button>
+                            </section>
                             <div class="cmd-edit-grid-top">
                                 <div class="form-group" style="margin-bottom:0;">
                                     <label class="form-label" for="edit-cooldown-{{ cmd }}">Cooldown (seconds)</label>
@@ -343,6 +357,10 @@
 </div>
 {% endfor %}
         </div>
+        <section id="unclassified-command-section" class="card cmd-category-card" aria-labelledby="unclassified-command-title" hidden>
+            <div class="card-header cmd-category-header"><div class="cmd-category-title-wrap"><h3 id="unclassified-command-title" class="cmd-category-title">Uncatalogued commands — locked</h3></div></div>
+            <div id="unclassified-command-list" class="cmd-list"></div>
+        </section>
     </main>
 </div>
 
@@ -420,6 +438,9 @@ __neroGlobal.setStatusFilter = setStatusFilter;
 __neroGlobal.clearSearch = clearSearch;
 __neroGlobal.resetFilters = resetFilters;
 __neroGlobal.updateStatsCounts = updateStatsCounts;
+__neroGlobal.loadAccessPolicies = loadAccessPolicies;
+__neroGlobal.saveAccessPolicy = saveAccessPolicy;
+__neroGlobal.refreshAccessPolicy = refreshAccessPolicy;
 
 // ── STATE & CONSTANTS ───────────────────────────────────────────────
 const CATEGORY_COMMANDS = {
@@ -430,6 +451,214 @@ const CATEGORY_COMMANDS = {
 
 let _currentStatusFilter = 'all';
 const _cmdPanelLoaded = new Set();
+
+// ── Phase 2.1 authoritative Discord access policy UI ────────────────
+const _accessState = new Map();
+function accessHeaders(json) {
+    const headers = {'X-Guild-ID': String(window.__GUILD_ID__ || '')};
+    if (json) headers['Content-Type'] = 'application/json';
+    return headers; // dashboard.js adds the session CSRF token to writes
+}
+function collectUncataloguedCommands(commands, catalogNames) {
+    if (!Array.isArray(commands)) return [];
+    const catalog = new Set(catalogNames || []);
+    const hidden = new Set();
+    for (const item of commands) {
+        if (!item || typeof item !== 'object' || typeof item.command_name !== 'string') continue;
+        if (item.category === 'A' || item.category === 'X' || item.policy_kind === 'excluded' || item.policy_kind === 'unsupported_type') {
+            hidden.add(item.command_name);
+        }
+    }
+    const grouped = new Map();
+    for (const item of commands) {
+        if (!item || typeof item !== 'object' || typeof item.command_name !== 'string') continue;
+        const name = item.command_name.trim();
+        if (!name || catalog.has(name) || hidden.has(name)) continue;
+        const group = grouped.get(name) || [];
+        group.push(item);
+        grouped.set(name, group);
+    }
+    return Array.from(grouped, ([name, records]) => ({name, policy:records[0], duplicate:records.length > 1}));
+}
+function renderUncataloguedCommands(commands) {
+    const section = document.getElementById('unclassified-command-section');
+    const list = document.getElementById('unclassified-command-list');
+    if (!section || !list) return;
+    const catalogNames = Array.from(document.querySelectorAll('.cmd-row[data-command]')).map(row => row.dataset.command);
+    const entries = collectUncataloguedCommands(commands, catalogNames);
+    list.replaceChildren();
+    entries.forEach((entry, index) => {
+        const row = document.createElement('div');
+        row.className = 'cmd-row cmd-disabled-state cmd-uncatalogued-row';
+        row.dataset.command = entry.name;
+        row.dataset.category = 'Uncatalogued';
+        row.dataset.enabled = '0';
+        row.dataset.restricted = '0';
+        row.dataset.search = entry.name;
+        row.id = `uncatalogued-command-${index}`;
+
+        const header = document.createElement('div'); header.className = 'cmd-row-header';
+        const main = document.createElement('div'); main.className = 'cmd-row-main';
+        const dot = document.createElement('span'); dot.className = 'cmd-status-dot cmd-status-off'; dot.setAttribute('aria-hidden', 'true');
+        const meta = document.createElement('div'); meta.className = 'cmd-meta-wrap';
+        const nameLine = document.createElement('div'); nameLine.className = 'cmd-name-line';
+        const name = document.createElement('span'); name.className = 'cmd-row-name'; name.textContent = `/${entry.name}`;
+        const locked = document.createElement('span'); locked.className = 'cmd-chip cmd-chip-accent'; locked.textContent = 'Uncatalogued · locked';
+        nameLine.append(name, locked);
+        const explanation = document.createElement('div'); explanation.className = 'cmd-description text-muted text-sm';
+        explanation.textContent = entry.duplicate
+            ? 'Duplicate access records were returned; classification cannot be verified. Access changes are disabled.'
+            : entry.policy && entry.policy.policy_kind === 'unclassified_locked'
+                ? 'The Dashboard does not recognize this command’s classification. Access changes are disabled.'
+                : 'No safe Dashboard classification is available. Access changes are disabled.';
+        meta.append(nameLine, explanation);
+        const sync = entry.policy && typeof entry.policy.sync_status === 'string' ? entry.policy.sync_status.trim() : '';
+        if (sync) {
+            const syncLine = document.createElement('div'); syncLine.className = 'cmd-usage text-muted text-xs';
+            syncLine.textContent = `Backend synchronization status: ${sync}`; meta.appendChild(syncLine);
+        }
+        main.append(dot, meta); header.appendChild(main); row.appendChild(header); list.appendChild(row);
+    });
+    section.hidden = entries.length === 0;
+}
+function accessCaveatMessages(caveats) {
+    if (!Array.isArray(caveats)) return [];
+    return caveats.map(item => {
+        if (typeof item === 'string') return item.trim();
+        if (item && typeof item === 'object' && typeof item.message === 'string') return item.message.trim();
+        return '';
+    }).filter(Boolean);
+}
+function accessSaveOutcome(refreshResult, cmd, saveAccepted = true) {
+    const prefix = saveAccepted ? 'Policy saved; ' : '';
+    if (!refreshResult || !refreshResult.ok || !refreshResult.data || !Array.isArray(refreshResult.data.commands)) {
+        return {message: `${prefix}Synchronization could not be verified. Use Refresh access status to check again.`, synchronized: false};
+    }
+    const policy = refreshResult.data.commands.find(item => item && item.command_name === cmd);
+    const state = policy && typeof policy.sync_status === 'string' && policy.sync_status.trim()
+        ? policy.sync_status.trim() : null;
+    if (state === 'in_sync') return {message: saveAccepted ? 'Policy saved and synchronized.' : 'Synchronization state: in_sync.', synchronized: true};
+    if (state) return {message: `${prefix}Synchronization state: ${state}.`, synchronized: false};
+    return {message: `${prefix}Synchronization state is unavailable and could not be verified.`, synchronized: false};
+}
+function accessMessage(code, data) {
+    const messages = {
+        command_excluded: 'Owner/developer commands are permanently locked.',
+        command_admin_locked: 'Administrator-only commands cannot be delegated.',
+        command_unclassified: 'Unknown command classification: changes are locked (fail-closed).',
+        command_not_registered: 'This command is no longer registered with Discord.',
+        unauthorized: 'You are not authorized to manage command access.',
+        forbidden: 'Discord permissions or role hierarchy prevent this change.',
+        oauth_step_up_required: 'Additional Discord authorization is required.',
+        oauth_reauth_required: 'Discord authorization expired or was revoked.',
+        oauth_refresh_unavailable: 'Discord authorization refresh is temporarily unavailable.',
+        verification_mismatch: 'Discord did not confirm the requested permissions.',
+        compensation_failed: 'Partial failure: Discord update and recovery could not be confirmed. Refresh before retrying.',
+        database_unavailable: 'Policy persistence failed; no saved state is being shown.',
+        rate_limited: 'Too many requests. Wait and retry.',
+        command_access_conflict: 'Access changed elsewhere. Refresh authoritative state.',
+    };
+    return messages[code] || (data && data.error) || 'Access policy request failed.';
+}
+async function loadAccessPolicies() {
+    const guildAtStart = String(window.__GUILD_ID__ || '');
+    if (!guildAtStart) return {ok:false, error:'No guild selected'};
+    try {
+        const response = await fetch('/api/commands/access', {headers: accessHeaders(false)});
+        const data = await response.json();
+        if (guildAtStart !== String(window.__GUILD_ID__ || '')) return {ok:false, stale:true};
+        if (!response.ok || data.guild_id !== guildAtStart || !Array.isArray(data.commands)) throw new Error(accessMessage(data.code, data));
+        const roles = await fetchAccessRoles();
+        if (guildAtStart !== String(window.__GUILD_ID__ || '')) return {ok:false, stale:true};
+        data._roles = roles || []; data._rolesReady = Array.isArray(roles);
+        _accessState.clear();
+        for (const policy of data.commands) {
+            if (!policy || typeof policy !== 'object' || typeof policy.command_name !== 'string') continue;
+            _accessState.set(policy.command_name, policy);
+        }
+        document.querySelectorAll('[data-access-command]').forEach(box => renderAccessPolicy(box.dataset.accessCommand, data));
+        renderUncataloguedCommands(data.commands);
+        return {ok:true, data};
+    } catch (error) {
+        if (guildAtStart === String(window.__GUILD_ID__ || '')) {
+            document.querySelectorAll('.access-summary').forEach(el => {el.textContent = `Access state unavailable: ${error.message}`;});
+        }
+        return {ok:false, error:error.message || 'Malformed access response'};
+    }
+}
+async function refreshAccessPolicy(cmd) {
+    const guild = String(window.__GUILD_ID__ || '');
+    const result = await loadAccessPolicies();
+    if (guild !== String(window.__GUILD_ID__ || '')) return;
+    const status = document.getElementById(`access-status-${cmd}`);
+    if (!status) return;
+    if (!result.ok) { status.textContent = 'Synchronization state could not be verified. Refresh access status to retry.'; return; }
+    status.textContent = accessSaveOutcome(result, cmd, false).message;
+}
+function renderAccessPolicy(cmd, list) {
+    const p = _accessState.get(cmd); if (!p) return;
+    const mode = document.getElementById(`access-mode-${cmd}`), roles = document.getElementById(`access-roles-${cmd}`);
+    const status = document.getElementById(`access-status-${cmd}`), save = document.getElementById(`access-save-${cmd}`);
+    const details = document.getElementById(`access-details-${cmd}`), summary = document.getElementById(`access-summary-${cmd}`);
+    const ready = p.configurable === true && Array.isArray(p.allowed_modes) && p.allowed_modes.length > 0;
+    if (summary) summary.textContent = `${p.policy_kind || 'Unclassified'} · ${p.sync_status || 'sync state unavailable'}${p.effective_access_unconditional ? ' · effective access is unconditional' : ''}`;
+    if (details) details.textContent = [p.required_discord_permissions?.length ? `Requires: ${p.required_discord_permissions.map(item => item && typeof item === 'object' ? item.label : String(item || '')).filter(Boolean).join(', ')}` : '', p.permission_note || '', ...accessCaveatMessages(p.caveats), p.inherited_restrictions?.length ? `Inherited restrictions: ${JSON.stringify(p.inherited_restrictions)}` : '', p.legacy_access_superseded ? 'Legacy role allowlist is superseded by this policy.' : p.has_legacy_role_allowlist ? 'Legacy role allowlist exists.' : '', p.stored_policy ? `Saved: ${p.stored_policy.access_mode} · Effective: ${p.effective_restriction_reasons?.join('; ') || 'see Discord state'}` : 'Saved policy: none'] .filter(Boolean).join(' · ');
+    if (mode) { mode.innerHTML = ''; for (const m of (p.allowed_modes || [])) { const o=document.createElement('option'); o.value=m; o.textContent=({everyone:'Everyone',administrators:'Administrators only',roles:'Selected Discord roles'})[m] || m; mode.appendChild(o); } mode.value = p.stored_policy?.access_mode || p.locked_mode || (p.allowed_modes || [])[0] || ''; mode.disabled = !ready; }
+    if (roles) {
+        roles.disabled = !ready || !p.allowed_modes.includes('roles');
+        const selected = new Set((p.stored_policy?.role_ids || []).map(String));
+        roles.innerHTML = '';
+        for (const r of (list._roles || [])) {
+            if (!r.id || String(r.id) === String(list.guild_id) || r.eligible === false || r.assignable === false) continue;
+            const o=document.createElement('option'); o.value=String(r.id); o.textContent=r.text || r.name || String(r.id); o.selected=selected.has(o.value); roles.appendChild(o);
+        }
+        roles.dataset.ready = list._rolesReady ? '1' : '0';
+    }
+    if (mode) mode.onchange = () => { if (roles) roles.disabled = mode.value !== 'roles' || !ready; };
+    if (save) save.disabled = !ready;
+    if (status) status.textContent = ready ? '' : `Locked: ${p.policy_kind || 'unknown classification'}`;
+}
+async function saveAccessPolicy(cmd, button) {
+    const p=_accessState.get(cmd), mode=document.getElementById(`access-mode-${cmd}`), roles=document.getElementById(`access-roles-${cmd}`), status=document.getElementById(`access-status-${cmd}`);
+    if (!p || p.configurable !== true || !p.allowed_modes?.includes(mode?.value) || button.dataset.busy === '1') return;
+    const role_ids=Array.from(roles?.selectedOptions || []).map(o=>String(o.value));
+    if (mode.value === 'roles' && (!roles || roles.dataset.ready !== '1' || role_ids.length < 1 || role_ids.length > 99)) { status.textContent='Load eligible roles and select between 1 and 99.'; return; }
+    const body={mode:mode.value, role_ids};
+    const guild=String(window.__GUILD_ID__ || ''); button.dataset.busy='1'; button.disabled=true;
+    try {
+        let response=await fetch(`/api/commands/access/${encodeURIComponent(cmd)}`,{method:'POST',headers:accessHeaders(true),body:JSON.stringify(body)});
+        let data=await response.json();
+        if (response.status===409 && data.code==='confirm_replace_required') {
+            const users=data.existing_user_overrides || [], channels=data.existing_channel_overrides || [];
+            if (!confirm(`This replaces ${users.length} user and ${channels.length} channel override(s) in Discord. Continue?`)) {status.textContent='No changes made; replacement cancelled.';return;}
+            response=await fetch(`/api/commands/access/${encodeURIComponent(cmd)}`,{method:'POST',headers:accessHeaders(true),body:JSON.stringify({...body,confirm_replace:true})}); data=await response.json();
+        }
+        if (guild !== String(window.__GUILD_ID__ || '')) return;
+        if (!response.ok || !data.success) {
+            const failureMessage = accessMessage(data.code,data);
+            await loadAccessPolicies();
+            if (guild !== String(window.__GUILD_ID__ || '')) return;
+            status.textContent = failureMessage;
+            if (['oauth_step_up_required','oauth_reauth_required'].includes(data.code) && data.step_up_oauth_url) {
+                const a=document.createElement('a'); a.href=data.step_up_oauth_url; a.textContent='Authorize Discord command permissions'; status.appendChild(a);
+            }
+            return;
+        }
+        status.textContent='Policy saved; checking authoritative synchronization state…';
+        const refreshResult = await loadAccessPolicies();
+        if (guild !== String(window.__GUILD_ID__ || '')) return;
+        const outcome = accessSaveOutcome(refreshResult, cmd);
+        status.textContent = outcome.message;
+    } catch (error) {
+        const message=`Write outcome is unconfirmed: ${error.message || 'transport error'}. Refresh status before retrying.`;
+        await loadAccessPolicies();
+        if (guild === String(window.__GUILD_ID__ || '')) status.textContent=message;
+    }
+    finally { delete button.dataset.busy; button.disabled=false; }
+}
+async function fetchAccessRoles() {
+    try { const res=await fetch('/api/guild/roles'); const data=await res.json(); if (!res.ok || data.error || !Array.isArray(data.results)) throw Error(data.error || 'Roles unavailable'); return data.results; } catch (_) { return null; }
+}
 
 // ── TOGGLE SINGLE COMMAND ───────────────────────────────────────────
 async function toggleCmd(cmd, enable, checkboxEl) {
@@ -579,6 +808,7 @@ function toggleEditPanel(cmd) {
     if (opening && !_cmdPanelLoaded.has(cmd)) {
         _cmdPanelLoaded.add(cmd);
         loadCommandSettings(cmd);
+        loadAccessPolicies();
     }
     if (opening) {
         requestAnimationFrame(() => row.querySelector('.cmd-editor-close')?.focus({preventScroll: true}));
