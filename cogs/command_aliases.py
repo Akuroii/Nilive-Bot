@@ -149,13 +149,30 @@ class PrefixInteraction:
                  "response", "followup", "permissions", "message", "command")
 
     def __init__(self, ctx, command=None):
-        self.user = ctx.author
+        author = ctx.author
+        if (
+            isinstance(author, discord.User)
+            and hasattr(ctx.guild, "get_member")
+            and getattr(author, "id", None) is not None
+        ):
+            resolved = ctx.guild.get_member(author.id)
+            if resolved is not None:
+                author = resolved
+        self.user = author
         self.guild = ctx.guild
         self.channel = ctx.channel
         self.channel_id = ctx.channel.id
         self.response = _PrefixResponse(ctx)
         self.followup = _PrefixFollowup(ctx)
-        self.permissions = ctx.channel.permissions_for(ctx.author)
+        if isinstance(author, discord.User):
+            owner_id = getattr(ctx.guild, "owner_id", None)
+            self.permissions = (
+                discord.Permissions.all()
+                if (owner_id is not None and getattr(author, "id", None) == owner_id)
+                else discord.Permissions.none()
+            )
+        else:
+            self.permissions = ctx.channel.permissions_for(author)
         self.message = ctx.message
         self.command = command
 
@@ -607,14 +624,27 @@ class CommandAliases(commands.Cog):
             from utils.command_gating import _command_cooldowns, _prune_command_cooldowns
 
             now = time.time()
+            member = ctx.author
+            if (
+                not hasattr(member, "guild_permissions")
+                and hasattr(ctx.guild, "get_member")
+                and getattr(member, "id", None) is not None
+            ):
+                resolved = ctx.guild.get_member(member.id)
+                if resolved is not None:
+                    member = resolved
+            bot_ref = getattr(self, "bot", None) or getattr(ctx, "bot", None)
             allowed, msg = await check_command_toggles(
                 guild_id=ctx.guild.id,
                 command_name=parent_name,
-                member=ctx.author,
+                member=member,
                 channel_id=ctx.channel.id,
                 cooldowns=_command_cooldowns,
                 now=now,
                 guild_owner_id=getattr(ctx.guild, "owner_id", None),
+                guild=ctx.guild,
+                tree=getattr(bot_ref, "tree", None),
+                allow_context_menu=False,
             )
             # The slash path prunes on every interaction; do the same here or
             # the dict grows without bound on an alias-heavy guild.

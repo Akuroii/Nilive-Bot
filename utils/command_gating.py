@@ -1,46 +1,34 @@
-"""Shared command gating: dashboard toggles, role/channel rules, cooldowns.
+"""Shared command gating: dashboard toggles, role/channel rules, access policies, cooldowns.
 
-Single implementation on purpose. Before this existed there were two copies —
-``NeroCommandTree.interaction_check`` in main.py for slash commands and
-``check_command_toggles`` in cogs/command_aliases.py for message aliases — and
-they had already started to drift (only the slash path pruned the cooldown
-dict). Two copies of a security-relevant check is how "works as a slash
-command, silently unrestricted as an alias" bugs happen, so both paths now call
-in here and share one cooldown dict (owned by this module), keyed the
-same way, so ``/kick`` and ``k`` rate-limit together.
-
-No discord.py import is required at runtime here (only for typing), so both the
-bot and, if ever needed, tooling can use it.
+Single implementation shared between:
+- ``NeroCommandTree.interaction_check`` in ``main.py`` (slash commands)
+- ``CommandAliases._make_gate`` in ``cogs/command_aliases.py`` (bare-word aliases)
 """
 
 from __future__ import annotations
 
+import ast
 import json
+import os
+import sqlite3
+import sys
 import time
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, FrozenSet, Optional, Set, Tuple
 
 import aiosqlite
+import discord
 
 from database import DB_PATH
 
 _command_cooldowns: dict[tuple, float] = {}
 
-# MEMORY LEAK FIX (dark-fixes pass #11): _command_cooldowns is a
-# module-level dict written every time a rate-limited slash command
-# is used (see NeroCommandTree.interaction_check in main.py), and nothing
-# ever removed old entries — one permanent
-# (guild_id, user_id, command_name) entry accumulated forever for
-# every distinct combination that ever hit a cooldown-gated command,
-# for the lifetime of the process. Flagged as a low-priority slow
-# leak across several prior passes and deliberately left alone each
-# time. Cleared now the same way as the equivalent fix in
-# cogs/economy.py and cogs/triggers.py this pass: prune
-# opportunistically once the dict has grown large, dropping anything
-# stale enough that no realistically-configured cooldown could still
-# be watching it (cooldown_seconds is dashboard-configured in
-# seconds/minutes via the Commands page, never days).
 _COOLDOWN_PRUNE_THRESHOLD = 5000
 _COOLDOWN_MAX_AGE_SECONDS = 24 * 60 * 60
+
+MAX_POLICY_ROLES = 99
+VALID_POLICY_MODES = ("everyone", "administrators", "roles")
+
+_CACHED_PUBLIC_SLASH_COMMANDS: Optional[FrozenSet[str]] = None
 
 
 def _prune_command_cooldowns(now: float) -> None:
@@ -61,6 +49,17 @@ TOGGLE_SELECT = """
     WHERE guild_id = ? AND command_name = ?
 """
 
+POLICY_SELECT = """
+    SELECT access_mode, role_ids_json
+    FROM command_access_policies
+    WHERE guild_id = ? AND command_name = ?
+"""
+
+
+def _resolve_db_path() -> str:
+    import database
+    return getattr(database, "DB_PATH", DB_PATH)
+
 
 def _parse_id_set(raw_val) -> set:
     if not raw_val:
@@ -76,10 +75,424 @@ def _parse_id_set(raw_val) -> set:
     return set()
 
 
+def _parse_strict_policy_roles(raw_roles: object, guild_id: int) -> Optional[Set[int]]:
+    """Strictly parse ``command_access_policies.role_ids_json`` (None on any corruption)."""
+    try:
+        items = json.loads(raw_roles) if isinstance(raw_roles, str) else raw_roles
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(items, list):
+        return None
+
+    parsed: Set[int] = set()
+    for item in items:
+        if isinstance(item, bool) or item is None:
+            return None
+        if isinstance(item, int):
+            val = item
+        elif isinstance(item, str):
+            txt = item.strip()
+            if not txt or not txt.isascii() or not txt.isdigit() or len(txt) > 20:
+                return None
+            val = int(txt)
+        else:
+            return None
+
+        if val <= 0 or val > (1 << 63) - 1:
+            return None
+        if val == int(guild_id):
+            return None
+        if val in parsed:
+            return None
+        parsed.add(val)
+
+    return parsed
+
+
+def _extract_member_role_ids_and_availability(member) -> Tuple[Set[int], bool]:
+    """Return ``(role_id_set, role_data_available)`` without crashing on ``discord.User``."""
+    raw_roles = getattr(member, "roles", None)
+    if raw_roles is not None:
+        out: Set[int] = set()
+        for r in raw_roles:
+            rid = getattr(r, "id", None)
+            if isinstance(rid, int) and not isinstance(rid, bool):
+                out.add(rid)
+        return out, True
+
+    private_roles = getattr(member, "_roles", None)
+    if private_roles is not None:
+        try:
+            return {int(rid) for rid in private_roles}, True
+        except (TypeError, ValueError):
+            return set(), False
+
+    return set(), False
+
+
+def _is_member_discord_administrator(
+    member,
+    *,
+    guild_owner_id: Optional[int] = None,
+    guild=None,
+) -> bool:
+    """Resolve Discord Administrator strictly from reliable guild-level sources.
+
+    Valid sources:
+    1. Guild Owner identity (``member.id == guild_owner_id``).
+    2. ``discord.Member.guild_permissions.administrator``.
+    3. Guild role ``permissions.administrator`` combined with the member's actual role IDs.
+
+    Never consults channel-resolved permissions (``interaction.permissions`` or
+    ``channel.permissions_for``), Dashboard ``LEVEL_OWNER``, ``dashboard_users``,
+    or bot ``OWNER_DISCORD_ID`` / ``DEV_DISCORD_IDS``.
+    """
+    member_id = getattr(member, "id", None)
+    effective_owner_id = guild_owner_id
+    if effective_owner_id is None and guild is not None:
+        effective_owner_id = getattr(guild, "owner_id", None)
+    if effective_owner_id is None:
+        member_guild = getattr(member, "guild", None)
+        effective_owner_id = getattr(member_guild, "owner_id", None)
+
+    if effective_owner_id is not None and member_id is not None:
+        try:
+            if int(member_id) == int(effective_owner_id):
+                return True
+        except (TypeError, ValueError):
+            pass
+
+    guild_perms = getattr(member, "guild_permissions", None)
+    if guild_perms is not None:
+        return bool(getattr(guild_perms, "administrator", False))
+
+    raw_roles = getattr(member, "roles", None)
+    role_ids, has_roles = _extract_member_role_ids_and_availability(member)
+    if not has_roles:
+        return False
+
+    if raw_roles is not None:
+        for role in raw_roles:
+            role_perms = getattr(role, "permissions", None)
+            if role_perms is not None and bool(getattr(role_perms, "administrator", False)):
+                return True
+
+    target_guild = guild or getattr(member, "guild", None)
+    if target_guild is not None:
+        guild_id_val = getattr(target_guild, "id", None)
+        effective_ids = set(role_ids)
+        if isinstance(guild_id_val, int):
+            effective_ids.add(guild_id_val)
+        for g_role in getattr(target_guild, "roles", None) or []:
+            grid = getattr(g_role, "id", None)
+            if grid in effective_ids:
+                g_perms = getattr(g_role, "permissions", None)
+                if g_perms is not None and bool(getattr(g_perms, "administrator", False)):
+                    return True
+
+    return False
+
+
+def _has_member_guild_permission_mask(
+    member,
+    required_mask: int,
+    *,
+    guild_owner_id: Optional[int] = None,
+    guild=None,
+) -> bool:
+    """Evaluate a required guild-level permission bitmask without channel-permission fallback."""
+    if _is_member_discord_administrator(member, guild_owner_id=guild_owner_id, guild=guild):
+        return True
+
+    guild_perms = getattr(member, "guild_permissions", None)
+    if guild_perms is not None:
+        try:
+            return (int(guild_perms.value) & int(required_mask)) == int(required_mask)
+        except (AttributeError, TypeError, ValueError):
+            return False
+
+    role_ids, has_roles = _extract_member_role_ids_and_availability(member)
+    if not has_roles:
+        return False
+
+    accum = 0
+    for role in getattr(member, "roles", None) or []:
+        role_perms = getattr(role, "permissions", None)
+        if role_perms is not None and hasattr(role_perms, "value"):
+            accum |= int(role_perms.value)
+
+    target_guild = guild or getattr(member, "guild", None)
+    if target_guild is not None:
+        guild_id_val = getattr(target_guild, "id", None)
+        effective_ids = set(role_ids)
+        if isinstance(guild_id_val, int):
+            effective_ids.add(guild_id_val)
+        for g_role in getattr(target_guild, "roles", None) or []:
+            if getattr(g_role, "id", None) in effective_ids:
+                g_perms = getattr(g_role, "permissions", None)
+                if g_perms is not None and hasattr(g_perms, "value"):
+                    accum |= int(g_perms.value)
+
+    return (accum & int(required_mask)) == int(required_mask)
+
+
+def _load_authoritative_public_slash_commands() -> FrozenSet[str]:
+    """Read ``NeroCommandTree.PUBLIC_SLASH_COMMANDS`` without importing ``main`` or duplicating it."""
+    global _CACHED_PUBLIC_SLASH_COMMANDS
+    for mod_name in ("main", "__main__"):
+        mod = sys.modules.get(mod_name)
+        tree_cls = getattr(mod, "NeroCommandTree", None) if mod is not None else None
+        pub = getattr(tree_cls, "PUBLIC_SLASH_COMMANDS", None)
+        if isinstance(pub, (frozenset, set)):
+            return frozenset(pub)
+
+    if _CACHED_PUBLIC_SLASH_COMMANDS is not None:
+        return _CACHED_PUBLIC_SLASH_COMMANDS
+
+    main_path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "main.py",
+    )
+    with open(main_path, "r", encoding="utf-8") as fh:
+        parsed = ast.parse(fh.read(), filename=main_path)
+
+    for node in parsed.body:
+        if isinstance(node, ast.ClassDef) and node.name == "NeroCommandTree":
+            for stmt in node.body:
+                if (
+                    isinstance(stmt, ast.Assign)
+                    and len(stmt.targets) == 1
+                    and isinstance(stmt.targets[0], ast.Name)
+                    and stmt.targets[0].id == "PUBLIC_SLASH_COMMANDS"
+                    and isinstance(stmt.value, ast.Call)
+                    and stmt.value.args
+                    and isinstance(stmt.value.args[0], (ast.Set, ast.List, ast.Tuple))
+                ):
+                    names = frozenset(
+                        str(elt.value)
+                        for elt in stmt.value.args[0].elts
+                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                    )
+                    _CACHED_PUBLIC_SLASH_COMMANDS = names
+                    return names
+
+    return frozenset()
+
+
+def resolve_command_default_access(
+    command_name: str,
+    *,
+    tree=None,
+    command_obj=None,
+    allow_context_menu: bool = False,
+):
+    """Derive default access behavior from authoritative command registration metadata.
+
+    Returns one of:
+    - ``"public"``: ``default_member_permissions = null`` (open by default)
+    - ``"admin_only"``: ``default_member_permissions = "0"`` (Administrator / Guild Owner only)
+    - ``("permissions", int_mask)``: non-zero ``default_permissions`` bitmask
+    - ``"unknown"``: unknown, unregistered, or unsupported command (fails closed)
+    """
+    clean_name = (command_name or "").strip()
+    if not clean_name:
+        return "unknown"
+
+    def _from_app_command(obj):
+        if isinstance(obj, discord.app_commands.ContextMenu):
+            if not allow_context_menu:
+                return "unknown"
+            dmp = getattr(obj, "default_permissions", None)
+            if dmp is None:
+                return "public"
+            return "admin_only" if int(dmp.value) == 0 else ("permissions", int(dmp.value))
+
+        if isinstance(obj, discord.app_commands.Command):
+            root = obj.root_parent or obj
+            dmp = getattr(root, "default_permissions", None)
+            if dmp is None:
+                return "public"
+            return "admin_only" if int(dmp.value) == 0 else ("permissions", int(dmp.value))
+
+        if isinstance(obj, discord.app_commands.Group):
+            if not allow_context_menu:
+                return "unknown"
+            root = obj.root_parent or obj
+            dmp = getattr(root, "default_permissions", None)
+            if dmp is None or int(dmp.value) == 0:
+                return "admin_only"
+            return ("permissions", int(dmp.value))
+
+        return None
+
+    direct = _from_app_command(command_obj)
+    if direct is not None:
+        return direct
+
+    if tree is not None and hasattr(tree, "get_command"):
+        tree_cmd = tree.get_command(clean_name)
+        from_tree = _from_app_command(tree_cmd)
+        if from_tree is not None:
+            return from_tree
+        if hasattr(tree, "get_commands") and bool(tree.get_commands()):
+            return "unknown"
+
+    pub_set = getattr(tree, "PUBLIC_SLASH_COMMANDS", None) if tree is not None else None
+    if not isinstance(pub_set, (frozenset, set)):
+        pub_set = _load_authoritative_public_slash_commands()
+
+    from dashboard.utils.discord_command_permissions import classify_slash_command
+
+    meta = classify_slash_command(clean_name)
+    if meta["category"] not in ("A", "B", "C", "D", "E"):
+        return "unknown"
+    if clean_name in pub_set:
+        return "public"
+    return "admin_only"
+
+
+def _evaluate_default_access_gate(
+    default_access,
+    *,
+    member,
+    guild_owner_id: Optional[int],
+    guild=None,
+) -> Tuple[bool, Optional[str]]:
+    """Enforce native command registration defaults when no ``command_access_policies`` row exists."""
+    if default_access is None or default_access == "public":
+        return True, None
+    if default_access == "unknown":
+        return False, "You don't have permission to use this command."
+    if default_access == "admin_only":
+        if _is_member_discord_administrator(
+            member, guild_owner_id=guild_owner_id, guild=guild
+        ):
+            return True, None
+        return False, "You don't have permission to use this command."
+    if (
+        isinstance(default_access, tuple)
+        and len(default_access) == 2
+        and default_access[0] == "permissions"
+    ):
+        if _has_member_guild_permission_mask(
+            member,
+            int(default_access[1]),
+            guild_owner_id=guild_owner_id,
+            guild=guild,
+        ):
+            return True, None
+        return False, "You don't have permission to use this command."
+    return False, "You don't have permission to use this command."
+
+
+def _evaluate_access_policy_gate(
+    access_policy,
+    *,
+    guild_id: int,
+    member,
+    member_role_ids: Set[int],
+    has_member_roles: bool,
+    guild_owner_id: Optional[int],
+    guild=None,
+) -> Tuple[bool, Optional[str]]:
+    """Evaluate a ``command_access_policies`` row, failing closed on malformed rows."""
+    if isinstance(access_policy, dict):
+        mode = access_policy.get("access_mode")
+        raw_roles = access_policy.get("role_ids_json", "[]")
+    elif isinstance(access_policy, (tuple, list)) and len(access_policy) >= 2:
+        mode, raw_roles = access_policy[0], access_policy[1]
+    else:
+        return False, "You don't have permission to use this command."
+
+    if not isinstance(mode, str) or mode not in VALID_POLICY_MODES:
+        return False, "You don't have permission to use this command."
+
+    policy_roles = _parse_strict_policy_roles(raw_roles, guild_id)
+    if policy_roles is None:
+        return False, "You don't have permission to use this command."
+
+    if mode in ("everyone", "administrators"):
+        if len(policy_roles) != 0:
+            return False, "You don't have permission to use this command."
+    elif mode == "roles":
+        if not (1 <= len(policy_roles) <= MAX_POLICY_ROLES):
+            return False, "You don't have permission to use this command."
+
+    if mode == "everyone":
+        return True, None
+
+    is_admin_or_owner = _is_member_discord_administrator(
+        member,
+        guild_owner_id=guild_owner_id,
+        guild=guild,
+    )
+    if mode == "administrators":
+        if is_admin_or_owner:
+            return True, None
+        return False, "You don't have permission to use this command."
+
+    # mode == "roles": require reliable role membership if not Guild Owner / Discord Admin.
+    if is_admin_or_owner:
+        return True, None
+    if has_member_roles and bool(member_role_ids & policy_roles):
+        return True, None
+    return False, "You don't have permission to use this command."
+
+
 async def load_toggle_row(guild_id: int, command_name: str):
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with aiosqlite.connect(_resolve_db_path()) as db:
+        await db.execute("PRAGMA busy_timeout=5000")
         cursor = await db.execute(TOGGLE_SELECT, (guild_id, command_name))
         return await cursor.fetchone()
+
+
+async def load_access_policy_row(guild_id: int, command_name: str):
+    """Fetch ``(access_mode, role_ids_json)`` from ``command_access_policies``, or ``None``.
+
+    Gracefully returns ``None`` only when ``command_access_policies`` is absent in an
+    isolated legacy unit-test DB; any unexpected DB error returns a fail-closed sentinel.
+    """
+    try:
+        async with aiosqlite.connect(_resolve_db_path()) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
+            cursor = await db.execute(POLICY_SELECT, (guild_id, command_name))
+            return await cursor.fetchone()
+    except sqlite3.OperationalError as exc:
+        if "no such table: command_access_policies" in str(exc).lower():
+            return None
+        return ("__db_error__", "[]")
+    except Exception:
+        return ("__db_error__", "[]")
+
+
+async def load_command_gate_rows(guild_id: int, command_name: str):
+    if (
+        load_toggle_row is _DEFAULT_LOAD_TOGGLE_ROW
+        and load_access_policy_row is _DEFAULT_LOAD_ACCESS_POLICY_ROW
+    ):
+        async with aiosqlite.connect(_resolve_db_path()) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
+            cur_toggle = await db.execute(TOGGLE_SELECT, (guild_id, command_name))
+            toggle_row = await cur_toggle.fetchone()
+            try:
+                cur_pol = await db.execute(POLICY_SELECT, (guild_id, command_name))
+                policy_row = await cur_pol.fetchone()
+            except sqlite3.OperationalError as exc:
+                if "no such table: command_access_policies" in str(exc).lower():
+                    policy_row = None
+                else:
+                    policy_row = ("__db_error__", "[]")
+            except Exception:
+                policy_row = ("__db_error__", "[]")
+        return toggle_row, policy_row
+
+    toggle_row = await load_toggle_row(guild_id, command_name)
+    policy_row = await load_access_policy_row(guild_id, command_name)
+    return toggle_row, policy_row
+
+
+_DEFAULT_LOAD_TOGGLE_ROW = load_toggle_row
+_DEFAULT_LOAD_ACCESS_POLICY_ROW = load_access_policy_row
 
 
 def evaluate_toggle_row(
@@ -91,49 +504,99 @@ def evaluate_toggle_row(
     guild_owner_id: Optional[int],
     cooldowns: Dict[tuple, float],
     now: Optional[float] = None,
+    *,
+    access_policy=None,
+    default_access=None,
+    guild=None,
 ) -> Tuple[bool, Optional[str]]:
-    """Pure half of the gate: no I/O, so probes/tests can drive it directly.
+    """Pure half of the gate: evaluates ``command_toggles`` + ``command_access_policies``."""
+    if not row and access_policy is None:
+        return _evaluate_default_access_gate(
+            default_access,
+            member=member,
+            guild_owner_id=guild_owner_id,
+            guild=guild,
+        )
 
-    Returns ``(allowed, message_to_send)``. ``cooldowns`` is mutated when the
-    call is allowed, exactly as discord.py's own bucket bookkeeping would.
-    """
+    member_role_ids, has_member_roles = _extract_member_role_ids_and_availability(member)
+
+    if row:
+        (
+            enabled,
+            allowed_roles,
+            allowed_channels,
+            owner_only,
+            cooldown_seconds,
+            bypass_cooldown_roles,
+            error_message,
+            enabled_roles,
+            disabled_roles,
+            enabled_channels,
+            disabled_channels,
+        ) = row
+
+        if not enabled:
+            return False, (
+                error_message
+                or f"`/{command_name}` is currently disabled on this server."
+            )
+
+        if owner_only and getattr(member, "id", None) != guild_owner_id:
+            return False, "This command is restricted to the server owner."
+
+        # Role blacklist
+        dis_roles = _parse_id_set(disabled_roles)
+        if dis_roles and (member_role_ids & dis_roles):
+            return False, "You don't have permission to use this command."
+    else:
+        allowed_roles = None
+        allowed_channels = None
+        cooldown_seconds = 0
+        bypass_cooldown_roles = None
+        enabled_roles = None
+        enabled_channels = None
+        disabled_channels = None
+
+    # Access policy supersedes legacy enabled_roles / allowed_roles when present.
+    # When absent, authoritative default_permissions applies FIRST and legacy
+    # enabled_roles / allowed_roles can only narrow (never widen) native access.
+    if access_policy is not None:
+        pol_ok, pol_msg = _evaluate_access_policy_gate(
+            access_policy,
+            guild_id=guild_id,
+            member=member,
+            member_role_ids=member_role_ids,
+            has_member_roles=has_member_roles,
+            guild_owner_id=guild_owner_id,
+            guild=guild,
+        )
+        if not pol_ok:
+            return False, pol_msg
+    else:
+        def_ok, def_msg = _evaluate_default_access_gate(
+            default_access,
+            member=member,
+            guild_owner_id=guild_owner_id,
+            guild=guild,
+        )
+        if not def_ok:
+            return False, def_msg
+
+        if row:
+            allow_roles = _parse_id_set(enabled_roles) or _parse_id_set(allowed_roles)
+            if allow_roles and (not has_member_roles or not (member_role_ids & allow_roles)):
+                return False, "You don't have permission to use this command."
+
     if not row:
         return True, None
-
-    (enabled, allowed_roles, allowed_channels, owner_only,
-     cooldown_seconds, bypass_cooldown_roles, error_message,
-     enabled_roles, disabled_roles, enabled_channels,
-     disabled_channels) = row
-
-    if not enabled:
-        return False, (error_message
-                       or f"`/{command_name}` is currently disabled on this server.")
-
-    if owner_only and getattr(member, "id", None) != guild_owner_id:
-        return False, "This command is restricted to the server owner."
-
-    member_role_ids = {r.id for r in getattr(member, "roles", []) or []}
-
-    # Role blacklist
-    dis_roles = _parse_id_set(disabled_roles)
-    if dis_roles and (member_role_ids & dis_roles):
-        return False, "You don't have permission to use this command."
-
-    # Role whitelist. The new column wins outright rather than being unioned
-    # with the legacy one: the dashboard writes both from the same field, so a
-    # union could only ever be more permissive than what is on screen.
-    allow_roles = _parse_id_set(enabled_roles) or _parse_id_set(allowed_roles)
-    if allow_roles and not (member_role_ids & allow_roles):
-        return False, "You don't have permission to use this command."
 
     # Channel blacklist
     dis_channels = _parse_id_set(disabled_channels)
     if dis_channels and channel_id in dis_channels:
         return False, "This command can't be used in this channel."
 
-    # Channel whitelist — same fallback rule as the roles above.
-    allow_channels = (_parse_id_set(enabled_channels)
-                      or _parse_id_set(allowed_channels))
+    # Channel whitelist
+    allow_channels = _parse_id_set(enabled_channels) or _parse_id_set(allowed_channels)
     if allow_channels and channel_id not in allow_channels:
         return False, "This command can't be used in this channel."
 
@@ -165,21 +628,50 @@ async def check_command_toggles(
     cooldowns: Dict[tuple, float],
     now: Optional[float] = None,
     guild_owner_id: Optional[int] = None,
+    *,
+    guild=None,
+    tree=None,
+    command_obj=None,
+    allow_context_menu: bool = False,
+    default_access=None,
 ) -> Tuple[bool, Optional[str]]:
-    """Read the guild's toggle row for ``command_name`` and evaluate it."""
-    row = await load_toggle_row(guild_id, command_name)
-    if guild_owner_id is None:
+    """Read the guild's toggle + access-policy rows for ``command_name`` and evaluate them."""
+    row, access_policy = await load_command_gate_rows(guild_id, command_name)
+    if guild is None:
         guild = getattr(member, "guild", None)
+    if guild_owner_id is None and guild is not None:
         guild_owner_id = getattr(guild, "owner_id", None)
+    if default_access is None:
+        default_access = resolve_command_default_access(
+            command_name,
+            tree=tree,
+            command_obj=command_obj,
+            allow_context_menu=allow_context_menu,
+        )
     if now is None:
         now = time.time()
-    return evaluate_toggle_row(row, guild_id, command_name, member, channel_id,
-                               guild_owner_id, cooldowns, now)
+    return evaluate_toggle_row(
+        row,
+        guild_id,
+        command_name,
+        member,
+        channel_id,
+        guild_owner_id,
+        cooldowns,
+        now,
+        access_policy=access_policy,
+        default_access=default_access,
+        guild=guild,
+    )
 
 
 __all__ = (
     "TOGGLE_SELECT",
+    "POLICY_SELECT",
+    "resolve_command_default_access",
     "evaluate_toggle_row",
     "check_command_toggles",
     "load_toggle_row",
+    "load_access_policy_row",
+    "load_command_gate_rows",
 )

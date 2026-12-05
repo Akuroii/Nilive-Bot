@@ -1,11 +1,28 @@
+import math
 import os
 import time
 import secrets
 import requests
+from typing import Iterable
 from flask import session, redirect, url_for
 import aiosqlite
 from database import DB_PATH
 from dashboard.utils.async_utils import run_async
+from dashboard.oauth_vault import (
+    COMMAND_PERMISSIONS_OAUTH_SCOPE,
+    COMMAND_PERMISSIONS_OAUTH_SCOPES,
+    DEFAULT_OAUTH_SCOPES,
+    TokenVaultConfigError,
+    VaultTokenOutcome,
+    cleanup_expired_oauth_tokens,
+    delete_oauth_token,
+    get_valid_oauth_token,
+    has_required_scopes,
+    normalize_scopes,
+    store_oauth_tokens,
+    sync_oauth_session_expiry,
+    validate_token_encryption_config,
+)
 
 DISCORD_API   = "https://discord.com/api/v10"
 CLIENT_ID     = os.getenv("DISCORD_CLIENT_ID")
@@ -14,6 +31,7 @@ REDIRECT_URI  = os.getenv("DISCORD_REDIRECT_URI")
 
 SESSION_DURATION_DEFAULT  = 60 * 60 * 24
 SESSION_DURATION_REMEMBER = 60 * 60 * 24 * 7
+OAUTH_STATE_MAX_AGE_SECONDS = 600
 
 # Phase 0 Extension — Server Permission Gating (Sapphire-style)
 DISCORD_PERMISSION_ADMINISTRATOR = 0x8
@@ -68,6 +86,16 @@ BOT_INVITE_PERMISSIONS = os.getenv(
     "BOT_INVITE_PERMISSIONS", str(_DEFAULT_BOT_PERMISSIONS))
 
 
+def clear_pending_oauth_flow() -> None:
+    """Clear any pending OAuth state/step-up flow metadata from the Flask session."""
+    session.pop("oauth_state", None)
+    session.pop("oauth_issued_at", None)
+    session.pop("oauth_intent", None)
+    session.pop("oauth_expected_user_id", None)
+    session.pop("oauth_preserve_guild_id", None)
+    session.pop("oauth_remember", None)
+
+
 def get_discord_oauth_url(remember: bool = False) -> str:
     # SECURITY FIX: OAuth `state` parameter was previously never
     # generated or checked — a login CSRF gap where an attacker could
@@ -85,9 +113,12 @@ def get_discord_oauth_url(remember: bool = False) -> str:
     # the original authorize request. The choice is now threaded
     # through the session alongside the state token so it actually
     # survives the round trip — see consume_oauth_remember below.
+    clear_pending_oauth_flow()
     state = secrets.token_urlsafe(24)
     session["oauth_state"] = state
+    session["oauth_issued_at"] = time.time()
     session["oauth_remember"] = bool(remember)
+    session["oauth_intent"] = "login"
     client_id = os.getenv("DISCORD_CLIENT_ID") or CLIENT_ID
     redirect_uri = os.getenv("DISCORD_REDIRECT_URI") or REDIRECT_URI
     return (
@@ -100,23 +131,107 @@ def get_discord_oauth_url(remember: bool = False) -> str:
     )
 
 
+def get_discord_command_permissions_oauth_url(
+    *,
+    initiating_user_id: int,
+    guild_id: int,
+) -> str:
+    """Build single-use step-up OAuth URL requesting command-permission update scope."""
+    validate_token_encryption_config()
+    uid = int(initiating_user_id)
+    gid = int(guild_id)
+    if uid <= 0 or gid <= 0:
+        raise ValueError("initiating_user_id and guild_id must be positive integers.")
+    clear_pending_oauth_flow()
+    state = secrets.token_urlsafe(24)
+    session["oauth_state"] = state
+    session["oauth_issued_at"] = time.time()
+    session["oauth_intent"] = "command_permissions"
+    session["oauth_expected_user_id"] = uid
+    session["oauth_preserve_guild_id"] = gid
+    client_id = os.getenv("DISCORD_CLIENT_ID") or CLIENT_ID
+    redirect_uri = os.getenv("DISCORD_REDIRECT_URI") or REDIRECT_URI
+    scope_param = "+".join(COMMAND_PERMISSIONS_OAUTH_SCOPES)
+    return (
+        f"https://discord.com/oauth2/authorize"
+        f"?client_id={client_id}"
+        f"&redirect_uri={redirect_uri}"
+        f"&response_type=code"
+        f"&scope={scope_param}"
+        f"&state={state}"
+    )
+
+
 def verify_oauth_state(returned_state: str | None) -> bool:
     """
     Call from /callback before exchanging the code. Consumes the
-    stored state (single-use) so a replayed callback URL can't be
-    reused. Returns False on any mismatch or missing state — callers
-    should treat that as an auth failure and redirect back to /login,
-    never proceed.
+    stored state and issuance timestamp (single-use, max 600s TTL) so
+    a replayed or stale callback URL can't be reused. Returns False on
+    any mismatch, missing state, or expired TTL.
     """
     expected = session.pop("oauth_state", None)
-    if not expected or not returned_state:
+    raw_issued_at = session.pop("oauth_issued_at", None)
+    if (
+        not isinstance(expected, str)
+        or not expected
+        or not isinstance(returned_state, str)
+        or not returned_state
+    ):
         return False
-    return secrets.compare_digest(expected, returned_state)
+    if not secrets.compare_digest(expected, returned_state):
+        return False
+    if raw_issued_at is None:
+        return False
+    try:
+        issued_at = float(raw_issued_at)
+    except (TypeError, ValueError):
+        return False
+    if not math.isfinite(issued_at):
+        return False
+    age = time.time() - issued_at
+    return -5.0 <= age <= OAUTH_STATE_MAX_AGE_SECONDS
 
 
 def consume_oauth_remember() -> bool:
     """Pops the remember-me choice stashed by get_discord_oauth_url()."""
     return bool(session.pop("oauth_remember", False))
+
+
+def consume_oauth_flow_context(returned_state: str | None) -> dict:
+    """Atomically consume single-use OAuth state and step-up flow context."""
+    state_ok = verify_oauth_state(returned_state)
+    raw_intent = session.pop("oauth_intent", None)
+    raw_expected_uid = session.pop("oauth_expected_user_id", None)
+    raw_preserve_gid = session.pop("oauth_preserve_guild_id", None)
+    remember = consume_oauth_remember()
+    try:
+        expected_uid = int(raw_expected_uid) if raw_expected_uid is not None else None
+        if expected_uid is not None and expected_uid <= 0:
+            expected_uid = None
+    except (TypeError, ValueError):
+        expected_uid = None
+    try:
+        preserve_gid = int(raw_preserve_gid) if raw_preserve_gid is not None else None
+        if preserve_gid is not None and preserve_gid <= 0:
+            preserve_gid = None
+    except (TypeError, ValueError):
+        preserve_gid = None
+
+    if raw_intent == "login":
+        context_valid = expected_uid is None and preserve_gid is None
+    elif raw_intent == "command_permissions":
+        context_valid = expected_uid is not None and preserve_gid is not None
+    else:
+        context_valid = False
+
+    return {
+        "state_valid": bool(state_ok and context_valid),
+        "context_valid": context_valid,
+        "intent": raw_intent,
+        "expected_user_id": expected_uid,
+        "preserve_guild_id": preserve_gid,
+        "remember": remember,
+    }
 
 
 def exchange_code(code: str) -> dict | None:
@@ -361,6 +476,9 @@ def get_bot_invite_url(guild_id: int) -> str:
 
 def create_session(user: dict, remember_me: bool = False):
     duration = SESSION_DURATION_REMEMBER if remember_me else SESSION_DURATION_DEFAULT
+    session.pop("access_token", None)
+    session.pop("oauth_session_id", None)
+    clear_pending_oauth_flow()
     session.permanent = remember_me
     session["user"] = {
         "id":       user.get("id"),
@@ -378,10 +496,21 @@ def create_session(user: dict, remember_me: bool = False):
     session["csrf_token"] = secrets.token_hex(16)
 
 
+def _cleanup_current_session_oauth_token(*, sweep_expired: bool = False) -> None:
+    oauth_sid = session.get("oauth_session_id")
+    user_obj = session.get("user")
+    raw_uid = user_obj.get("id") if isinstance(user_obj, dict) else None
+    if oauth_sid and raw_uid is not None:
+        delete_oauth_token(oauth_sid, raw_uid)
+    if sweep_expired:
+        cleanup_expired_oauth_tokens()
+
+
 def is_session_valid() -> bool:
     if "user" not in session:
         return False
     if time.time() > session.get("expires_at", 0):
+        _cleanup_current_session_oauth_token(sweep_expired=True)
         session.clear()
         return False
     return True
@@ -392,11 +521,76 @@ def refresh_session_if_needed():
         return
     remaining = session.get("expires_at", 0) - time.time()
     if remaining < 60 * 60 * 24 * 3:
-        session["expires_at"] = time.time() + SESSION_DURATION_REMEMBER
+        new_expires_at = time.time() + SESSION_DURATION_REMEMBER
+        session["expires_at"] = new_expires_at
+        oauth_sid = session.get("oauth_session_id")
+        uid = current_user_id()
+        if oauth_sid and uid:
+            sync_oauth_session_expiry(oauth_sid, uid, new_expires_at)
 
 
 def clear_session():
+    _cleanup_current_session_oauth_token(sweep_expired=False)
     session.clear()
+
+
+def get_session_discovery_token() -> str:
+    """Resolve user Bearer token for non-privileged server-discovery routes.
+
+    Vault-backed sessions (``oauth_session_id`` present) NEVER fall back to
+    legacy ``session["access_token"]``. Only pre-deployment sessions lacking
+    ``oauth_session_id`` use the temporary read-only cookie fallback.
+    """
+    oauth_sid = session.get("oauth_session_id")
+    if oauth_sid:
+        # Scrub any lingering pre-upgrade cookie field once a session is vault-bound.
+        session.pop("access_token", None)
+        uid = current_user_id()
+        if not uid:
+            return ""
+        outcome = get_valid_oauth_token(
+            oauth_sid,
+            uid,
+            required_scopes=DEFAULT_OAUTH_SCOPES,
+        )
+        if outcome.ok and outcome.access_token:
+            return outcome.access_token
+        if outcome.status in ("missing", "session_expired", "reauth_required", "decryption_failed"):
+            session.pop("oauth_session_id", None)
+        return ""
+
+    legacy_token = session.get("access_token")
+    return legacy_token.strip() if isinstance(legacy_token, str) else ""
+
+
+def require_privileged_oauth_token(
+    required_scopes: str | Iterable[str] = COMMAND_PERMISSIONS_OAUTH_SCOPES,
+    *,
+    force_refresh: bool = False,
+) -> VaultTokenOutcome:
+    """Resolve a strictly server-side, user-bound, scope-verified OAuth token.
+
+    Never reads or accepts legacy ``session["access_token"]``.
+    """
+    validate_token_encryption_config()
+    if not is_session_valid():
+        return VaultTokenOutcome(ok=False, status="unauthenticated")
+    uid = current_user_id()
+    if not uid:
+        return VaultTokenOutcome(ok=False, status="unauthenticated")
+    oauth_sid = session.get("oauth_session_id")
+    if not oauth_sid or not isinstance(oauth_sid, str):
+        return VaultTokenOutcome(
+            ok=False,
+            status="legacy_session_unprivileged",
+            user_id=uid,
+        )
+    return get_valid_oauth_token(
+        oauth_sid,
+        uid,
+        required_scopes=required_scopes,
+        force_refresh=force_refresh,
+    )
 
 
 def login_required(f):

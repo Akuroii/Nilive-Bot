@@ -14,3 +14,4 @@ arabic-reshaper==3.0.1
 python-bidi==0.6.11
 uharfbuzz==0.56.2
 freetype-py==2.5.1
+cryptography==51.0.1

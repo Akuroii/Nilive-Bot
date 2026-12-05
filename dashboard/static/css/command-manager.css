@@ -618,3 +618,13 @@
     #command-manager-page .cmd-edit-panel,
     #command-manager-page .cmd-editor-backdrop { transition: none !important; animation: none !important; transform: none !important; }
 }
+
+/* Phase 2.1 Discord access policy controls, scoped to existing command drawers. */
+#command-manager-page .access-manager { margin: 0 0 18px; padding: 15px; border: 1px solid var(--cmd-panel-border); border-radius: 10px; background: rgba(6,12,23,.52); }
+#command-manager-page .access-manager h4 { margin: 0 0 8px; color: var(--text); }
+#command-manager-page .access-manager .access-summary, #command-manager-page .access-manager .access-details { color: var(--text2); font-size: 12px; line-height: 1.6; }
+#command-manager-page .access-manager .access-role-select { min-height: 92px; margin-bottom: 8px; }
+#command-manager-page .access-manager .access-status { min-height: 22px; margin: 8px 0; color: var(--text2); font-size: 12px; }
+#command-manager-page .cmd-uncatalogued-row .cmd-name-line { flex-wrap: wrap; }
+#command-manager-page .cmd-uncatalogued-row .cmd-row-name { white-space: normal; overflow-wrap: anywhere; word-break: break-word; }
+#command-manager-page .cmd-uncatalogued-row .cmd-meta-wrap { min-width: 0; }
