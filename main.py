@@ -354,6 +354,9 @@ async def sync_startup_commands(*, force: bool = False):
         if not force and getattr(bot, "_startup_commands_synced", False):
             return None
         synced = await bot.tree.sync()
+        from utils.command_catalog import publish_runtime_catalog
+        from database import DB_PATH
+        await publish_runtime_catalog(bot, DB_PATH)
         bot._startup_commands_synced = True
         return synced
 
@@ -574,6 +577,9 @@ async def sync(ctx):
 async def reload(ctx, cog: str):
     try:
         await bot.reload_extension(f"cogs.{cog}")
+        from utils.command_catalog import publish_runtime_catalog
+        from database import DB_PATH
+        await publish_runtime_catalog(bot, DB_PATH)
         await ctx.send(f"Reloaded cogs.{cog}")
     except Exception as e:
         await ctx.send(f"Failed: {e}")

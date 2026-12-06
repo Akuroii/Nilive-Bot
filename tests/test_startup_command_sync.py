@@ -15,6 +15,14 @@ os.environ.setdefault("DISCORD_TOKEN", "test.token.value-with-no-credential")
 import main
 
 
+@pytest.fixture(autouse=True)
+def runtime_catalog_sink(monkeypatch):
+    # Sync orchestration remains isolated from DB; persistence has integration coverage.
+    publisher = AsyncMock()
+    monkeypatch.setattr("utils.command_catalog.publish_runtime_catalog", publisher)
+    return publisher
+
+
 @pytest.mark.asyncio
 async def test_startup_sync_runs_once_after_success_and_skips_repeated_ready(monkeypatch):
     sync = AsyncMock(return_value=[object(), object()])

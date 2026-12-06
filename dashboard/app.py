@@ -2293,68 +2293,11 @@ def config_announcements():
 
 # ── Commands dashboard ─────────────────────────────────────────────────────────
 
-COMMAND_CATEGORIES = {
-    "Moderation": [
-        "kick", "ban", "unban", "timeout", "untimeout",
-        "warn", "warnings", "clearwarnings", "purge",
-        "lock", "unlock", "slowmode", "modlogs",
-        "massban", "lockdown", "unlockdown",
-    ],
-    "Economy": [
-        "wallet", "streak", "balance", "daily", "give", "convert", "richest",
-        "addcoins", "removecoins", "adddiamonds", "removediamonds",
-    ],
-    "Leveling": [
-        "rank", "leaderboard", "level", "setxp", "setlevel", "resetxp",
-        "resetleaderboard", "level_test_reset", "prestige",
-    ],
-    "Shop & Inventory": [
-        "shop", "inventory",
-    ],
-    "Tickets": [
-        "ticket_setup", "ticket_add", "ticket_remove", "ticket_close",
-    ],
-    "Reaction Roles": [
-        "reactionrole_create", "reactionrole_add",
-        "reactionrole_remove", "reactionrole_list",
-    ],
-    "Embed Builder": [
-        "embed_create", "embed_field", "embed_edit",
-        "embed_send", "embed_list", "embed_delete_template",
-    ],
-    "Triggers & Sticky": [
-        "trigger_add", "trigger_remove", "trigger_list", "trigger_toggle",
-        "sticky_set", "sticky_remove", "sticky_list",
-    ],
-    "Minigames": [
-        "minigames_setup", "minigames_spawn", "minigames_stats",
-    ],
-    "Missions": [
-        "missions", "mission_create", "mission_list", "mission_remove",
-    ],
-    "Events & MVP": [
-        "event_create", "event_list",
-        "mvp_scores", "mvp_setup", "mvp_force",
-    ],
-    "Creator & Alerts": [
-        "youtube_setup", "youtube_remove", "youtube_list",
-        "twitch_setup", "twitch_remove", "twitch_list",
-    ],
-    "Server Config": [
-        "boost_setup", "boosters", "boostcolor_add", "boostcolor_remove",
-        "boostcolor_list", "boostcolor", "welcome_setup", "welcome_test",
-        "botprofile_view", "backup_now", "backup_list",
-    ],
-    "Utility & Trade": [
-        "trade", "trade_history", "report_setup", "report_list",
-        "schedule_message", "schedule_list", "schedule_cancel",
-        # AFK pass (2026-09-23): the only prefix command in the bot. It rides
-        # the shared Commands-page architecture (command_toggles + settings
-        # endpoints); meta.prefix=True is what renders its name/usage as
-        # "!afk" and hides the alias UI (see manage/commands.html).
-        "afk",
-    ],
-}
+# Behavior-library labels only. Group access membership is verified against the
+# running bot snapshot AND Discord registry in command_access_routes.
+from utils.command_catalog import GROUPS as _COMMAND_GROUP_LABELS
+COMMAND_CATEGORIES = {group: list(names) for group, names in _COMMAND_GROUP_LABELS.items()}
+COMMAND_CATEGORIES["Prefix commands"] = ["afk"]
 
 COMMAND_METADATA = {
     "backup_now": {"desc": "Trigger an immediate DB backup (owner only)", "params": []},
@@ -3547,10 +3490,17 @@ async def _upsert_command_access_policy_db(
     role_ids: list[str],
     updated_by: int,
     updated_at: str,
+    expected_policy_marker=None,
 ) -> None:
     role_ids_json = json.dumps([str(rid) for rid in role_ids], separators=(",", ":"))
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("PRAGMA busy_timeout=5000")
+        await db.execute("BEGIN IMMEDIATE")
+        if expected_policy_marker is not None:
+            cursor = await db.execute("SELECT discord_command_id,access_mode,role_ids_json,updated_by,updated_at FROM command_access_policies WHERE guild_id=? AND command_name=?", (guild_id, command_name))
+            row = await cursor.fetchone()
+            if (list(row) if row else None) != expected_policy_marker[0]:
+                raise RuntimeError("Policy was superseded before commit")
         await db.execute(
             """
             INSERT INTO command_access_policies
@@ -3577,10 +3527,25 @@ async def _upsert_command_access_policy_db(
         await db.commit()
 
 
+async def _delete_command_access_policy_db(guild_id, command_name, baseline):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        cursor = await db.execute("SELECT guild_id,command_name,discord_command_id,access_mode,role_ids_json,updated_by,updated_at FROM command_access_policies WHERE guild_id=? AND command_name=?", (guild_id, command_name))
+        current = await cursor.fetchone()
+        if current != baseline:
+            raise RuntimeError("Policy changed before restoring defaults")
+        await db.execute("DELETE FROM command_access_policies WHERE guild_id=? AND command_name=?", (guild_id,command_name))
+        await db.commit()
+
+
 @app.route("/api/commands/access", methods=["GET"])
 @rate_limit(30, 60)
 @require_api_permission(LEVEL_OWNER)
 def api_commands_access_list():
+    return _command_access_payload()
+
+
+def _command_access_payload(*, force_refresh=False):
     from dashboard.utils.discord_command_permissions import (
         CommandAccessValidationError,
         DiscordCommandApiError,
@@ -3601,7 +3566,7 @@ def api_commands_access_list():
     if not guild_id:
         return jsonify({"success": False, "code": "no_guild_selected", "error": "No server selected."}), 400
 
-    refresh = request.args.get("refresh", "").strip().lower() in ("1", "true", "yes")
+    refresh = force_refresh or request.args.get("refresh", "").strip().lower() in ("1", "true", "yes")
     if refresh:
         global_refresh = allow_global_registry_forced_refresh()
         global_refresh_throttled = not global_refresh
@@ -3764,6 +3729,25 @@ def api_commands_access_list():
 @rate_limit(20, 60)
 @require_api_permission(LEVEL_OWNER)
 def api_commands_access_update(command_name: str):
+    from dashboard.utils import command_access_service as service
+    guild_id = get_session_guild_id()
+    if not guild_id:
+        return jsonify(success=False, error="No server selected."), 400
+    command_name = (command_name or "").strip()
+    if command_name.startswith("/"):
+        command_name = command_name[1:].strip()
+    try:
+        with service.writer(DB_PATH, guild_id, command_name):
+            response = app.make_response(_apply_command_access(command_name))
+            if response.status_code == 200:
+                service.forget_inheritance(DB_PATH, guild_id, command_name.lstrip("/"))
+            return response
+    except service.AccessConflict as exc:
+        return jsonify(success=False, code="command_access_conflict", error=str(exc)), 409
+
+
+def _apply_command_access(command_name: str, supplied_data=None, *, reset_default=False, saved_at_override=None, expected_overrides=None, expected_policy_marker=None):
+    """Shared verified single-command primitive; caller holds SQLite writer reservation."""
     from dashboard.utils.discord_command_permissions import (
         CommandAccessValidationError,
         DiscordCommandApiError,
@@ -3778,6 +3762,7 @@ def api_commands_access_update(command_name: str):
         fetch_guild_command_permissions,
         fetch_live_guild_auth_snapshot,
         invalidate_guild_command_permissions_cache,
+        normalize_permission_tuples,
         put_and_verify_command_permissions,
         utc_iso_now,
         validate_policy_request,
@@ -3800,7 +3785,7 @@ def api_commands_access_update(command_name: str):
     if not acting_uid:
         return jsonify({"success": False, "code": "unauthenticated", "error": "Not logged in."}), 401
 
-    data = request.get_json(silent=True)
+    data = supplied_data if supplied_data is not None else request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify({"success": False, "code": "invalid_json", "error": "JSON object body is required."}), 400
 
@@ -3893,6 +3878,12 @@ def api_commands_access_update(command_name: str):
                     "error": f"/{clean_cmd} is locked (fail-closed) until explicitly classified.",
                 }), 403
 
+            from utils.command_catalog import read_runtime_catalog, COMMAND_GROUP
+            runtime_catalog = read_runtime_catalog(DB_PATH)
+            runtime_command = runtime_catalog.get(clean_cmd) if runtime_catalog else None
+            if not runtime_command or not COMMAND_GROUP.get(clean_cmd) or runtime_command.get("group") != COMMAND_GROUP.get(clean_cmd):
+                return jsonify(success=False, code="command_access_conflict", error="Runtime catalog is unavailable or command is not verified. Synchronize the bot and refresh."), 409
+
             # 4. Fresh live Discord preflight: guild membership, user permissions, timeout status,
             #    role existence, user role hierarchy (NOT bot role), non-Admin command usability,
             #    and channel/user override resource authority.
@@ -3920,6 +3911,9 @@ def api_commands_access_update(command_name: str):
             guild_id, clean_mode, validated_role_ids
         )
 
+        if reset_default:
+            desired_permissions = []
+
         # 5. Block access-widening application-level overrides before administrators/roles
         app_analysis = analyze_application_level_overrides(
             guild_id,
@@ -3931,7 +3925,7 @@ def api_commands_access_update(command_name: str):
             target_mode=clean_mode,
             selected_role_ids=validated_role_ids,
         )
-        if app_analysis["has_conflict"]:
+        if not reset_default and app_analysis["has_conflict"]:
             return jsonify({
                 "success": False,
                 "code": "app_level_conflict",
@@ -3943,6 +3937,9 @@ def api_commands_access_update(command_name: str):
                 "conflicting_role_ids": app_analysis["conflicting_role_ids"],
                 "conflicting_user_ids": app_analysis["conflicting_user_ids"],
             }), 409
+
+        if expected_overrides is not None and normalize_permission_tuples(existing_cmd_overrides) != normalize_permission_tuples(expected_overrides):
+            return jsonify(success=False, code="command_access_conflict", error="Discord overrides changed after preview. Retry with fresh state."), 409
 
         # 6. Protect existing command-level user/channel overrides unless confirm_replace=true
         replaceable = detect_replaceable_command_overrides(guild_id, existing_cmd_overrides)
@@ -4005,15 +4002,23 @@ def api_commands_access_update(command_name: str):
                 "error": "Local policy database is currently unavailable. No Discord changes were made.",
             }), 503
 
+        if expected_policy_marker is not None:
+            actual_marker = list(baseline_policy_row[2:]) if baseline_policy_row else None
+            if actual_marker != expected_policy_marker[0]:
+                return jsonify(success=False, code="command_access_conflict", error="Local policy changed before application."), 409
+
         # 8. Single-command PUT to Discord + strict identity & tuple verification (no SQLite lock held)
         try:
-            verified_discord_overrides = put_and_verify_command_permissions(
-                application_id=app_id,
-                guild_id=guild_id,
-                command_id=live_cmd["id"],
-                user_access_token=token_outcome.access_token,
-                permissions_payload=desired_permissions,
-            )
+            if normalize_permission_tuples(existing_cmd_overrides) == normalize_permission_tuples(desired_permissions):
+                verified_discord_overrides = list(existing_cmd_overrides)
+            else:
+                verified_discord_overrides = put_and_verify_command_permissions(
+                    application_id=app_id,
+                    guild_id=guild_id,
+                    command_id=live_cmd["id"],
+                    user_access_token=token_outcome.access_token,
+                    permissions_payload=desired_permissions,
+                )
         except DiscordCommandApiError as err:
             if err.http_status == 401:
                 oauth_sid = session.get("oauth_session_id")
@@ -4028,7 +4033,7 @@ def api_commands_access_update(command_name: str):
             return _json_discord_cmd_error(err)
 
         # 9. Persist confirmed policy in SQLite; verify ambiguous commits before any compensation
-        saved_at = _next_unique_policy_updated_at(
+        saved_at = saved_at_override or _next_unique_policy_updated_at(
             utc_iso_now(),
             baseline_policy_row[6] if baseline_policy_row is not None else None,
         )
@@ -4045,19 +4050,26 @@ def api_commands_access_update(command_name: str):
             str(saved_at),
         )
 
+        if reset_default:
+            intended_row = None
+
         persisted_ok = False
         try:
-            run_async(
-                _upsert_command_access_policy_db(
-                    guild_id=guild_id,
-                    command_name=clean_cmd,
-                    discord_command_id=live_cmd["id"],
-                    access_mode=clean_mode,
-                    role_ids=validated_role_ids,
-                    updated_by=acting_uid,
-                    updated_at=saved_at,
+            if reset_default:
+                run_async(_delete_command_access_policy_db(guild_id, clean_cmd, baseline_policy_row))
+            else:
+                run_async(
+                    _upsert_command_access_policy_db(
+                        guild_id=guild_id,
+                        command_name=clean_cmd,
+                        discord_command_id=live_cmd["id"],
+                        access_mode=clean_mode,
+                        role_ids=validated_role_ids,
+                        updated_by=acting_uid,
+                        updated_at=saved_at,
+                        expected_policy_marker=[list(baseline_policy_row[2:]) if baseline_policy_row else None],
+                    )
                 )
-            )
             persisted_ok = True
         except Exception as db_exc:
             # Re-read SQLite before rolling back so we never clobber an ambiguous commit
@@ -4120,6 +4132,9 @@ def api_commands_access_update(command_name: str):
                 )
                 compensated = False
                 try:
+                    latest_overrides = fetch_guild_command_permissions(guild_id, application_id=app_id, refresh=True)["command_overrides"].get(live_cmd["id"], [])
+                    if normalize_permission_tuples(latest_overrides) != normalize_permission_tuples(desired_permissions):
+                        raise RuntimeError("Discord permissions changed; refusing stale compensation")
                     put_and_verify_command_permissions(
                         application_id=app_id,
                         guild_id=guild_id,
@@ -4216,6 +4231,10 @@ def api_commands_access_update(command_name: str):
             registered_slash_command=live_meta["category"] != "X",
         ),
     })
+
+
+from dashboard.utils.command_access_routes import register as _register_command_groups
+_register_command_groups(app, globals())
 
 
 # ── Config: Access ─────────────────────────────────────────────────────────────
