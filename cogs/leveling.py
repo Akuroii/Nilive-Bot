@@ -2524,7 +2524,7 @@ class Leveling(commands.Cog):
                 "No XP data yet.", ephemeral=True)
             return
 
-        embed = discord.Embed(title="⭐ XP Leaderboard",
+        embed = discord.Embed(title="⭐ Leaderboard",
                               color=0x7c5cbf)
         medals = ["🥇", "🥈", "🥉"]
         # Finalized Prestige: display each member's EFFECTIVE tier (VI for
