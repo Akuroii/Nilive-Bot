@@ -146,6 +146,20 @@ window.NERO = window.NERO || {};
             var selectedProductId = null;
             var actionMenuTargetIndex = 0;
             var emojiInFlight = false;
+            // Phase A (Message First): auto-preview + auto-save timers. Both are
+            // plain debounce timers cleared on destroy; delays are tunable via
+            // #sd-root data attributes (used by the live-UX harness).
+            var autosaveStatus = root.querySelector('#sd-autosave-status');
+            var autoPreviewTimer = null;
+            var autosaveTimer = null;
+            var autoPreviewMs = 400;
+            var autosaveMs = 1500;
+            try {
+                var attrPreviewMs = parseInt(root.getAttribute('data-auto-preview-ms'), 10);
+                if (isFinite(attrPreviewMs) && attrPreviewMs >= 0) autoPreviewMs = attrPreviewMs;
+                var attrAutosaveMs = parseInt(root.getAttribute('data-autosave-ms'), 10);
+                if (isFinite(attrAutosaveMs) && attrAutosaveMs >= 0) autosaveMs = attrAutosaveMs;
+            } catch (_e) { /* attribute tuning is optional */ }
 
             try { limits = JSON.parse(root.getAttribute('data-limits') || '{}'); } catch (_e) { limits = {}; }
             if (modeSelect && !modeSelect.value) modeSelect.value = 'per_product';
@@ -251,6 +265,83 @@ window.NERO = window.NERO || {};
                         ? (dirty ? 'New unsaved design' : 'New design')
                         : 'Editing saved design #' + currentDesignId;
                 }
+                scheduleAutosave();
+            }
+
+            // ── Phase A (Message First): live preview + auto-save ────────────
+            // Debounced timers drive both features. Where no timer API exists
+            // (some minimal embedders/tests), both degrade to the previous
+            // manual-only behavior instead of breaking the editor.
+            var hasTimers = typeof setTimeout === 'function' && typeof clearTimeout === 'function';
+            function setAutosaveStatus(text, kind) {
+                if (!autosaveStatus) return;
+                autosaveStatus.textContent = text || '';
+                autosaveStatus.className = 'sd-autosave' + (kind ? ' sd-autosave-' + kind : '');
+            }
+
+            function scheduleAutoPreview() {
+                if (destroyed || !hasTimers) return;
+                if (autoPreviewTimer !== null) { clearTimeout(autoPreviewTimer); autoPreviewTimer = null; }
+                autoPreviewTimer = setTimeout(function () {
+                    autoPreviewTimer = null;
+                    if (destroyed || ctx.isDestroyed()) return;
+                    // A synchronous throw from a fetch implementation must never
+                    // escape a timer and break the page.
+                    try { validateActionDraft(); } catch (_e) { /* keep the draft usable */ }
+                }, autoPreviewMs);
+            }
+
+            function scheduleAutosave() {
+                if (destroyed || !hasTimers || suppressDirty || !dirty) return;
+                if (autosaveTimer !== null) { clearTimeout(autosaveTimer); autosaveTimer = null; }
+                setAutosaveStatus('Unsaved changes — auto-save pending…', 'busy');
+                autosaveTimer = setTimeout(function () {
+                    autosaveTimer = null;
+                    if (destroyed || ctx.isDestroyed() || suppressDirty || !dirty) return;
+                    try { performAutosave(); } catch (_e) {
+                        setAutosaveStatus('Auto-save failed.', 'error');
+                    }
+                }, autosaveMs);
+            }
+
+            // Deliberate sibling of the Save button handler below: same
+            // envelope and the same deleted-design guards, but WITHOUT the
+            // editor re-normalization (restoreSavedDesign) — an auto-save
+            // persists the exact snapshot the user is looking at, and never
+            // re-renders or re-previews underneath them mid-flow. The manual
+            // button keeps its exact wording, name check and normalization.
+            function performAutosave() {
+                if (!hasMeaningfulDraft()) return;
+                var name = String(designNameInput && designNameInput.value || '').trim();
+                if (!name) {
+                    name = 'Shop design ' + new Date().toISOString().slice(0, 16).replace('T', ' ');
+                    if (designNameInput) designNameInput.value = name;
+                }
+                setAutosaveStatus('Auto-saving…', 'busy');
+                var body = currentDesignSnapshot();
+                if (currentDesignId !== null) body.id = currentDesignId;
+                var requestSequence = ++saveRequestSequence;
+                requestJSON(DESIGNS_URL, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(body),
+                }).then(function (data) {
+                    if (destroyed || ctx.isDestroyed() || requestSequence !== saveRequestSequence) return;
+                    if (!data || !data.success || !data.design) throw new Error((data && (data.error || data.message)) || 'Design could not be saved.');
+                    var record = data.design;
+                    if (deletedDesignIds[Number(record.id)] === true) return;
+                    upsertSavedDesign(record);
+                    setDesignSelection(String(record.id));
+                    setSavedBaseline(record);
+                    refreshDirtyState();
+                    setAutosaveStatus('Auto-saved ✓', 'ok');
+                    setDesignStatus('Design saved.');
+                    updateDesignControls();
+                }).catch(function (error) {
+                    if (destroyed || ctx.isDestroyed() || requestSequence !== saveRequestSequence) return;
+                    if (body.id != null && deletedDesignIds[Number(body.id)] === true) return;
+                    setAutosaveStatus('Auto-save failed: ' + (error && error.message ? error.message : 'unknown error'), 'error');
+                });
             }
 
             function setSavedBaseline(record) {
@@ -561,6 +652,9 @@ window.NERO = window.NERO || {};
                     editRevision += 1;
                     refreshDirtyState();
                 }
+                // Phase A: the preview is live — a settled edit rebuilds it
+                // automatically through the same validate/preview pipeline.
+                scheduleAutoPreview();
             }
 
             function renderCompletePreview(preview) {
@@ -2155,6 +2249,8 @@ window.NERO = window.NERO || {};
 
             this._cleanup = function () {
                 destroyed = true; loadSequence += 1; actionValidationSequence += 1; optionFamilySequence += 1;
+                if (autoPreviewTimer !== null) { clearTimeout(autoPreviewTimer); autoPreviewTimer = null; }
+                if (autosaveTimer !== null) { clearTimeout(autosaveTimer); autosaveTimer = null; }
                 if (unsubscribeDocument) unsubscribeDocument();
                 if (previewApi) previewApi.destroy();
                 if (rail) rail.destroy(); if (inspector) inspector.destroy(); if (editorStore) editorStore.destroy();

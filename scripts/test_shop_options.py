@@ -133,21 +133,21 @@ class ShopOptionTests(unittest.TestCase):
         execute("UPDATE shop_items SET enabled=0 WHERE id=?", (disabled,))
         source = Path(__file__).resolve().parents[1] / "cogs/shop.py"
         self.assertIn("AND option_of_id IS NULL", source.read_text())
-        # Exercise the actual command callback, including both the listing
-        # fields and its direct-buy button view.
+        # F1 (closed 2026-12-06 — decision D1): the standalone /shop listing
+        # command was an INTENTIONAL removal, not a regression. Members buy
+        # through published Design messages (the shop_buy_<id> handles the
+        # design contract resolves below) and manage owned items via
+        # /inventory. This harness guards that decision instead of
+        # exercising a surface the product no longer has: /shop must stay
+        # gone, /inventory must stay present. Every commerce contract this
+        # test always owned — the root-only listing query, the root-only
+        # catalog payload and the root-only preview resolution — is
+        # unchanged below.
         from cogs.shop import Shop
-        response = SimpleNamespace(send_message=AsyncMock())
-        interaction = SimpleNamespace(
-            guild=SimpleNamespace(id=GUILD, name="Test Guild"),
-            user=SimpleNamespace(id=USER, roles=[]), response=response)
-        asyncio.run(Shop.shop.callback(None, interaction))
-        kwargs = response.send_message.await_args.kwargs
-        listed_names = [field.name for field in kwargs["embed"].fields]
-        button_ids = [item.custom_id for item in kwargs["view"].children]
-        self.assertTrue(any("Sword" in name for name in listed_names))
-        self.assertFalse(any("Sword option" in name for name in listed_names))
-        self.assertFalse(any("Disabled root" in name for name in listed_names))
-        self.assertEqual(button_ids, [f"shop_buy_{root}"])
+        self.assertFalse(hasattr(Shop, "shop"),
+                         "/shop is an intentional removal (decision D1); do not re-add it")
+        self.assertTrue(hasattr(Shop, "inventory"),
+                        "/inventory remains the member item-management command")
         listed = rows("SELECT id FROM shop_items WHERE guild_id=? AND enabled=1 "
                       "AND option_of_id IS NULL ORDER BY featured DESC, price ASC", (GUILD,))
         self.assertIn((root,), listed)

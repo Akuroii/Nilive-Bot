@@ -8,6 +8,13 @@
         var list = root.querySelector('#sd-publication-list');
         var status = root.querySelector('#sd-publication-status');
         var recheck = root.querySelector('#sd-publication-recheck');
+        // Phase A (Message First): readiness checklist + channel picker. The
+        // numeric Channel ID input and the Publish gate logic are unchanged;
+        // the picker only fills the input, and the checklist only explains.
+        var readinessList = root.querySelector('#sd-readiness');
+        var publishReason = root.querySelector('#sd-publish-reason');
+        var channelPicker = root.querySelector('#sd-publish-channel-picker');
+        var channelsRequested = false;
         if (!select || !button || button.dataset.publicationBound) return;
         button.dataset.publicationBound = '1';
         var csrf = window.__CSRF_TOKEN__ || '';
@@ -21,6 +28,67 @@
         var publicationListDesign = null;
         var publicationListState = 'idle';
         button.disabled = true;
+        function channelValue() {
+            return String((channel && channel.value || '')).trim();
+        }
+        function channelIsValid() {
+            return /^\d{17,20}$/.test(channelValue());
+        }
+        function readinessItems() {
+            var items = [];
+            items.push({
+                ok: !!select.value,
+                text: select.value
+                    ? 'A saved design is selected (#' + select.value + ').'
+                    : 'Select a saved design first — publishing always sends the saved snapshot.',
+            });
+            var listOk = publicationListState === 'loaded' && publicationListDesign === select.value;
+            items.push({
+                ok: listOk,
+                text: listOk
+                    ? 'The publication list for this design is loaded.'
+                    : (publicationListState === 'failed'
+                        ? 'The publication list could not load — reselect the design to retry.'
+                        : 'Waiting for this design’s publication list to load.'),
+            });
+            items.push({
+                ok: channelIsValid(),
+                text: channelIsValid()
+                    ? 'Channel ' + channelValue() + ' is a valid channel ID.'
+                    : 'Pick a channel from the list (or type its 17–20 digit ID).',
+            });
+            var uncertain = !!uncertainPublishContexts[publishContextKey(select.value, channelValue())] ||
+                !!pendingChannels[channelValue()] || !!pendingChannels[String(Number(channelValue()))];
+            items.push({
+                state: uncertain ? 'warn' : 'ok',
+                ok: !uncertain,
+                text: uncertain
+                    ? 'A pending or uncertain publication exists for this design and channel — sending again can duplicate the message.'
+                    : 'No pending or uncertain publication blocks this design and channel.',
+            });
+            return items;
+        }
+        function renderReadiness() {
+            if (!readinessList) return;
+            readinessList.textContent = '';
+            var items = readinessItems();
+            var firstBlocked = '';
+            items.forEach(function (item) {
+                var li = document.createElement('li');
+                var kind = item.state === 'warn' ? 'warn' : (item.ok ? 'ok' : 'blocked');
+                li.className = 'sd-ready-' + kind;
+                li.textContent = item.text;
+                readinessList.appendChild(li);
+                if (!item.ok && kind === 'blocked' && !firstBlocked) firstBlocked = item.text;
+            });
+            if (publishReason) {
+                publishReason.textContent = button.disabled
+                    ? (firstBlocked || 'Publishing is not available yet.')
+                    : (channelIsValid() ? 'Ready to publish this saved design.' : '');
+            }
+            if (button.disabled && firstBlocked) button.title = firstBlocked;
+            else if (!button.disabled) button.title = channelIsValid() ? '' : 'The channel ID is still missing or invalid.';
+        }
         function syncPublishButton() {
             if (recheck) {
                 recheck.disabled = recheckInFlight || !select.value || publicationListState !== 'loaded' ||
@@ -28,7 +96,60 @@
             }
             button.disabled = publishInFlight || !select.value || publicationListState !== 'loaded' ||
                 publicationListDesign !== select.value;
+            renderReadiness();
         }
+        function fireInput(el) {
+            if (!el) return;
+            try {
+                if (typeof Event === 'function' && el.dispatchEvent) {
+                    el.dispatchEvent(new Event('input', { bubbles: true }));
+                    return;
+                }
+            } catch (_e) { /* fall through */ }
+            if (typeof el.dispatch === 'function') el.dispatch('input');
+        }
+        function loadChannelsOnce() {
+            if (channelsRequested || !channelPicker) return;
+            channelsRequested = true;
+            fetch('/api/guild/channels', { credentials: 'same-origin' }).then(function (r) {
+                return r.json();
+            }).then(function (data) {
+                if (!channelPicker) return;
+                var results = (data && data.results) || [];
+                channelPicker.textContent = '';
+                var placeholder = document.createElement('option');
+                placeholder.value = '';
+                placeholder.textContent = results.length ? 'Select a channel…' : 'No text channels found';
+                channelPicker.appendChild(placeholder);
+                results.forEach(function (c) {
+                    if (!c || c.id === undefined || c.id === null) return;
+                    var option = document.createElement('option');
+                    option.value = String(c.id);
+                    option.textContent = '#' + (c.text || c.name || String(c.id));
+                    channelPicker.appendChild(option);
+                });
+                if (channelIsValid()) channelPicker.value = channelValue();
+            }).catch(function () {
+                if (!channelPicker) return;
+                channelPicker.textContent = '';
+                var option = document.createElement('option');
+                option.value = '';
+                option.textContent = 'Channel list unavailable — type the ID';
+                channelPicker.appendChild(option);
+            });
+        }
+        if (channelPicker) {
+            channelPicker.addEventListener('focus', loadChannelsOnce);
+            channelPicker.addEventListener('mousedown', loadChannelsOnce);
+            channelPicker.addEventListener('change', function () {
+                var picked = String(channelPicker.value || '');
+                if (!picked) return;
+                if (channel) channel.value = picked;
+                fireInput(channel);
+                syncPublishButton();
+            });
+        }
+        if (channel) channel.addEventListener('input', syncPublishButton);
         function publishContextKey(designId, channelId) {
             return String(designId) + ':' + String(channelId);
         }
