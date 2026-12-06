@@ -2052,6 +2052,12 @@ async def test_blocked_conflicts_do_not_stall_the_scan_or_starve_removable_ones(
     check("stall(blocked): the per-tick budget is never exceeded",
           all(t["actions"] <= RR.RECONCILE_MAX_ACTIONS for t in ticks),
           str([t["actions"] for t in ticks]))
+    passes = sum(1 for t in ticks if t["scanned"])
+    read_bound = passes + 2 * len(removable)
+    check("stall(blocked): member reads track removals, not the 25 blocked "
+          "conflicts (one shared read per pass + decide/confirm per removal)",
+          first.fetch_count <= read_bound,
+          f"fetch_count={first.fetch_count} bound={read_bound}")
 
 
 async def test_failing_removals_do_not_stall_the_scan_and_stay_retryable():
@@ -2156,6 +2162,130 @@ async def test_legitimately_kept_conflicts_do_not_stall_the_scan():
           f"{first.remove_calls} / {len(pending_rows())}")
     check("stall(kept): only the real removal was charged to the budget",
           ticks[0]["actions"] == 1, str(ticks[0]))
+    check("stall(kept): 26 conflicts cost ONE authoritative member read, "
+          "not one per conflict",
+          first.fetch_count == 1, f"fetch_count={first.fetch_count}")
+
+
+# ── D3: authoritative member reads are bounded per member, not per conflict ──
+
+async def _kept_member_fetch_count(conflict_count):
+    """Scan one member whose conflicts are ALL legitimately owned."""
+    await reset_database()
+    guild = PageGuild()
+    bot = Bot(guild)
+    conflicts = [guild.add_role(6500 + i, position=5).id
+                 for i in range(conflict_count)]
+    future = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
+    for role_id in conflicts:
+        db_exec("INSERT INTO timed_holdings (guild_id,user_id,item_name,"
+                "item_type,quantity,role_id,expires_at) VALUES (?,?,?,?,1,?,?)",
+                (GUILD, USER, "Timed", "role", role_id, future))
+    member = guild.cached(Member(guild, user_id=USER, roles=[KEEP] + conflicts))
+    await add_rule(KEEP, conflicts)
+    ticks = 0
+    while ticks < 6:
+        ticks += 1
+        if (await RR.reconcile_guild_batch(bot, guild))["status"] == "completed":
+            break
+    state = await RR.get_reconcile_state(GUILD)
+    return member, state, ticks, len(conflicts)
+
+
+async def test_kept_conflicts_cost_a_bounded_number_of_member_reads():
+    """The member-read cost must not scale with the number of conflicts held."""
+    small, small_state, small_ticks, _ = await _kept_member_fetch_count(26)
+    large, large_state, large_ticks, _ = await _kept_member_fetch_count(45)
+
+    check("reads: 26 owned conflicts cost one member read",
+          small.fetch_count == 1 and small_state["status"] == "completed",
+          f"fetch_count={small.fetch_count} / {small_state}")
+    check("reads: 45 owned conflicts still cost one member read (no per-conflict "
+          "API request)",
+          large.fetch_count == 1 and large_state["status"] == "completed",
+          f"fetch_count={large.fetch_count} / {large_state}")
+    check("reads: neither size issued a Discord removal",
+          small.remove_calls == [] and large.remove_calls == [],
+          f"{small.remove_calls} / {large.remove_calls}")
+
+
+async def test_a_later_member_is_read_and_processed_after_a_kept_heavy_member():
+    await reset_database()
+    guild = PageGuild()
+    bot = Bot(guild)
+    conflicts = [guild.add_role(6600 + i, position=5).id for i in range(30)]
+    future = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
+    for role_id in conflicts:
+        db_exec("INSERT INTO timed_holdings (guild_id,user_id,item_name,"
+                "item_type,quantity,role_id,expires_at) VALUES (?,?,?,?,1,?,?)",
+                (GUILD, USER, "Timed", "role", role_id, future))
+    first = guild.cached(Member(guild, user_id=USER, roles=[KEEP] + conflicts))
+    later = guild.cached(Member(guild, user_id=8401, roles=[KEEP, conflicts[0]]))
+    await add_rule(KEEP, conflicts)
+
+    ticks = 0
+    while ticks < 6:
+        ticks += 1
+        if (await RR.reconcile_guild_batch(bot, guild))["status"] == "completed":
+            break
+    state = await RR.get_reconcile_state(GUILD)
+
+    check("reads: the kept-heavy member finishes in one pass",
+          ticks == 1 and state["status"] == "completed"
+          and state["next_after_user_id"] == 8401, f"{ticks} / {state}")
+    check("reads: the following member is read and cleaned in that pass",
+          later.role_ids() == {KEEP} and later.fetch_count >= 1,
+          f"{sorted(later.role_ids())} / fetch_count={later.fetch_count}")
+    check("reads: the kept member cost one read and no Discord call",
+          first.fetch_count == 1 and first.remove_calls == [],
+          f"fetch_count={first.fetch_count} / {first.remove_calls}")
+
+
+async def test_the_removal_decision_still_rereads_the_member_under_the_slot_lock():
+    """A shared read must never be enough to remove something.
+
+    The member is read once to classify (no entitlement yet), then an equip
+    records its entitlement before the removal path re-reads. If the removal
+    were decided on the shared read, the just-equipped role would be stripped.
+    """
+    await reset_database()
+    await add_rule(KEEP, [CONFLICT_B, CONFLICT_C])
+    guild = PageGuild()
+    bot = Bot(guild)
+    member = guild.cached(Member(guild, user_id=USER,
+                                 roles=[KEEP, CONFLICT_B, CONFLICT_C]))
+
+    reads = {"n": 0}
+
+    async def equip_on_the_second_read():
+        reads["n"] += 1
+        if reads["n"] == 1:
+            # Keep the hook armed: the equip lands on the NEXT read, i.e. the
+            # one the removal path takes inside the slot lock.
+            member.on_fetch = equip_on_the_second_read
+            return
+        db_exec("INSERT INTO inventory_items (guild_id,user_id,item_name,"
+                "item_type,quantity,metadata,source) VALUES (?,?,?,?,1,?,?)",
+                (GUILD, USER, "Flame", "role",
+                 json.dumps({"role_id": CONFLICT_B}), "shop"))
+        db_exec("INSERT INTO equipped_roles (guild_id,user_id,item_name,"
+                "role_id,entry_key) VALUES (?,?,?,?,NULL)",
+                (GUILD, USER, "Flame", CONFLICT_B))
+
+    member.on_fetch = equip_on_the_second_read
+    summary = await RR.reconcile_guild_batch(bot, guild)
+
+    check("race: the role equipped after the shared read is NOT removed",
+          CONFLICT_B in member.role_ids(), str(sorted(member.role_ids())))
+    check("race: the other conflict was still removed in the same pass",
+          summary["removed"] == 1 and CONFLICT_C not in member.role_ids(),
+          f"{summary} / {sorted(member.role_ids())}")
+    check("race: the removal decision re-read the member (shared read was not "
+          "trusted)",
+          reads["n"] == 2 and member.fetch_count >= 2,
+          f"hook_reads={reads['n']} fetch_count={member.fetch_count}")
+    check("race: only the removal that passed the fresh gate reached Discord",
+          member.remove_calls == [[CONFLICT_C]], str(member.remove_calls))
 
 
 # ── Sweep reporting: the bounded in-flight action reaches the production log ──

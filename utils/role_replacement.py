@@ -955,6 +955,16 @@ async def _clear_pending(guild_id: int, user_id: int, role_id: int) -> bool:
         return bool(cursor.rowcount)
 
 
+async def _clear_member_pending(guild_id: int, user_id: int) -> int:
+    """Drop every retry row of one member in a single statement."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute(
+            "DELETE FROM role_replacement_pending WHERE guild_id=? AND user_id=?",
+            (int(guild_id), int(user_id)))
+        await db.commit()
+        return int(cursor.rowcount or 0)
+
+
 async def pending_removals(*, guild_id: int | None = None,
                            limit: int = 200, offset: int = 0) -> list[dict]:
     """A window over the pending removals, least-attempted first.
@@ -1499,6 +1509,19 @@ async def reconcile_member(bot, member, *, rules: dict[str, dict] | None = None,
     forever. Without that, a member holding more conflicts than the per-tick
     budget - the first ones non-removable - would stop the whole guild's scan.
 
+    Member reads are bounded too. ``_remove_role_verified`` takes one
+    authoritative member read to decide and one to confirm, which is right for
+    a single action but would mean one HTTP member-fetch PER CONFLICT for a
+    member with many of them - and a "kept" decision never spends the removal
+    budget, so nothing bounded it. So when a member has more than one conflict
+    left to look at, this pass takes ONE read and uses it only to classify
+    conflicts that need no removal (kept by ownership, already gone, keep role
+    gone). A classification can only ever decline to act, so a stale answer is
+    safe, and every "go" still runs the full verified path, which re-reads the
+    member under ``slot_lock`` before it decides again. Member-fetch requests
+    per member pass are therefore 1 + (2 per removal actually issued), not one
+    per conflict.
+
     ``token`` is passed through to the per-action configuration guard. Returns
     ``actions`` (budget spent), ``deferred`` (obligations already recorded),
     ``complete`` and ``stale`` (the committed configuration stopped the work).
@@ -1522,7 +1545,26 @@ async def reconcile_member(bot, member, *, rules: dict[str, dict] | None = None,
     if not targets:
         return result
 
-    durable = await pending_role_ids(int(guild.id), int(member.id))
+    guild_id = int(guild.id)
+    user_id = int(member.id)
+    durable = await pending_role_ids(guild_id, user_id)
+
+    # One read for the whole pass, taken only when there is more than one live
+    # conflict to classify: a single-target member is cheaper through the
+    # verified path, which reads once anyway.
+    shared = None
+    actionable = [r for r in sorted(targets) if int(r) not in durable]
+    if len(actionable) > 1:
+        shared = await _fetch_member(guild, user_id)
+        if shared is MEMBER_ABSENT:
+            # The member left between the page and this pass: one read settles
+            # every conflict instead of one member-fetch per conflict.
+            await _clear_member_pending(guild_id, user_id)
+            result["events"].append({"status": "member_absent",
+                                     "role_id": int(actionable[0])})
+            return result
+        # shared is None => the read failed: fall through to the verified path,
+        # which records "unverified" (and spends budget) instead of guessing.
 
     for role_id in sorted(targets):
         if max_actions is not None and result["actions"] >= int(max_actions):
@@ -1536,9 +1578,18 @@ async def reconcile_member(bot, member, *, rules: dict[str, dict] | None = None,
             result["deferred"].append(int(role_id))
             continue
         rule = targets[role_id]
-        outcome = await _remove_role_verified(
-            bot, guild, int(member.id), role_id, rule_id=rule.get("id"),
-            keep_role_id=rule.get("keep_role_id"), token=token)
+        outcome = None
+        if shared is not None:
+            # Classify against the one read. This can only ever conclude "no
+            # removal", so it cannot act on a stale view; a "go" falls through
+            # to the verified path below, which re-reads under the slot lock.
+            outcome = await _decide_removal(
+                bot, guild_id, user_id, role_id, shared,
+                rule_id=rule.get("id"), keep_role_id=rule.get("keep_role_id"))
+        if outcome is None:
+            outcome = await _remove_role_verified(
+                bot, guild, user_id, role_id, rule_id=rule.get("id"),
+                keep_role_id=rule.get("keep_role_id"), token=token)
         if outcome.get("status") in _BUDGET_STATUSES:
             result["actions"] += 1
         result["events"].append(outcome)
