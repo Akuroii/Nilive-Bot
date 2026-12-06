@@ -18,6 +18,7 @@ import main
 @pytest.fixture(autouse=True)
 def runtime_catalog_sink(monkeypatch):
     # Sync orchestration remains isolated from DB; persistence has integration coverage.
+    monkeypatch.setattr("utils.command_catalog.invalidate_runtime_catalog", AsyncMock())
     publisher = AsyncMock()
     monkeypatch.setattr("utils.command_catalog.publish_runtime_catalog", publisher)
     return publisher
@@ -61,3 +62,27 @@ async def test_startup_sync_failure_is_reported_and_retryable(monkeypatch):
     assert len(await main.sync_startup_commands()) == 1
     assert main.bot._startup_commands_synced is True
     assert sync.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_failed_forced_sync_invalidates_previous_manifest(monkeypatch):
+    invalidate = AsyncMock()
+    monkeypatch.setattr("utils.command_catalog.invalidate_runtime_catalog", invalidate, raising=False)
+    monkeypatch.setattr(main.bot.tree, "sync", AsyncMock(side_effect=RuntimeError("failed sync")))
+    with pytest.raises(RuntimeError):
+        await main.sync_startup_commands(force=True)
+    invalidate.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_reload_invalidates_before_tree_mutation_and_does_not_publish_unsynced_tree(monkeypatch, runtime_catalog_sink):
+    from types import SimpleNamespace
+    events = []
+    async def invalidate(*args): events.append('invalidate')
+    async def reload_extension(*args): events.append('reload')
+    monkeypatch.setattr("utils.command_catalog.invalidate_runtime_catalog", invalidate, raising=False)
+    monkeypatch.setattr(main.bot, "reload_extension", reload_extension)
+    ctx = SimpleNamespace(send=AsyncMock())
+    await main.reload.callback(ctx, "economy")
+    assert events == ['invalidate', 'reload']
+    runtime_catalog_sink.assert_not_awaited()

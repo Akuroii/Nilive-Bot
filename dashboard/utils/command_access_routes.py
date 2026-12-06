@@ -3,6 +3,7 @@
 from __future__ import annotations
 from datetime import datetime, timezone
 import time
+from functools import wraps
 from flask import jsonify, request
 from dashboard.utils import command_access_service as svc
 from dashboard.utils import discord_command_permissions as discord_api
@@ -11,6 +12,20 @@ from utils.command_catalog import read_runtime_catalog
 
 def register(app, ns):
     auth = ns["require_api_permission"](ns["LEVEL_OWNER"])
+
+    def live_authority(handler):
+        @wraps(handler)
+        def checked(*args, **kwargs):
+            guild = ns["get_session_guild_id"]()
+            actor = ns["current_user_id"]()
+            if not guild or not actor:
+                return jsonify(success=False, error="No authenticated guild context."), 403
+            try:
+                discord_api.require_live_command_management_authority(guild, actor)
+            except (discord_api.CommandAccessValidationError, discord_api.DiscordCommandApiError) as exc:
+                return ns["_json_discord_cmd_error"](exc)
+            return handler(*args, **kwargs)
+        return checked
 
     def context(write=False):
         guild = ns["get_session_guild_id"]()
@@ -43,6 +58,7 @@ def register(app, ns):
     @app.route("/api/commands/groups", methods=["GET"])
     @ns["rate_limit"](60, 60)
     @auth
+    @live_authority
     def groups_read():
         try:
             guild, _ = context()
@@ -54,6 +70,7 @@ def register(app, ns):
     @app.route("/api/commands/groups/preview", methods=["POST"])
     @ns["rate_limit"](30, 60)
     @auth
+    @live_authority
     def groups_preview():
         try:
             guild, actor = context(True)
@@ -113,6 +130,7 @@ def register(app, ns):
     @app.route("/api/commands/groups/step", methods=["POST"])
     @ns["rate_limit"](120, 60)
     @auth
+    @live_authority
     def groups_step():
         try:
             guild, actor = context(True)

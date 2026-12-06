@@ -141,10 +141,21 @@ def source_revision():
     return digest.hexdigest()
 
 
+async def invalidate_runtime_catalog(db_path):
+    import aiosqlite
+    async with aiosqlite.connect(db_path) as db:
+        await db.execute("DELETE FROM guild_settings_kv WHERE guild_id=0 AND key=?", (RUNTIME_KEY,))
+        await db.commit()
+
+
 async def publish_runtime_catalog(bot, db_path):
     import aiosqlite
     from discord.app_commands import Group
 
+    revision = source_revision()
+    if getattr(bot, "_command_catalog_source_revision", revision) != revision:
+        await invalidate_runtime_catalog(db_path)
+        raise RuntimeError("Loaded command source differs from disk; restart before synchronizing.")
     commands = []
     for cmd in bot.tree.get_commands():
         # Context menus are separate surfaces. No command registration occurs here.
@@ -165,7 +176,7 @@ async def publish_runtime_catalog(bot, db_path):
             }
         )
     value = {
-        "revision": source_revision(),
+        "revision": revision,
         "pid": os.getpid(),
         "birth": process_identity(),
         "published_at": time.time(),

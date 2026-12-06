@@ -24,7 +24,7 @@ No schema/table changes or data reset/migration were implemented. KV data is cre
 
 ## Runtime catalog
 
-`utils/command_catalog.py` contains functional labels, not command registration. The bot publishes a manifest from its actual slash tree after successful synchronization and after developer extension reload. Prefix commands and context menus are not slash members; groups are not automatically treated as audited standalone commands even if their name collides.
+`utils/command_catalog.py` contains functional labels, not command registration. The bot publishes a manifest from its actual slash tree after successful synchronization. Developer extension reload invalidates the manifest before tree mutation and requires a subsequent successful synchronization; a changed on-disk source revision requires a full bot restart first. Prefix commands and context menus are not slash members; groups are not automatically treated as audited standalone commands even if their name collides.
 
 The dashboard intersects the bot snapshot, Discord's registered command identities and the audited eligibility matrix. An absent/dead-process/source-mismatched snapshot or an unknown classification locks access writes, including the individual compatibility endpoint. New known commands pick up the group's desired policy and show pending synchronization until an authorized user applies it; the bot does not retain a user token to grant access autonomously.
 
@@ -108,3 +108,15 @@ These are structural/local measurements, not browser layout/paint p50/p95 or pro
 - Discord offers no conditional permission PUT. Local writers are coordinated and third-state changes are detected on reads, but an external Integrations edit racing strictly between the final read and PUT cannot be made transactional. Refresh detects drift; this must be tested with the real client.
 - Application-wide overrides, Administrator behavior, real OAuth expiry, Discord 429 headers and real client permission propagation require a controlled live acceptance test. No live command-permission writes, production DB changes, merge or deployment were performed.
 - Pending inherited commands require a valid initiating user's authorization to synchronize. Operation journals do not contain durable credentials and are not autonomous background workers.
+
+
+## Independent review follow-up
+
+The independent review reproduced and repaired two required fixes on the same PR:
+
+- Dashboard owner credentials alone no longer permit access-policy reads or group preview/apply/resume/cancel after Discord membership or management authority is revoked. These routes perform fresh member/role authority checks before reading or mutating group state. The existing per-command apply additionally retains its command-usability, hierarchy and override-resource checks. No authorization cache was added.
+- Reload and sync share the same lock. Both invalidate the previous manifest before mutation/sync; failed sync leaves it unavailable. Reload never publishes an unsynchronized tree. The source revision captured before cog loading must still match disk at publication, preventing a partially reloaded tree from claiming a newer whole-source revision. Changed source requires restart then sync.
+
+Regression evidence: revoked membership/authority and source relabeling failed on the previous implementation. New tests cover denied reads/preview/resume/cancel with unchanged SQLite state and no PUT, source mismatch invalidation, forced-sync failure invalidation, and invalidation before reload without premature publication. Startup orchestration mocks isolate manifest I/O; the group integration suite exercises real SQLite invalidation.
+
+These follow-up changes add no schema or migration and perform no production/Discord writes. Original validation counts above describe the pre-review implementation; the final review report records the rerun counts after these fixes. GitHub checks and Actions must be reported separately from these local suites.

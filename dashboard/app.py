@@ -3542,6 +3542,16 @@ async def _delete_command_access_policy_db(guild_id, command_name, baseline):
 @rate_limit(30, 60)
 @require_api_permission(LEVEL_OWNER)
 def api_commands_access_list():
+    from dashboard.utils.discord_command_permissions import (
+        require_live_command_management_authority, CommandAccessValidationError, DiscordCommandApiError,
+    )
+    guild = get_session_guild_id()
+    actor = current_user_id()
+    if guild and actor:
+        try:
+            require_live_command_management_authority(guild, actor)
+        except (CommandAccessValidationError, DiscordCommandApiError) as exc:
+            return _json_discord_cmd_error(exc)
     return _command_access_payload()
 
 

@@ -96,6 +96,44 @@ class GroupAccessTests(base._BasePhase2TestCase):
                 return result
         self.fail("Operation never completed")
 
+    def test_revoked_live_membership_cannot_read_preview_or_cancel(self):
+        preview = self.preview()
+        before = svc.load_state(self.db_path, base.GUILD_A)
+        denied = base.dcp.CommandAccessValidationError(403, 'discord_not_guild_member', 'Member removed')
+        with patch.object(base.dcp, 'fetch_live_guild_auth_snapshot', side_effect=denied):
+            read = self.client.get('/api/commands/groups', headers=self.headers)
+            individual_read = self.client.get('/api/commands/access', headers=self.headers)
+            create = self.client.post('/api/commands/groups/preview', headers=self.headers,
+                json={'action':'group','group':'Economy','mode':'everyone','role_ids':[], 'revision':before['revision']})
+            resume = self.client.post('/api/commands/groups/step', headers=self.headers,
+                json={'operation_id':preview['operation']['id'], 'revision':before['revision'], 'apply':True})
+            cancel = self.client.post('/api/commands/groups/step', headers=self.headers,
+                json={'operation_id':preview['operation']['id'], 'revision':before['revision'], 'cancel':True})
+        self.assertEqual([read.status_code, individual_read.status_code, create.status_code, resume.status_code, cancel.status_code], [403,403,403,403,403])
+        self.assertEqual(svc.load_state(self.db_path, base.GUILD_A), before)
+        self.assertEqual(self.puts, [])
+
+    def test_revoked_discord_management_permissions_cannot_mutate_group_intent(self):
+        before = svc.load_state(self.db_path, base.GUILD_A)
+        real_fetch = base.dcp.fetch_live_guild_auth_snapshot
+        def demoted(*args, **kwargs):
+            value = real_fetch(*args, **kwargs)
+            value['member']['roles'] = [base.ROLE_MEMBER]
+            return value
+        with patch.object(base.dcp, 'fetch_live_guild_auth_snapshot', side_effect=demoted):
+            response = self.client.post('/api/commands/groups/preview', headers=self.headers,
+                json={'action':'group','group':'Economy','mode':'everyone','role_ids':[], 'revision':before['revision']})
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(svc.load_state(self.db_path, base.GUILD_A), before)
+
+    def test_manifest_cannot_relabel_loaded_tree_with_new_on_disk_source(self):
+        bot = SimpleNamespace(tree=SimpleNamespace(get_commands=lambda: []),
+            _command_catalog_source_revision='loaded-source')
+        with patch('utils.command_catalog.source_revision', return_value='different-disk-source'):
+            with self.assertRaises(RuntimeError):
+                asyncio.run(publish_runtime_catalog(bot, self.db_path))
+        self.assertIsNone(read_runtime_catalog(self.db_path))
+
     def test_group_inheritance_multi_exception_and_return(self):
         p = self.preview()
         self.assertEqual(p["operation"]["counts"]["locked"], 1)  # addcoins
