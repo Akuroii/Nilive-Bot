@@ -212,6 +212,12 @@ class _BasePhase2TestCase(unittest.TestCase):
 
         dash_app.run_async(database.init_db())
         self._seed_dashboard_owners()
+        # Simulated live bot publishes its actual test tree; no production DB or API.
+        from utils.command_catalog import COMMAND_GROUP, publish_runtime_catalog
+        public = {"streak", "rank", "level", "leaderboard", "give", "inventory", "wallet", "missions", "richest"}
+        test_commands = [SimpleNamespace(name=name, description=name, default_permissions=None if name in public else discord.Permissions()) for name in COMMAND_GROUP]
+        test_bot = SimpleNamespace(tree=SimpleNamespace(get_commands=lambda: test_commands))
+        dash_app.run_async(publish_runtime_catalog(test_bot, self.db_path))
         self.client = dash_app.app.test_client()
 
     def tearDown(self) -> None:
@@ -305,6 +311,7 @@ class _BasePhase2TestCase(unittest.TestCase):
         member_status_by_uid: dict[int, int] | None = None,
         guild_roles: list[dict] | None = None,
         put_handler=None,
+        stateful=False,
     ):
         cmds = _default_live_commands() if commands_payload is None else commands_payload
         g_roles = _default_guild_roles(GUILD_A) if guild_roles is None else guild_roles
@@ -318,6 +325,7 @@ class _BasePhase2TestCase(unittest.TestCase):
             m_roles.update(member_roles_by_uid)
         m_status = member_status_by_uid or {}
 
+        live_permissions = list(guild_perms_payload or [])
         recorded_gets: list[tuple[str, str]] = []
         recorded_puts: list[tuple[str, str, dict]] = []
 
@@ -335,7 +343,7 @@ class _BasePhase2TestCase(unittest.TestCase):
                     return _fake_resp(404, {"code": 10066, "message": "Unknown Application Command Permissions"})
                 return _fake_resp(
                     guild_perms_status,
-                    [] if guild_perms_payload is None else guild_perms_payload,
+                    live_permissions if stateful else ([] if guild_perms_payload is None else guild_perms_payload),
                 )
             for gid in (GUILD_A, GUILD_B):
                 if url == f"{dcp.DISCORD_API}/guilds/{gid}":
@@ -372,6 +380,9 @@ class _BasePhase2TestCase(unittest.TestCase):
                 return put_handler(url, headers, json)
             cid = url.split("/commands/")[1].split("/permissions")[0]
             gid_in_url = url.split("/guilds/")[1].split("/commands/")[0]
+            if stateful:
+                live_permissions[:] = [p for p in live_permissions if p['id'] != cid]
+                live_permissions.append({'id':cid,'application_id':APP_ID,'guild_id':gid_in_url,'permissions':json['permissions']})
             return _fake_resp(
                 200,
                 {
@@ -451,6 +462,8 @@ class EligibilityMatrixAuditTests(unittest.TestCase):
             | set(dcp.CATEGORY_E_DELEGABLE)
         )
         self.assertEqual(set(live_slash.keys()), matrix_all)
+        from utils.command_catalog import COMMAND_GROUP
+        self.assertEqual(set(COMMAND_GROUP), matrix_all, "Every audited live slash needs exactly one functional group")
 
         # Every live command with @has_permissions(administrator=True) must be in Category B.
         live_admin = {k for k, v in live_slash.items() if v["perms"].get("administrator")}
@@ -1011,6 +1024,7 @@ class ApiEndpointsAndDiscordPreflightTests(_BasePhase2TestCase):
         # 4. SQLite write failure AFTER PUT succeeds -> compensates Discord permissions back to prior state!
         prior_perms = [{"id": str(GUILD_A), "type": 1, "permission": False}]
         fg_comp, fp_comp, _, puts_comp = self._mock_discord_router(
+            stateful=True,
             guild_perms_payload=[
                 {
                     "id": CMD_GIVE_ID,
@@ -3444,8 +3458,11 @@ class Phase21RemediationRegressionTests(_BasePhase2TestCase):
 
     def test_unregistered_catalog_entries_are_not_restricted_by_a_discord_policy(self):
         page = self._commands_page()
-        for cmd in ("daily", "shop", "afk"):
-            self.assertEqual(self._row_restricted(page, cmd), "0")
+        for cmd in ("daily", "shop"):
+            self.assertIsNone(self._row_restricted(page, cmd), "Retired slash entries must not be rendered")
+        self.assertEqual(self._row_restricted(page, "afk"), "0")
+        for cmd in ("dev_leave_guild", "level_reconcile", "xp_rollback"):
+            self.assertEqual(self._row_restricted(page, cmd), "1")
         self.assertIn("Not a Discord slash command", page)
 
     def test_settings_save_echoes_access_policy_mode_for_restricted_chip(self):

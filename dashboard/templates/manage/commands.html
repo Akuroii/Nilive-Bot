@@ -22,6 +22,34 @@
     </div>
 </div>
 
+<section class="card" id="command-groups" aria-labelledby="command-groups-title" style="padding:20px;margin-bottom:20px">
+  <h3 id="command-groups-title">Restricted Roles — Command groups</h3>
+  <p>Manage a group once. Explicit exceptions are preserved. System rules always apply; Discord administrators retain their override.</p>
+  <div id="group-load-status" role="status" aria-live="polite">Loading verified command groups…</div>
+  <button type="button" class="btn btn-secondary" id="group-refresh">Refresh policies</button>
+  <div id="group-list"></div>
+  <section id="group-policy-editor" hidden aria-label="Shared group access editor">
+    <h4 id="group-editor-title"></h4>
+    <label for="group-mode">Visibility</label>
+    <select id="group-mode" class="form-select"><option value="default">Existing safe default (remove group policy)</option><option value="roles">Selected roles</option><option value="administrators">Administrators</option><option value="everyone">Everyone</option></select>
+    <label for="group-roles">Allowed roles (system permissions still required)</label>
+    <select id="group-roles" class="form-select" multiple></select>
+    <p id="group-editor-note"></p>
+    <button type="button" class="btn btn-primary" id="group-preview">Preview changes</button>
+    <button type="button" class="btn btn-secondary" id="group-editor-cancel">Close</button>
+  </section>
+  <section id="group-operation" hidden aria-label="Application progress">
+    <h4>Preview &amp; progress</h4><div id="group-operation-summary" role="status" aria-live="polite"></div>
+    <div id="group-operation-items"></div>
+    <button type="button" class="btn btn-primary" id="group-apply">Apply / Continue</button>
+    <button type="button" class="btn btn-secondary" id="group-retry">Retry failed / reconcile uncertain</button>
+    <button type="button" class="btn btn-secondary" id="group-cancel">Cancel remaining updates</button>
+    <a id="group-authorize" href="/auth/discord/commands" hidden>Re-authorize with Discord</a>
+  </section>
+</section>
+<!-- Command groups end -->
+<h3>Command behavior &amp; existing restrictions</h3>
+<p>Cooldowns, channels and blocked roles remain independent of group visibility.</p>
 <!-- Overview Stats -->
 <div class="stats-grid cmd-stats-grid">
     <div class="stat-card stat-accent">
@@ -176,6 +204,7 @@
         <div class="cmd-row {{ 'cmd-disabled-state' if not enabled else '' }}"
              id="cmd-{{ cmd }}"
              data-command="{{ cmd }}"
+             data-access-saved-mode="{{ t.get('access_policy_mode') or '' }}"
              data-category="{{ category }}"
              data-catalog="1"
              data-discord-command="{{ 1 if t.get('discord_command', True) else 0 }}"
@@ -246,6 +275,23 @@
                 </div>
             </div>
 
+
+        </div>
+        {% endfor %}
+    </div>
+</div>
+{% endfor %}
+        </div>
+        <section id="unclassified-command-section" class="card cmd-category-card" aria-labelledby="unclassified-command-title" hidden>
+            <div class="card-header cmd-category-header"><div class="cmd-category-title-wrap"><h3 id="unclassified-command-title" class="cmd-category-title">Uncatalogued commands — locked</h3></div></div>
+            <div id="unclassified-command-list" class="cmd-list"></div>
+        </section>
+    </main>
+</div>
+
+<!-- One inert editor, mounted only for the active command. -->
+<template id="command-shared-editor">
+{% set cmd = '__COMMAND__' %}{% set t = {} %}{% set meta = {} %}{% set enabled = true %}
             <!-- Command settings drawer; existing fields/actions keep their API handlers. -->
             <div class="cmd-edit-panel" id="edit-panel-{{ cmd }}" role="dialog" aria-modal="true"
                  aria-hidden="true" aria-labelledby="cmd-editor-title-{{ cmd }}">
@@ -373,18 +419,7 @@
                     </div>
                 </div>
             </div>
-        </div>
-        {% endfor %}
-    </div>
-</div>
-{% endfor %}
-        </div>
-        <section id="unclassified-command-section" class="card cmd-category-card" aria-labelledby="unclassified-command-title" hidden>
-            <div class="card-header cmd-category-header"><div class="cmd-category-title-wrap"><h3 id="unclassified-command-title" class="cmd-category-title">Uncatalogued commands — locked</h3></div></div>
-            <div id="unclassified-command-list" class="cmd-list"></div>
-        </section>
-    </main>
-</div>
+</template>
 
 <!-- Category-level bulk restriction modal -->
 <div id="cat-restrict-modal" class="modal-overlay" style="display:none;" onclick="handleModalOverlayClick(event)">
@@ -707,7 +742,16 @@ function applyEffectiveRestrictions() {
     filterCommands();
 }
 let _accessLoadSeq = 0;
-async function loadAccessPolicies() {
+let _accessFlight = null;
+async function loadAccessPolicies(force = false) {
+    const currentGuild = String(window.__GUILD_ID__ || '');
+    if (!force && _accessFlight && _accessFlight.guild === currentGuild) return _accessFlight.promise;
+    const promise = fetchAccessPolicies();
+    const flight = {guild: currentGuild, promise};
+    _accessFlight = flight;
+    try { return await promise; } finally { if (_accessFlight === flight) _accessFlight = null; }
+}
+async function fetchAccessPolicies() {
     const guildAtStart = String(window.__GUILD_ID__ || '');
     if (!guildAtStart) return {ok:false, error:'No guild selected'};
     // A newer request supersedes this one; a slow response must never overwrite
@@ -716,7 +760,7 @@ async function loadAccessPolicies() {
     const isStale = () => requestSeq !== _accessLoadSeq
         || guildAtStart !== String(window.__GUILD_ID__ || '');
     try {
-        const response = await fetch('/api/commands/access', {headers: accessHeaders(false)});
+        const response = await fetch('/api/commands/groups', {headers: accessHeaders(false)});
         const data = await response.json();
         if (isStale()) return {ok:false, stale:true};
         if (!response.ok || data.guild_id !== guildAtStart || !Array.isArray(data.commands)) throw new Error(accessMessage(data.code, data));
@@ -735,6 +779,7 @@ async function loadAccessPolicies() {
         document.querySelectorAll('[data-access-command]').forEach(box => renderAccessPolicy(box.dataset.accessCommand, data));
         renderUncataloguedCommands(data.commands);
         applyEffectiveRestrictions();
+        window.NeroCommandGroups?.receive(data);
         setAccessLoadStatus(null);
         return {ok:true, data};
     } catch (error) {
@@ -742,6 +787,7 @@ async function loadAccessPolicies() {
         const message = error.message || 'Malformed access response';
         // Never leave a panel on "Loading…" and never let a failed fetch read
         // as a settled/unrestricted state. The per-panel retry button remains.
+        window.NeroCommandGroups?.fail(message);
         setAccessLoadStatus('Authoritative visibility status could not be retrieved — Restricted counts may be incomplete. Use "Refresh visibility status" to retry.');
         document.querySelectorAll('[data-access-command]').forEach(box => {
             renderAccessUnavailable(box.dataset.accessCommand, `Visibility state unavailable: ${message}`);
@@ -751,7 +797,7 @@ async function loadAccessPolicies() {
 }
 async function refreshAccessPolicy(cmd) {
     const guild = String(window.__GUILD_ID__ || '');
-    const result = await loadAccessPolicies();
+    const result = await loadAccessPolicies(true);
     if (guild !== String(window.__GUILD_ID__ || '')) return;
     if (!result.ok) {
         if (!result.stale) renderAccessUnavailable(cmd, result.error);
@@ -1021,7 +1067,7 @@ async function saveAccessPolicy(cmd, button) {
     }
 }
 async function fetchAccessRoles() {
-    try { const res=await fetch('/api/guild/roles'); const data=await res.json(); if (!res.ok || data.error || !Array.isArray(data.results)) throw Error(data.error || 'Roles unavailable'); return data.results; } catch (_) { return null; }
+    try { const res=window.NeroCommandGroups ? {ok:true} : await fetch('/api/guild/roles'); const data=window.NeroCommandGroups ? await window.NeroCommandGroups.roles() : await res.json(); if (!res.ok || data.error || !Array.isArray(data.results)) throw Error(data.error || 'Roles unavailable'); return data.results; } catch (_) { return null; }
 }
 
 // ── TOGGLE SINGLE COMMAND ───────────────────────────────────────────
@@ -1135,6 +1181,18 @@ function toggleEditPanel(cmd) {
     const row = document.getElementById(`cmd-${cmd}`);
     if (!row) return;
     const opening = !row.classList.contains('cmd-row-expanded');
+    if (opening) {
+        document.querySelectorAll('.cmd-edit-panel').forEach(panel => panel.remove());
+        const source = document.getElementById('command-shared-editor');
+        if (source) row.insertAdjacentHTML('beforeend', source.innerHTML.replaceAll('__COMMAND__', cmd));
+        if (cmd === 'afk') {
+            const title = row.querySelector('.cmd-editor-title-line h3');
+            if (title) title.textContent = '!afk';
+            row.querySelector('.alias-host')?.parentElement.remove();
+        }
+        _cmdPanelLoaded.delete(cmd);
+    }
+
 
     // Keep a single inspector open, matching the compact master/detail layout.
     if (opening) {
@@ -1172,7 +1230,9 @@ function toggleEditPanel(cmd) {
     if (opening && !_cmdPanelLoaded.has(cmd)) {
         _cmdPanelLoaded.add(cmd);
         loadCommandSettings(cmd);
-        loadAccessPolicies();
+        const cached = window.NeroCommandGroups?.cached();
+        if (cached) renderAccessPolicy(cmd, cached);
+        else loadAccessPolicies();
     }
     if (opening) {
         requestAnimationFrame(() => row.querySelector('.cmd-editor-close')?.focus({preventScroll: true}));
@@ -1230,19 +1290,31 @@ function selectCommandCategory(category, button) {
     });
 })();
 
+let _settingsLoadSeq = 0;
+const _settingsCache = new Map();
 async function loadCommandSettings(cmd) {
+    const sequence = ++_settingsLoadSeq, guildAtStart = String(window.__GUILD_ID__ || '');
+    const stale = () => sequence !== _settingsLoadSeq || guildAtStart !== String(window.__GUILD_ID__ || '') || !document.getElementById(`edit-fields-${cmd}`);
     const loadingEl = document.getElementById(`edit-loading-${cmd}`);
     const fieldsEl  = document.getElementById(`edit-fields-${cmd}`);
 
     try {
         let data = {};
+        const cacheKey = guildAtStart + ':' + cmd;
+        const cached = _settingsCache.get(cacheKey);
         try {
-            const res = await fetch(`/api/commands/settings/${encodeURIComponent(cmd)}`);
-            data = await res.json();
+            if (cached && Date.now() - cached.at < 20000) data = cached.data;
+            else {
+                const res = await fetch(`/api/commands/settings/${encodeURIComponent(cmd)}`);
+                if (!res.ok) throw Error('Settings unavailable');
+                data = await res.json();
+                if (!stale()) _settingsCache.set(cacheKey, {at: Date.now(), data});
+            }
         } catch (e) {
             console.error(`[commands] settings fetch failed for /${cmd}`, e);
         }
 
+        if (stale()) return;
         const parseArr = v => {
             if (Array.isArray(v)) return v;
             if (!v) return [];
@@ -1307,6 +1379,7 @@ async function loadCommandSettings(cmd) {
             pickers.map(([id, kind, pre]) => NeroSelect.initMulti(document.getElementById(id), kind, pre))
         );
 
+        if (stale()) return;
         // When a Command Visibility policy manages this command, the legacy
         // role allowlist no longer controls access. Disable it and explain why,
         // while leaving blocked roles / channel rules (still valid) untouched.
@@ -1416,6 +1489,7 @@ async function saveCommandSettings(cmd, btn) {
         // authoritative visibility state so Discord defaults and policies that
         // changed elsewhere are reflected too. ``owner_only`` is read from the
         // authoritative response, never from the request body.
+        _settingsCache.delete(String(window.__GUILD_ID__ || '') + ':' + cmd);
         refreshRowChips(cmd, {...payload, owner_only: data.owner_only});
         updateStatsCounts();
         filterCommands();
@@ -1472,12 +1546,15 @@ async function refreshAliasStatus() {
     }
 }
 
-document.addEventListener('DOMContentLoaded', () => {
+const commandPageRoot = document.getElementById('command-manager-page');
+function initializeCommandPage() {
+    if (!commandPageRoot?.isConnected) return;
+    window.mountNeroCommandGroups?.();
     refreshAliasStatus();
-    // Load authoritative visibility state once on page load so every
-    // visibility panel and the Restricted statistic start accurate.
-    loadAccessPolicies().catch(() => { /* panels keep their loading state */ });
-});
+    loadAccessPolicies().catch(() => { /* explicit unavailable state remains visible */ });
+}
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', initializeCommandPage, {once: true});
+else initializeCommandPage();
 
 function refreshRowChips(cmd, payload) {
     const row = document.getElementById(`cmd-${cmd}`);
