@@ -3260,6 +3260,188 @@ class Phase21RemediationRegressionTests(_BasePhase2TestCase):
         self.assertEqual(self._row_restricted(page_a, "give"), "1")
         self.assertEqual(self._row_restricted(page_b, "give"), "0")
 
+    def _seed_access_policy_unchecked(self, guild_id, command_name, mode, role_ids_json):
+        """Insert a policy row the schema CHECK would normally reject.
+
+        ``PRAGMA ignore_check_constraints=ON`` reproduces a legacy or altered
+        database that holds an access mode outside the supported set, which the
+        runtime policy gate denies even though the dashboard used to trust it.
+        """
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute("PRAGMA ignore_check_constraints=ON")
+            conn.execute(
+                """
+                INSERT INTO command_access_policies
+                    (guild_id, command_name, discord_command_id, access_mode,
+                     role_ids_json, updated_by, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, '2026-12-05T00:00:00+00:00')
+                """,
+                (guild_id, command_name, CMD_GIVE_ID, mode, role_ids_json, ADMIN_USER_ID),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def test_unknown_stored_mode_fails_closed_in_render_and_access_api(self):
+        """A stored mode the runtime gate denies must never read as unrestricted."""
+        self._seed_access_policy_unchecked(GUILD_A, "give", "bogus", "[]")
+
+        page = self._commands_page(GUILD_A)
+        self.assertEqual(self._row_restricted(page, "give"), "1")
+        self.assertIn("Saved policy not enforced by Discord", page)
+
+        by_name = self._access_payload(GUILD_A)
+        self.assertEqual(
+            by_name["give"]["effective_restriction"],
+            {"restricted": True, "reasons": ["stored_policy_invalid"]},
+        )
+
+    def test_malformed_stored_role_payload_is_never_unrestricted(self):
+        """Role payloads the runtime gate rejects fail closed in both surfaces."""
+        # Unparseable JSON for a ``roles`` policy.
+        self._seed_access_policy_unchecked(GUILD_A, "give", "roles", "not-json")
+        page = self._commands_page(GUILD_A)
+        self.assertEqual(self._row_restricted(page, "give"), "1")
+        by_name = self._access_payload(GUILD_A)
+        self.assertEqual(
+            by_name["give"]["effective_restriction"]["reasons"],
+            ["stored_policy_invalid"],
+        )
+
+        # A structurally valid role list that the runtime still rejects because
+        # ``everyone`` must carry no roles.
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute(
+                "DELETE FROM command_access_policies WHERE guild_id=? AND command_name=?",
+                (GUILD_A, "give"),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        self._seed_access_policy_unchecked(
+            GUILD_A, "give", "everyone", json.dumps([ROLE_MEMBER])
+        )
+        page = self._commands_page(GUILD_A)
+        self.assertEqual(self._row_restricted(page, "give"), "1")
+        by_name = self._access_payload(GUILD_A)
+        self.assertEqual(
+            by_name["give"]["effective_restriction"]["reasons"],
+            ["stored_policy_invalid"],
+        )
+
+    def test_valid_everyone_policy_with_empty_roles_is_unrestricted(self):
+        """The fail-closed rule must not over-apply to a policy runtime accepts."""
+        self._seed_access_policy(GUILD_A, "give", "everyone", role_ids=[])
+
+        page = self._commands_page(GUILD_A)
+        self.assertEqual(self._row_restricted(page, "give"), "0")
+        # The rendered saved-mode attribute must stay the plain mode string.
+        self.assertEqual(page.count('data-access-saved-mode="everyone"'), 1)
+        by_name = self._access_payload(GUILD_A)
+        self.assertEqual(
+            by_name["give"]["effective_restriction"],
+            {"restricted": False, "reasons": []},
+        )
+
+    def test_invalid_command_id_is_sync_metadata_not_a_runtime_rejection(self):
+        """A malformed discord_command_id must not be reported as a runtime denial.
+
+        The runtime policy gate never reads ``discord_command_id``; the parser's
+        generic ``valid`` flag covers it, so the dashboard must key the
+        fail-closed rule on the mode and role payload instead.
+        """
+        self._seed_access_policy(
+            GUILD_A, "give", "administrators", command_id="not-a-snowflake"
+        )
+        page = self._commands_page(GUILD_A)
+        self.assertEqual(self._row_restricted(page, "give"), "1")
+        by_name = self._access_payload(GUILD_A)
+        self.assertEqual(
+            by_name["give"]["effective_restriction"],
+            {"restricted": True, "reasons": ["policy_administrators"]},
+        )
+
+    def test_locked_and_legacy_restrictions_are_unchanged(self):
+        """The fail-closed flag must not alter locked categories or legacy rules."""
+        helper = dcp.compute_effective_restriction
+        # Locked category A/B still report their own reason, not the new one.
+        self.assertEqual(
+            helper(policy_kind="excluded", stored_policy_rejected_by_runtime=True)[
+                "reasons"
+            ],
+            ["locked_permanent"],
+        )
+        self.assertEqual(
+            helper(
+                policy_kind="admin_locked",
+                locked_mode="administrators",
+                stored_policy_rejected_by_runtime=True,
+            )["reasons"],
+            ["locked_administrators"],
+        )
+        # Legacy rules remain restrictions and combine with the new reason.
+        r = helper(stored_policy_rejected_by_runtime=True, legacy_restricted=True)
+        self.assertTrue(r["restricted"])
+        self.assertEqual(
+            r["reasons"], ["stored_policy_invalid", "legacy_rules"]
+        )
+        r = helper(stored_policy_rejected_by_runtime=True, legacy_owner_only=True)
+        self.assertEqual(
+            r["reasons"], ["stored_policy_invalid", "legacy_owner_only"]
+        )
+        # The dashboard's locked baseline is unaffected.
+        locked = self._locked_ab_count()
+        self.assertEqual(self._restricted_count(self._commands_page()), locked)
+
+    def test_stored_policy_predicate_matches_runtime_gate_validation(self):
+        """The dashboard predicate must agree with the real runtime gate.
+
+        For a guild owner the gate returns True exactly when the row's mode and
+        role payload pass validation, so this compares the fail-closed predicate
+        against :func:`utils.command_gating._evaluate_access_policy_gate` over a
+        matrix of stored rows.
+        """
+        owner = SimpleNamespace(id=GUILD_OWNER_ID)
+        cases = [
+            ("everyone", "[]"),
+            ("everyone", json.dumps([ROLE_MEMBER])),
+            ("administrators", "[]"),
+            ("administrators", json.dumps([ROLE_ADMIN])),
+            ("roles", json.dumps([ROLE_MEMBER])),
+            ("roles", "[]"),
+            ("roles", json.dumps([ROLE_MEMBER, ROLE_MOD])),
+            ("roles", json.dumps([str(GUILD_A)])),
+            ("roles", json.dumps([ROLE_MEMBER, ROLE_MEMBER])),
+            ("roles", "not-json"),
+            ("roles", json.dumps([True])),
+            ("roles", json.dumps([None])),
+            ("roles", json.dumps(["123456789012345678901"])),
+            ("roles", json.dumps(["-1"])),
+            ("roles", json.dumps([str(ROLE_MEMBER)] * 100)),
+            ("bogus", "[]"),
+            (None, "[]"),
+            ("roles", json.dumps([int(ROLE_MEMBER)])),
+            ("roles", json.dumps([1.5])),
+            ("roles", "null"),
+            ("roles", json.dumps({"id": ROLE_MEMBER})),
+        ]
+        for mode, raw in cases:
+            with self.subTest(mode=mode, raw=raw):
+                runtime_allowed, _ = command_gating._evaluate_access_policy_gate(
+                    {"access_mode": mode, "role_ids_json": raw},
+                    guild_id=GUILD_A,
+                    member=owner,
+                    member_role_ids=set(),
+                    has_member_roles=False,
+                    guild_owner_id=GUILD_OWNER_ID,
+                )
+                self.assertEqual(
+                    dcp._stored_policy_rejected_by_runtime(mode, raw, GUILD_A),
+                    not runtime_allowed,
+                )
+
     def test_unregistered_catalog_entries_are_not_restricted_by_a_discord_policy(self):
         page = self._commands_page()
         for cmd in ("daily", "shop", "afk"):

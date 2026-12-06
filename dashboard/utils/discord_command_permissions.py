@@ -134,6 +134,9 @@ COMMAND_ACCESS_USER_MESSAGES: dict[str, str] = {
 # command can never be "restricted" in one place and "unrestricted" in another.
 RESTRICTION_REASON_POLICY_ADMINISTRATORS = "policy_administrators"
 RESTRICTION_REASON_POLICY_ROLES = "policy_roles"
+# A stored policy row exists but the runtime evaluator rejects its persisted
+# access mode or role payload, so invocation is denied regardless of the mode.
+RESTRICTION_REASON_STORED_POLICY_INVALID = "stored_policy_invalid"
 RESTRICTION_REASON_DISCORD_DEFAULT = "discord_default"
 RESTRICTION_REASON_LEGACY_RULES = "legacy_rules"
 RESTRICTION_REASON_LEGACY_OWNER_ONLY = "legacy_owner_only"
@@ -143,6 +146,7 @@ RESTRICTION_REASON_LOCKED_PERMANENT = "locked_permanent"
 RESTRICTION_REASON_LABELS: dict[str, str] = {
     RESTRICTION_REASON_POLICY_ADMINISTRATORS: "Administrators only",
     RESTRICTION_REASON_POLICY_ROLES: "Selected roles",
+    RESTRICTION_REASON_STORED_POLICY_INVALID: "Saved policy not enforced by Discord",
     RESTRICTION_REASON_DISCORD_DEFAULT: "Discord default",
     RESTRICTION_REASON_LEGACY_RULES: "Legacy role/channel rules",
     RESTRICTION_REASON_LEGACY_OWNER_ONLY: "Server owner only",
@@ -230,6 +234,7 @@ def compute_effective_restriction(
     legacy_owner_only: bool = False,
     default_member_permissions: object = None,
     registered_slash_command: bool = True,
+    stored_policy_rejected_by_runtime: bool = False,
 ) -> dict[str, Any]:
     """Return ``{"restricted": bool, "reasons": [reason_code, ...]}``.
 
@@ -237,6 +242,8 @@ def compute_effective_restriction(
 
     * permanently locked category A commands (bot-owner/developer only);
     * category B commands locked to Discord Administrator;
+    * a saved policy whose persisted payload the runtime policy evaluator
+      rejects, so invocation is denied regardless of its stored mode;
     * a saved ``administrators`` / ``roles`` visibility policy;
     * Discord's own restrictive ``default_member_permissions`` when no custom
       policy overrides it (an explicit ``everyone`` policy does override it,
@@ -253,6 +260,16 @@ def compute_effective_restriction(
     superseded allowlist. ``legacy_owner_only`` covers the legacy owner-only
     toggle, which :func:`utils.command_gating.evaluate_toggle_row` enforces
     before (and independently of) any visibility policy.
+
+    ``stored_policy_rejected_by_runtime`` must be derived from the stored row's
+    runtime-relevant fields (access mode and role payload), because the parser's
+    generic ``valid`` flag also covers Discord sync metadata such as a malformed
+    ``discord_command_id`` that runtime authorization never consults. The
+    runtime evaluator (:func:`utils.command_gating._evaluate_access_policy_gate`)
+    denies an unknown access mode or a malformed/ill-sized role payload, so the
+    dashboard must report those rows as restricted instead of falling through to
+    an unrestricted Discord default. Fail closed; an empty/invalid value is
+    treated as rejected.
 
     Non-Discord catalog entries (prefix/retired/context-menu) are never given an
     invented Discord visibility policy; only a real legacy rule can restrict
@@ -273,11 +290,18 @@ def compute_effective_restriction(
         ACCESS_MODE_ADMINISTRATORS,
         ACCESS_MODE_ROLES,
     )
+    stored_policy_invalid = bool(stored_policy_rejected_by_runtime)
 
     if policy_kind == "excluded":
         reasons.append(RESTRICTION_REASON_LOCKED_PERMANENT)
     elif policy_kind == "admin_locked" or locked_mode == ACCESS_MODE_ADMINISTRATORS:
         reasons.append(RESTRICTION_REASON_LOCKED_ADMINISTRATORS)
+    elif stored_policy_invalid:
+        # The persisted row exists, but the runtime policy gate denies it: an
+        # unknown access mode or a role payload it rejects. Report restricted
+        # rather than letting the mode fall through to an unrestricted Discord
+        # default (or being reported as an unrestricted Everyone policy).
+        reasons.append(RESTRICTION_REASON_STORED_POLICY_INVALID)
     elif stored_mode == ACCESS_MODE_ADMINISTRATORS:
         reasons.append(RESTRICTION_REASON_POLICY_ADMINISTRATORS)
     elif stored_mode == ACCESS_MODE_ROLES:
@@ -2465,7 +2489,59 @@ def parse_stored_policy_row(
         "updated_by": str(updated_by),
         "updated_at": str(updated_at),
         "valid": valid,
+        "runtime_rejected": _stored_policy_rejected_by_runtime(
+            str(mode), raw_roles, gid_str
+        ),
     }
+
+
+def _stored_policy_rejected_by_runtime(
+    access_mode: object, raw_role_ids: object, guild_id: object
+) -> bool:
+    """Whether :func:`utils.command_gating._evaluate_access_policy_gate` denies
+    a stored command-access policy row.
+
+    This is deliberately derived from the two fields the runtime gate actually
+    reads — the access mode and the role payload — and not from the parser's
+    generic ``valid`` flag, which also covers ``discord_command_id`` (Discord
+    sync metadata the runtime never consults). Fail closed: an empty or
+    unparseable role payload counts as rejected.
+
+    This mirrors the runtime gate's own checks: a role id equal to the guild id,
+    duplicates, and the per-mode emptiness/count rules (``everyone`` /
+    ``administrators`` must carry no roles; ``roles`` needs 1..99) all deny.
+    """
+    if access_mode not in VALID_ACCESS_MODES:
+        return True
+    parsed_roles: Any
+    try:
+        parsed_roles = (
+            json.loads(raw_role_ids) if isinstance(raw_role_ids, str) else raw_role_ids
+        )
+    except (TypeError, ValueError):
+        return True
+    if not isinstance(parsed_roles, list):
+        return True
+    gid_str = parse_snowflake_str(guild_id) if guild_id is not None else None
+    seen: set[str] = set()
+    for item in parsed_roles:
+        # Mirror the runtime gate exactly: bool/None are rejected, ints are
+        # accepted, and strings go through the same snowflake validation.
+        if isinstance(item, bool) or item is None:
+            return True
+        ps = parse_snowflake_str(item)
+        if ps is None:
+            return True
+        if ps == gid_str or ps in seen:
+            return True
+        seen.add(ps)
+    # Per-mode role payload rules: a saved policy row whose roles the runtime
+    # gate rejects is never reported as an unrestricted Discord default.
+    if access_mode in (ACCESS_MODE_EVERYONE, ACCESS_MODE_ADMINISTRATORS):
+        return bool(parsed_roles)
+    if access_mode == ACCESS_MODE_ROLES:
+        return not (1 <= len(parsed_roles) <= MAX_SELECTED_ROLES)
+    return True
 
 
 def utc_iso_now() -> str:

@@ -2473,6 +2473,7 @@ def commands_dashboard():
         POLICY_KIND_LABELS,
         RESTRICTION_REASON_LABELS,
         SYNC_STATUS_LABELS,
+        _stored_policy_rejected_by_runtime,
         classify_slash_command,
         compute_effective_restriction,
         restriction_reason_labels,
@@ -2531,14 +2532,22 @@ def commands_dashboard():
         Consumed by :func:`compute_effective_restriction`, which decides whether
         a saved policy restricts the command. Kept separate from the legacy
         ``command_toggles`` query because the two tables are independent.
+
+        The role payload is selected alongside the mode so the shared helper can
+        tell a policy the runtime evaluator accepts from one it rejects (unknown
+        mode or malformed/ill-sized roles), which the parser's generic ``valid``
+        flag cannot express (it also covers Discord sync metadata).
         """
         async with aiosqlite.connect(DB_PATH) as db:
             await db.execute("PRAGMA busy_timeout=5000")
             cursor = await db.execute(
-                "SELECT command_name, access_mode FROM command_access_policies WHERE guild_id=?",
+                "SELECT command_name, access_mode, role_ids_json FROM command_access_policies WHERE guild_id=?",
                 (guild_id,),
             )
-            return {str(r[0]): str(r[1]) for r in await cursor.fetchall()}
+            return {
+                str(r[0]): (str(r[1]), r[2])
+                for r in await cursor.fetchall()
+            }
 
     toggles = run_async(get_toggles())
     access_modes = run_async(get_access_policy_modes())
@@ -2577,15 +2586,22 @@ def commands_dashboard():
         # live registration default; the browser merges that from
         # /api/commands/access after load. This affects only the initial
         # dashboard count, never runtime command authorization.
+        stored_policy = access_modes.get(cmd)
         effective = compute_effective_restriction(
             policy_kind=meta.get("policy_kind"),
             locked_mode=meta.get("locked_mode"),
-            stored_mode=access_modes.get(cmd),
+            stored_mode=(stored_policy[0] if stored_policy else None),
             legacy_restricted=legacy_active,
             legacy_role_allowlist_restricted=legacy_allowlist,
             legacy_owner_only=legacy_owner_only,
             default_member_permissions=None,
             registered_slash_command=is_discord,
+            stored_policy_rejected_by_runtime=bool(
+                stored_policy
+                and _stored_policy_rejected_by_runtime(
+                    stored_policy[0], stored_policy[1], guild_id
+                )
+            ),
         )
         labels = restriction_reason_labels(effective["reasons"])
         if entry is None:
@@ -2594,7 +2610,9 @@ def commands_dashboard():
         entry["has_restrictions"] = effective["restricted"]
         entry["restriction_reasons"] = effective["reasons"]
         entry["restriction_label"] = " · ".join(labels)
-        entry["access_policy_mode"] = access_modes.get(cmd)
+        entry["access_policy_mode"] = (
+            stored_policy[0] if stored_policy else None
+        )
         entry["legacy_restricted"] = legacy_active
         entry["legacy_owner_only"] = legacy_owner_only
         entry["discord_command"] = is_discord
@@ -3669,6 +3687,9 @@ def api_commands_access_list():
             legacy_owner_only=legacy_owner_only,
             default_member_permissions=cmd["default_member_permissions"],
             registered_slash_command=meta["category"] != "X",
+            stored_policy_rejected_by_runtime=bool(
+                stored_raw["runtime_rejected"] if stored_raw else False
+            ),
         )
 
         commands_out.append({
