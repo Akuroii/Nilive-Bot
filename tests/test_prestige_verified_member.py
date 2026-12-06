@@ -11,14 +11,15 @@ These tests pin the corrected behaviour and the cases that must not regress.
 """
 import asyncio
 import os
+import shutil
 import sys
 import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
-_TMP = tempfile.mkdtemp(prefix="prestige-verified-")
-os.environ["DATABASE_PATH"] = os.path.join(_TMP, "test.db")
+# OWNER_ID is read by database.py at import, so it must be seeded before the
+# import below; setdefault keeps any value another module already exported.
 os.environ.setdefault("OWNER_ID", "1")
 os.environ.setdefault("SECRET_KEY",
                       "testsecretkey0123456789abcdef0123456789")
@@ -35,7 +36,13 @@ USER = 500001
 ITEM = 999
 BOOST = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
-prestige.DB_PATH = database.DB_PATH = os.environ["DATABASE_PATH"]
+# DB path/env state is switched in setup_module and restored in teardown_module
+# rather than at import, so this module is independent of whatever another test
+# module did to database.DB_PATH / DATABASE_PATH in the same pytest process.
+# ``database`` and ``utils.prestige`` snapshot DB_PATH at import, so both must be
+# repointed together before init_db() runs.
+_TMP = None
+_SAVED_DB_STATE = None
 
 
 class Member:
@@ -109,7 +116,29 @@ def _run(coro):
 
 
 def setup_module(module):
+    global _TMP, _SAVED_DB_STATE
+    _SAVED_DB_STATE = (
+        database.DB_PATH,
+        prestige.DB_PATH,
+        os.environ.get("DATABASE_PATH"),
+    )
+    _TMP = tempfile.mkdtemp(prefix="prestige-verified-")
+    os.environ["DATABASE_PATH"] = os.path.join(_TMP, "test.db")
+    database.DB_PATH = prestige.DB_PATH = os.environ["DATABASE_PATH"]
     _run(database.init_db())
+
+
+def teardown_module(module):
+    global _TMP, _SAVED_DB_STATE
+    database.DB_PATH, prestige.DB_PATH, previous_database_path = _SAVED_DB_STATE
+    if previous_database_path is None:
+        os.environ.pop("DATABASE_PATH", None)
+    else:
+        os.environ["DATABASE_PATH"] = previous_database_path
+    _SAVED_DB_STATE = None
+    if _TMP:
+        shutil.rmtree(_TMP, ignore_errors=True)
+        _TMP = None
 
 
 def test_stale_cache_booster_refused_and_receipts_preserved():
