@@ -110,7 +110,7 @@ const fetch = async (url, init) => {
     }
     return { ok: false, status: 403, json: async () => ({ success: false, code: 'oauth_step_up_required', error: 'Additional Discord authorization is required.', step_up_oauth_url: '/auth/discord/command-permissions' }) };
   }
-  if (u.includes('/api/commands/access')) {
+  if (u.includes('/api/commands/access') || u.includes('/api/commands/groups')) {
     if (__state.getMode === 'http') {
       return { ok: false, status: 500, json: async () => ({ code: 'discord_network_error', error: 'A network error occurred while contacting Discord.' }) };
     }
@@ -275,7 +275,7 @@ def test_manager_is_integrated_into_existing_command_editor_and_keeps_legacy_con
 
 
 def test_access_manager_uses_authoritative_api_and_fail_closed_classification():
-    assert "fetch('/api/commands/access'" in TEMPLATE
+    assert "fetch('/api/commands/groups'" in TEMPLATE
     assert "fetch(`/api/commands/access/${encodeURIComponent(cmd)}`" in TEMPLATE
     assert "p.configurable !== true" in TEMPLATE
     assert "p.allowed_modes.includes(requestedMode)" in TEMPLATE
@@ -376,7 +376,7 @@ def test_access_save_outcome_requires_authoritative_sync_confirmation():
     assert "status.textContent = accessMessage(data.code, data)" in save_flow
     assert "restorePendingAccessSelection(cmd, requestedMode" in save_flow
     refresh_flow = _function_source("refreshAccessPolicy", "renderAccessPolicy")
-    assert "loadAccessPolicies()" in refresh_flow
+    assert "loadAccessPolicies(true)" in refresh_flow
     assert "accessSaveOutcome(result, cmd, false)" in refresh_flow
 
 
@@ -755,7 +755,7 @@ def test_stale_access_response_cannot_overwrite_newer_state():
         "A.state.getResponse = {success: true, guild_id: '222222222222222222',"
         " step_up_oauth_available: true, commands: []};\n"
         "const first = A.loadAccessPolicies();\n"
-        "const second = A.loadAccessPolicies();\n"
+        "const second = A.loadAccessPolicies(true);\n"
         "const [r1, r2] = await Promise.all([first, second]);\n"
         "assert(r1.stale === true, 'older request must be marked stale');\n"
         "assert(r2.ok === true, 'newest request must win');\n"

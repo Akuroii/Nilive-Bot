@@ -2546,3 +2546,20 @@ def _stored_policy_rejected_by_runtime(
 
 def utc_iso_now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def require_live_command_management_authority(guild, actor):
+    snapshot = fetch_live_guild_auth_snapshot(guild, actor)
+    member = snapshot["member"]
+    permissions = compute_member_guild_permissions(
+        str(guild), str(snapshot["owner_id"]), str(actor),
+        set(map(str, member.get("roles", []))), snapshot["role_map"],
+        member_obj=member,
+    )
+    if not (str(actor) == str(snapshot["owner_id"])
+            or permissions & PERM_ADMINISTRATOR
+            or (permissions & PERM_MANAGE_GUILD
+                and permissions & PERM_MANAGE_ROLES)):
+        raise CommandAccessValidationError(
+            403, "discord_insufficient_permissions",
+            "Discord requires Administrator or Manage Server and Manage Roles.")

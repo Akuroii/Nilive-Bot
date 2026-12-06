@@ -288,6 +288,8 @@ async def rotate_status():
 
 
 async def load_cogs():
+    from utils.command_catalog import source_revision
+    bot._command_catalog_source_revision = source_revision()
     cog_files = [
         "cogs.activity_engine",
         "cogs.mvp",
@@ -353,7 +355,12 @@ async def sync_startup_commands(*, force: bool = False):
     async with _command_sync_lock:
         if not force and getattr(bot, "_startup_commands_synced", False):
             return None
+        from utils.command_catalog import publish_runtime_catalog, invalidate_runtime_catalog
+        from database import DB_PATH
+        await invalidate_runtime_catalog(DB_PATH)
+        bot._startup_commands_synced = False
         synced = await bot.tree.sync()
+        await publish_runtime_catalog(bot, DB_PATH)
         bot._startup_commands_synced = True
         return synced
 
@@ -573,7 +580,12 @@ async def sync(ctx):
 @dev_only()
 async def reload(ctx, cog: str):
     try:
-        await bot.reload_extension(f"cogs.{cog}")
+        from utils.command_catalog import invalidate_runtime_catalog
+        from database import DB_PATH
+        async with _command_sync_lock:
+            await invalidate_runtime_catalog(DB_PATH)
+            bot._startup_commands_synced = False
+            await bot.reload_extension(f"cogs.{cog}")
         await ctx.send(f"Reloaded cogs.{cog}")
     except Exception as e:
         await ctx.send(f"Failed: {e}")

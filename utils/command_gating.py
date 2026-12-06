@@ -510,6 +510,8 @@ def evaluate_toggle_row(
     guild=None,
 ) -> Tuple[bool, Optional[str]]:
     """Pure half of the gate: evaluates ``command_toggles`` + ``command_access_policies``."""
+    if default_access == "unknown":
+        return False, "You don't have permission to use this command."
     if not row and access_policy is None:
         return _evaluate_default_access_gate(
             default_access,
