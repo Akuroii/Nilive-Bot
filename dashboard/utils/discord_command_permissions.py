@@ -51,6 +51,302 @@ VALID_ACCESS_MODES: tuple[str, ...] = (
     ACCESS_MODE_ROLES,
 )
 
+# ── Frontend error contract ───────────────────────────────────────────────────
+# Single source of truth for user-facing text for every error code the Command
+# Access API can return. ``dashboard/app.py`` passes this mapping into the
+# Commands page as ``window.__ACCESS_ERROR_MESSAGES__`` so the browser never
+# invents or omits a message. The regression suite asserts that the frontend
+# contract stays in sync with this dictionary (see
+# tests/test_command_access_manager_ui.py).
+COMMAND_ACCESS_USER_MESSAGES: dict[str, str] = {
+    # Static / request validation (dashboard/app.py access endpoints)
+    "no_guild_selected": "No server is selected. Choose a server before managing command visibility.",
+    "MISSING_GUILD_CONTEXT": "Missing server context. Reload the Commands page and try again.",
+    "unauthenticated": "You are not logged in. Sign in again and retry.",
+    "invalid_json": "The request was malformed. Reload the page and try again.",
+    "invalid_confirm_replace": "Malformed replacement confirmation. Reload and try again.",
+    "invalid_command": "That command name is not valid.",
+    "command_excluded": "This command is permanently restricted to the bot owners/developers and cannot be configured per server.",
+    "command_admin_locked": "This command requires Discord Administrator and cannot be delegated to other roles.",
+    "unsupported_command_type": "This is not a configurable Discord slash command.",
+    "command_not_registered": "This command is no longer registered with Discord.",
+    "command_unclassified": "This command is not classified yet, so changes are locked (fail-closed).",
+    "confirm_replace_required": "Saving replaces existing user or channel overrides in Discord. Confirm to continue.",
+    "oauth_vault_unconfigured": "Server-side Discord authorization is not configured. Contact the bot administrator.",
+    "oauth_step_up_required": "Additional Discord authorization is required before command permissions can be changed.",
+    "oauth_reauth_required": "Your Discord authorization expired or was revoked. Re-authorize and retry.",
+    "oauth_refresh_unavailable": "Discord authorization refresh is temporarily unavailable. Try again shortly.",
+    "app_level_conflict": "A server-wide Discord Integration permission is broader than this command policy. Review Discord Server Settings → Integrations → this bot and remove the conflicting role or user access.",
+    "database_unavailable": "The local policy database is unavailable. No Discord changes were made.",
+    "persistence_outcome_indeterminate": "Discord accepted the change but the local save could not be verified. Refresh before retrying; no rollback was performed.",
+    "persistence_superseded_no_rollback": "The policy changed elsewhere while saving. Refresh the authoritative state; your change was not rolled back.",
+    "persistence_failed_uncompensated": "Discord accepted the change but the local save failed and automatic rollback could not be confirmed. Refresh before retrying.",
+    "persistence_failed_compensated": "The local save failed, so Discord permissions were rolled back to their previous state.",
+    # Policy request validation (validate_policy_request)
+    "invalid_guild_id": "The server identifier is invalid.",
+    "invalid_mode": "Choose a valid visibility setting: Everyone, Administrators only, or Selected roles.",
+    "unexpected_role_ids": "Roles cannot be selected for this visibility setting.",
+    "invalid_role_ids": "One or more selected roles are invalid.",
+    "empty_role_ids": "Select at least one role for the 'Selected roles' visibility setting.",
+    "too_many_roles": "Too many roles selected. Discord allows at most 99 roles per command.",
+    "everyone_role_forbidden": "The @everyone role cannot be selected. Use the 'Everyone' mode instead.",
+    "duplicate_role_ids": "Duplicate roles were selected. Remove duplicates and try again.",
+    # Live Discord authorization (evaluate_discord_user_command_authority)
+    "discord_insufficient_permissions": "Discord requires Server Owner, Administrator, or both Manage Server and Manage Roles to change command visibility.",
+    "deleted_or_unknown_role": "One or more selected roles no longer exist on this Discord server.",
+    "command_not_usable_by_actor": "You cannot currently use this command in Discord. A Server Owner or Discord Administrator must perform the initial access grant.",
+    "missing_manage_channels_permission": "Replacing existing channel-specific overrides requires the Manage Channels permission in Discord.",
+    "user_override_replace_requires_admin": "Replacing existing user-specific overrides requires Server Owner or Discord Administrator.",
+    "role_hierarchy_violation": "Your highest Discord role must be strictly above every role being added to or removed from this command.",
+    "discord_not_guild_member": "You are not a member of this Discord server.",
+    "invalid_context": "The Discord server context could not be verified.",
+    # Discord REST failures (fetch_* / put_and_verify_command_permissions)
+    "bot_token_unavailable": "The bot token is unavailable, so Discord state could not be read.",
+    "application_id_unavailable": "The Discord application id could not be resolved.",
+    "discord_registry_error": "Discord command registration could not be read.",
+    "discord_guild_fetch_failed": "The Discord server could not be read.",
+    "discord_member_fetch_failed": "Your Discord membership could not be read.",
+    "discord_roles_fetch_failed": "Discord roles could not be read.",
+    "discord_network_error": "A network error occurred while contacting Discord. Try again.",
+    "discord_forbidden": "Discord refused this change. Check the bot's permissions and role hierarchy.",
+    "command_not_found": "This command is no longer registered on Discord; the command registry was refreshed.",
+    "rate_limited": "Discord rate-limited the request. Wait a moment and retry.",
+    "discord_put_failed": "Discord rejected the permission update. Try again shortly.",
+    "discord_verification_mismatch": "Discord did not confirm the requested permissions. Refresh before retrying.",
+    "discord_guild_or_app_not_found": "Discord could not find this server or application.",
+    "discord_permissions_read_error": "Discord command permissions could not be read.",
+    "discord_malformed_response": "Discord returned an unexpected response. Try again.",
+    # Legacy settings endpoint guard (informs the Access Policy control)
+    "legacy_role_allowlist_superseded": "Who can use this command is managed by its Command Visibility policy above. The legacy role allowlist is disabled and no longer changes command access.",
+    # Legacy aliases kept so old bookmarks/logs never render an empty message.
+    "unauthorized": "You are not authorized to manage command visibility.",
+    "forbidden": "Discord permissions or role hierarchy prevent this change.",
+    "verification_mismatch": "Discord did not confirm the requested permissions.",
+    "compensation_failed": "Partial failure: Discord update and recovery could not be confirmed. Refresh before retrying.",
+    "command_access_conflict": "Access changed elsewhere. Refresh the authoritative state before retrying.",
+}
+
+# ── Effective restriction (single source of truth for the Restricted state) ──
+# ``compute_effective_restriction`` is the ONLY place that decides whether a
+# command counts as restricted for the dashboard's Restricted statistic/filter
+# and row chip. The ``/commands`` page render, the ``/api/commands/access``
+# payload, and the browser's live refresh all consume this one definition, so a
+# command can never be "restricted" in one place and "unrestricted" in another.
+RESTRICTION_REASON_POLICY_ADMINISTRATORS = "policy_administrators"
+RESTRICTION_REASON_POLICY_ROLES = "policy_roles"
+# A stored policy row exists but the runtime evaluator rejects its persisted
+# access mode or role payload, so invocation is denied regardless of the mode.
+RESTRICTION_REASON_STORED_POLICY_INVALID = "stored_policy_invalid"
+RESTRICTION_REASON_DISCORD_DEFAULT = "discord_default"
+RESTRICTION_REASON_LEGACY_RULES = "legacy_rules"
+RESTRICTION_REASON_LEGACY_OWNER_ONLY = "legacy_owner_only"
+RESTRICTION_REASON_LOCKED_ADMINISTRATORS = "locked_administrators"
+RESTRICTION_REASON_LOCKED_PERMANENT = "locked_permanent"
+
+RESTRICTION_REASON_LABELS: dict[str, str] = {
+    RESTRICTION_REASON_POLICY_ADMINISTRATORS: "Administrators only",
+    RESTRICTION_REASON_POLICY_ROLES: "Selected roles",
+    RESTRICTION_REASON_STORED_POLICY_INVALID: "Saved policy not enforced by Discord",
+    RESTRICTION_REASON_DISCORD_DEFAULT: "Discord default",
+    RESTRICTION_REASON_LEGACY_RULES: "Legacy role/channel rules",
+    RESTRICTION_REASON_LEGACY_OWNER_ONLY: "Server owner only",
+    RESTRICTION_REASON_LOCKED_ADMINISTRATORS: "Administrators only",
+    RESTRICTION_REASON_LOCKED_PERMANENT: "Permanently locked",
+}
+
+# Labels for the *effective Discord* reasons returned by
+# ``evaluate_effective_command_access`` (the ``effective_restriction_reasons``
+# payload field). These are administrator-facing explanations; the raw codes
+# stay in the API/logs for diagnostics.
+EFFECTIVE_RESTRICTION_REASON_LABELS: dict[str, str] = {
+    "command_not_configurable": "Not configurable for this command",
+    "required_discord_permissions": "Required Discord permissions",
+    "default_member_permissions_bitmask": "Restricted by Discord's default permissions",
+    "default_member_permissions_restricted": "Restricted by Discord's default permissions",
+    "command_everyone_denied": "Denied for @everyone in Discord",
+    "inherited_everyone_denied": "Denied for @everyone by the application default",
+    "role_denied": "Denied for a Discord role",
+    "user_denied": "Denied for a Discord user",
+    "all_channels_blocked": "Blocked in all Discord channels",
+    "channel_allowlist_restricted": "Restricted to specific Discord channels",
+    "channel_denied": "Blocked in a Discord channel",
+}
+
+# User-facing labels for the ``policy_kind`` classification and the
+# ``sync_status`` values returned by ``compute_policy_sync_status``. The raw
+# identifiers stay in the API/logs; the page renders these explanations.
+POLICY_KIND_LABELS: dict[str, str] = {
+    "delegable": "Configurable",
+    "delegable_with_permissions": "Configurable — requires Discord permissions",
+    "delegable_with_caveats": "Configurable — see notes",
+    "admin_locked": "Administrators only",
+    "excluded": "Permanently locked",
+    "unclassified_locked": "Locked — unclassified",
+    "prefix_only": "Prefix command — not a Discord slash command",
+    "retired": "Retired — not a Discord slash command",
+    "context_menu": "Context menu — not configurable",
+    "unsupported_type": "Not a Discord slash command",
+}
+
+SYNC_STATUS_LABELS: dict[str, str] = {
+    "unconfigured": "No policy saved",
+    "in_sync": "Synced with Discord",
+    "discord_drift": "Discord differs from saved policy",
+    "invalid_stored_policy": "Saved policy invalid",
+    "command_re_registered": "Command re-registered",
+    "command_renamed": "Command renamed",
+    "command_deleted_or_unavailable": "Command missing from Discord",
+}
+
+# Readable explanations for ``inherited_restrictions`` entries (application-level
+# overrides inherited by a command). The API keeps the raw ids/type/permission.
+INHERITED_RESTRICTION_LABELS: dict[str, str] = {
+    "everyone_denied": "@everyone is denied by the application default",
+    "role_denied": "a Discord role is denied",
+    "user_denied": "a Discord user is denied",
+    "all_channels_denied": "all channels are denied",
+    "channel_denied": "a Discord channel is denied",
+    "channel_allowed": "access is limited to specific channels",
+}
+
+
+def discord_default_is_restrictive(default_member_permissions: object) -> bool:
+    """True when Discord's registration default denies ``@everyone``.
+
+    ``None``/empty means the command is open to everyone by default. ``"0"``
+    means no member permission satisfies the default (Discord's administrator
+    override still applies), and any other non-empty bitmask requires specific
+    guild permissions. Both restrictive shapes are treated the same here; the
+    caller decides whether to surface the detail.
+    """
+    if default_member_permissions is None:
+        return False
+    return bool(str(default_member_permissions).strip())
+
+
+def compute_effective_restriction(
+    *,
+    policy_kind: str | None = None,
+    locked_mode: str | None = None,
+    stored_mode: str | None = None,
+    legacy_restricted: bool = False,
+    legacy_role_allowlist_restricted: bool = False,
+    legacy_owner_only: bool = False,
+    default_member_permissions: object = None,
+    registered_slash_command: bool = True,
+    stored_policy_rejected_by_runtime: bool = False,
+) -> dict[str, Any]:
+    """Return ``{"restricted": bool, "reasons": [reason_code, ...]}``.
+
+    Restriction sources, in reporting order:
+
+    * permanently locked category A commands (bot-owner/developer only);
+    * category B commands locked to Discord Administrator;
+    * a saved policy whose persisted payload the runtime policy evaluator
+      rejects, so invocation is denied regardless of its stored mode;
+    * a saved ``administrators`` / ``roles`` visibility policy;
+    * Discord's own restrictive ``default_member_permissions`` when no custom
+      policy overrides it (an explicit ``everyone`` policy does override it,
+      matching :func:`evaluate_effective_command_access`);
+    * legacy rules that runtime enforcement still applies.
+
+    ``legacy_restricted`` covers the legacy deny/channel rules that
+    :func:`utils.command_gating.evaluate_toggle_row` keeps enforcing even when
+    a visibility policy exists (``disabled_roles``, ``disabled_channels`` and
+    the channel allowlist). ``legacy_role_allowlist_restricted`` covers the
+    legacy ``enabled_roles`` / ``allowed_roles`` allowlist, which the runtime
+    skips whenever a saved policy row exists; it only restricts when no policy
+    is authoritative, so a saved policy cannot be reported as restricted by a
+    superseded allowlist. ``legacy_owner_only`` covers the legacy owner-only
+    toggle, which :func:`utils.command_gating.evaluate_toggle_row` enforces
+    before (and independently of) any visibility policy.
+
+    ``stored_policy_rejected_by_runtime`` must be derived from the stored row's
+    runtime-relevant fields (access mode and role payload), because the parser's
+    generic ``valid`` flag also covers Discord sync metadata such as a malformed
+    ``discord_command_id`` that runtime authorization never consults. The
+    runtime evaluator (:func:`utils.command_gating._evaluate_access_policy_gate`)
+    denies an unknown access mode or a malformed/ill-sized role payload, so the
+    dashboard must report those rows as restricted instead of falling through to
+    an unrestricted Discord default. Fail closed; an empty/invalid value is
+    treated as rejected.
+
+    Non-Discord catalog entries (prefix/retired/context-menu) are never given an
+    invented Discord visibility policy; only a real legacy rule can restrict
+    them.
+    """
+    reasons: list[str] = []
+
+    if not registered_slash_command:
+        # Do not invent a Discord visibility policy for non-Discord entries.
+        if legacy_restricted or legacy_role_allowlist_restricted:
+            reasons.append(RESTRICTION_REASON_LEGACY_RULES)
+        if legacy_owner_only:
+            reasons.append(RESTRICTION_REASON_LEGACY_OWNER_ONLY)
+        return {"restricted": bool(reasons), "reasons": reasons}
+
+    policy_authoritative = stored_mode in (
+        ACCESS_MODE_EVERYONE,
+        ACCESS_MODE_ADMINISTRATORS,
+        ACCESS_MODE_ROLES,
+    )
+    stored_policy_invalid = bool(stored_policy_rejected_by_runtime)
+
+    if policy_kind == "excluded":
+        reasons.append(RESTRICTION_REASON_LOCKED_PERMANENT)
+    elif policy_kind == "admin_locked" or locked_mode == ACCESS_MODE_ADMINISTRATORS:
+        reasons.append(RESTRICTION_REASON_LOCKED_ADMINISTRATORS)
+    elif stored_policy_invalid:
+        # The persisted row exists, but the runtime policy gate denies it: an
+        # unknown access mode or a role payload it rejects. Report restricted
+        # rather than letting the mode fall through to an unrestricted Discord
+        # default (or being reported as an unrestricted Everyone policy).
+        reasons.append(RESTRICTION_REASON_STORED_POLICY_INVALID)
+    elif stored_mode == ACCESS_MODE_ADMINISTRATORS:
+        reasons.append(RESTRICTION_REASON_POLICY_ADMINISTRATORS)
+    elif stored_mode == ACCESS_MODE_ROLES:
+        reasons.append(RESTRICTION_REASON_POLICY_ROLES)
+    elif stored_mode == ACCESS_MODE_EVERYONE:
+        # An explicit Everyone policy overrides Discord's registration default
+        # (see evaluate_effective_command_access), so the default no longer
+        # restricts this command.
+        pass
+    elif discord_default_is_restrictive(default_member_permissions):
+        reasons.append(RESTRICTION_REASON_DISCORD_DEFAULT)
+
+    if legacy_restricted or (
+        legacy_role_allowlist_restricted and not policy_authoritative
+    ):
+        reasons.append(RESTRICTION_REASON_LEGACY_RULES)
+
+    if legacy_owner_only:
+        reasons.append(RESTRICTION_REASON_LEGACY_OWNER_ONLY)
+
+    return {"restricted": bool(reasons), "reasons": reasons}
+
+
+def restriction_reason_labels(reasons: object) -> list[str]:
+    """Map reason codes to display labels, dropping unknown/empty entries."""
+    if not isinstance(reasons, (list, tuple)):
+        return []
+    return [
+        RESTRICTION_REASON_LABELS[str(reason)]
+        for reason in reasons
+        if str(reason) in RESTRICTION_REASON_LABELS
+    ]
+
+
+def effective_restriction_reason_labels(reasons: object) -> list[str]:
+    """Map effective-Discord reason codes to administrator-facing labels."""
+    if not isinstance(reasons, (list, tuple)):
+        return []
+    return [
+        EFFECTIVE_RESTRICTION_REASON_LABELS[str(reason)]
+        for reason in reasons
+        if str(reason) in EFFECTIVE_RESTRICTION_REASON_LABELS
+    ]
+
+
 # Exact Discord permission bitmasks
 PERM_KICK_MEMBERS = 1 << 1            # 0x2
 PERM_BAN_MEMBERS = 1 << 2             # 0x4
@@ -2193,7 +2489,59 @@ def parse_stored_policy_row(
         "updated_by": str(updated_by),
         "updated_at": str(updated_at),
         "valid": valid,
+        "runtime_rejected": _stored_policy_rejected_by_runtime(
+            str(mode), raw_roles, gid_str
+        ),
     }
+
+
+def _stored_policy_rejected_by_runtime(
+    access_mode: object, raw_role_ids: object, guild_id: object
+) -> bool:
+    """Whether :func:`utils.command_gating._evaluate_access_policy_gate` denies
+    a stored command-access policy row.
+
+    This is deliberately derived from the two fields the runtime gate actually
+    reads — the access mode and the role payload — and not from the parser's
+    generic ``valid`` flag, which also covers ``discord_command_id`` (Discord
+    sync metadata the runtime never consults). Fail closed: an empty or
+    unparseable role payload counts as rejected.
+
+    This mirrors the runtime gate's own checks: a role id equal to the guild id,
+    duplicates, and the per-mode emptiness/count rules (``everyone`` /
+    ``administrators`` must carry no roles; ``roles`` needs 1..99) all deny.
+    """
+    if access_mode not in VALID_ACCESS_MODES:
+        return True
+    parsed_roles: Any
+    try:
+        parsed_roles = (
+            json.loads(raw_role_ids) if isinstance(raw_role_ids, str) else raw_role_ids
+        )
+    except (TypeError, ValueError):
+        return True
+    if not isinstance(parsed_roles, list):
+        return True
+    gid_str = parse_snowflake_str(guild_id) if guild_id is not None else None
+    seen: set[str] = set()
+    for item in parsed_roles:
+        # Mirror the runtime gate exactly: bool/None are rejected, ints are
+        # accepted, and strings go through the same snowflake validation.
+        if isinstance(item, bool) or item is None:
+            return True
+        ps = parse_snowflake_str(item)
+        if ps is None:
+            return True
+        if ps == gid_str or ps in seen:
+            return True
+        seen.add(ps)
+    # Per-mode role payload rules: a saved policy row whose roles the runtime
+    # gate rejects is never reported as an unrestricted Discord default.
+    if access_mode in (ACCESS_MODE_EVERYONE, ACCESS_MODE_ADMINISTRATORS):
+        return bool(parsed_roles)
+    if access_mode == ACCESS_MODE_ROLES:
+        return not (1 <= len(parsed_roles) <= MAX_SELECTED_ROLES)
+    return True
 
 
 def utc_iso_now() -> str:

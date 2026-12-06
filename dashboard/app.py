@@ -2466,6 +2466,19 @@ COMMAND_METADATA = {
 @app.route("/commands")
 @require_page("commands")
 def commands_dashboard():
+    from dashboard.utils.discord_command_permissions import (
+        COMMAND_ACCESS_USER_MESSAGES,
+        EFFECTIVE_RESTRICTION_REASON_LABELS,
+        INHERITED_RESTRICTION_LABELS,
+        POLICY_KIND_LABELS,
+        RESTRICTION_REASON_LABELS,
+        SYNC_STATUS_LABELS,
+        _stored_policy_rejected_by_runtime,
+        classify_slash_command,
+        compute_effective_restriction,
+        restriction_reason_labels,
+    )
+
     guild_id = get_session_guild_id()
 
     def _has_items(val):
@@ -2513,15 +2526,105 @@ def commands_dashboard():
                 }
             return result
 
+    async def get_access_policy_modes():
+        """Map command_name -> saved visibility mode for this guild's policies.
+
+        Consumed by :func:`compute_effective_restriction`, which decides whether
+        a saved policy restricts the command. Kept separate from the legacy
+        ``command_toggles`` query because the two tables are independent.
+
+        The role payload is selected alongside the mode so the shared helper can
+        tell a policy the runtime evaluator accepts from one it rejects (unknown
+        mode or malformed/ill-sized roles), which the parser's generic ``valid``
+        flag cannot express (it also covers Discord sync metadata).
+        """
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
+            cursor = await db.execute(
+                "SELECT command_name, access_mode, role_ids_json FROM command_access_policies WHERE guild_id=?",
+                (guild_id,),
+            )
+            return {
+                str(r[0]): (str(r[1]), r[2])
+                for r in await cursor.fetchall()
+            }
+
     toggles = run_async(get_toggles())
+    access_modes = run_async(get_access_policy_modes())
     ctx     = get_current_user_context()
 
     # Calculate summary stats for the commands dashboard
     all_cmds = [cmd for cmds in COMMAND_CATEGORIES.values() for cmd in cmds]
+
+    # One authoritative Restricted calculation for every row and the statistic.
+    # The server-rendered baseline knows the saved policy, legacy rules and the
+    # static classification (locked A/B); Discord's live registration default is
+    # merged in by the browser from /api/commands/access using the same helper.
+    discord_slash_count = 0
+    for cmd in all_cmds:
+        meta = classify_slash_command(cmd)
+        entry = toggles.get(cmd)
+        is_discord = meta.get("category") != "X"
+        if is_discord:
+            discord_slash_count += 1
+        # Split legacy rules the way runtime enforcement treats them: the role
+        # allowlist is superseded by a saved policy, while deny/channel rules
+        # keep gating execution and must stay visible as restrictions.
+        legacy_active = bool(entry and (
+            _has_items(entry.get("disabled_roles"))
+            or _has_items(entry.get("enabled_channels"))
+            or _has_items(entry.get("disabled_channels"))
+            or _has_items(entry.get("allowed_channels"))
+        ))
+        legacy_allowlist = bool(entry and (
+            _has_items(entry.get("enabled_roles"))
+            or _has_items(entry.get("allowed_roles"))
+        ))
+        legacy_owner_only = bool(entry and entry.get("owner_only"))
+        # The initial server-rendered Restricted count passes
+        # default_member_permissions=None, so it does not yet include Discord's
+        # live registration default; the browser merges that from
+        # /api/commands/access after load. This affects only the initial
+        # dashboard count, never runtime command authorization.
+        stored_policy = access_modes.get(cmd)
+        effective = compute_effective_restriction(
+            policy_kind=meta.get("policy_kind"),
+            locked_mode=meta.get("locked_mode"),
+            stored_mode=(stored_policy[0] if stored_policy else None),
+            legacy_restricted=legacy_active,
+            legacy_role_allowlist_restricted=legacy_allowlist,
+            legacy_owner_only=legacy_owner_only,
+            default_member_permissions=None,
+            registered_slash_command=is_discord,
+            stored_policy_rejected_by_runtime=bool(
+                stored_policy
+                and _stored_policy_rejected_by_runtime(
+                    stored_policy[0], stored_policy[1], guild_id
+                )
+            ),
+        )
+        labels = restriction_reason_labels(effective["reasons"])
+        if entry is None:
+            entry = {"enabled": 1, "has_restrictions": False}
+            toggles[cmd] = entry
+        entry["has_restrictions"] = effective["restricted"]
+        entry["restriction_reasons"] = effective["reasons"]
+        entry["restriction_label"] = " · ".join(labels)
+        entry["access_policy_mode"] = (
+            stored_policy[0] if stored_policy else None
+        )
+        entry["legacy_restricted"] = legacy_active
+        entry["legacy_owner_only"] = legacy_owner_only
+        entry["discord_command"] = is_discord
+
     total_count = len(all_cmds)
     disabled_count = sum(1 for cmd in all_cmds if toggles.get(cmd, {}).get("enabled", 1) == 0)
     enabled_count = total_count - disabled_count
-    restricted_count = sum(1 for cmd in all_cmds if toggles.get(cmd, {}).get("has_restrictions"))
+    restricted_count = sum(
+        1 for cmd in all_cmds
+        if toggles.get(cmd, {}).get("discord_command")
+        and toggles.get(cmd, {}).get("has_restrictions")
+    )
 
     stats = {
         "total": total_count,
@@ -2529,6 +2632,8 @@ def commands_dashboard():
         "disabled": disabled_count,
         "restricted": restricted_count,
         "categories": len(COMMAND_CATEGORIES),
+        "discord_slash": discord_slash_count,
+        "non_discord": total_count - discord_slash_count,
     }
 
     return render("manage/commands.html",
@@ -2536,6 +2641,12 @@ def commands_dashboard():
                   metadata=COMMAND_METADATA,
                   toggles=toggles,
                   stats=stats,
+                  access_error_messages=COMMAND_ACCESS_USER_MESSAGES,
+                  restriction_reason_labels=RESTRICTION_REASON_LABELS,
+                  effective_restriction_reason_labels=EFFECTIVE_RESTRICTION_REASON_LABELS,
+                  policy_kind_labels=POLICY_KIND_LABELS,
+                  sync_status_labels=SYNC_STATUS_LABELS,
+                  inherited_restriction_labels=INHERITED_RESTRICTION_LABELS,
                   **ctx)
 
 
@@ -2946,6 +3057,21 @@ class _LegacyRoleAllowlistSupersededError(Exception):
     pass
 
 
+def _command_owner_only(guild_id: int, command_name: str) -> bool:
+    """Read the legacy owner-only toggle authoritatively (never from the POST body)."""
+    try:
+        import sqlite3
+
+        with sqlite3.connect(DB_PATH) as db:
+            row = db.execute(
+                "SELECT owner_only FROM command_toggles WHERE guild_id = ? AND command_name = ?",
+                (int(guild_id), str(command_name)),
+            ).fetchone()
+        return bool(row and row[0])
+    except Exception:
+        return False
+
+
 def _parse_legacy_role_id_list(raw_val) -> list[str]:
     if not raw_val:
         return []
@@ -3022,17 +3148,20 @@ def api_command_settings_save(command: str):
 
     aliases = json.dumps(aliases_raw) if aliases_raw else None
     save_warnings = []
-    policy_state = {"managed": False, "legacy_superseded": False}
+    policy_state = {"managed": False, "legacy_superseded": False, "access_mode": None}
 
     async def save():
         async with aiosqlite.connect(DB_PATH) as db:
             await db.execute("PRAGMA busy_timeout=5000")
 
             pol_cur = await db.execute(
-                "SELECT 1 FROM command_access_policies WHERE guild_id = ? AND command_name = ?",
+                "SELECT access_mode FROM command_access_policies WHERE guild_id = ? AND command_name = ?",
                 (guild_id, cmd_clean),
             )
-            has_policy = (await pol_cur.fetchone()) is not None
+            pol_row = await pol_cur.fetchone()
+            has_policy = pol_row is not None
+            if has_policy:
+                policy_state["access_mode"] = str(pol_row[0])
 
             leg_cur = await db.execute(
                 "SELECT enabled_roles, allowed_roles FROM command_toggles WHERE guild_id = ? AND command_name = ?",
@@ -3111,7 +3240,7 @@ def api_command_settings_save(command: str):
             "command": cmd_clean,
             "access_policy_managed": True,
             "error": (
-                f"Role access for /{cmd_clean} is managed by its Discord Command Access policy. "
+                f"Role access for /{cmd_clean} is managed by its Command Visibility policy. "
                 f"Update role access via /api/commands/access/{cmd_clean} instead."
             ),
         }), 409
@@ -3125,6 +3254,8 @@ def api_command_settings_save(command: str):
         "warnings": save_warnings,
         "access_policy_managed": policy_state["managed"],
         "legacy_access_superseded": policy_state["legacy_superseded"],
+        "access_policy_mode": policy_state["access_mode"],
+        "owner_only": _command_owner_only(guild_id, cmd_clean),
     })
 
 
@@ -3214,7 +3345,7 @@ def api_commands_bulk_restrict():
             "updated_commands": [],
             "skipped_commands": skipped_cmds,
             "error": (
-                "All commands in this category are managed by Discord Command Access policies; "
+                "All commands in this category are managed by Command Visibility policies; "
                 "legacy role allowlists were not modified."
             ),
         }), 409
@@ -3358,25 +3489,52 @@ async def _load_single_command_access_policy_db(
         )
 
 
-async def _load_guild_legacy_role_allowlists_db(guild_id: int) -> dict[str, list[str]]:
+async def _load_guild_legacy_restrictions_db(
+    guild_id: int,
+) -> dict[str, dict[str, object]]:
+    """Map command_name -> legacy restriction state runtime still enforces.
+
+    ``role_allowlist`` is the legacy ``enabled_roles`` / ``allowed_roles``
+    allowlist, which :func:`utils.command_gating.evaluate_toggle_row` skips as
+    soon as a saved visibility policy exists. ``active_restricted`` covers the
+    deny/channel rules (``disabled_roles``, ``disabled_channels`` and the
+    channel allowlist) that remain in force regardless of a policy, so the
+    effective-restriction calculation never reports a superseded allowlist as a
+    live restriction and never hides one that still gates execution.
+    ``owner_only`` is returned as well because runtime enforcement keeps it
+    applying even when a policy exists.
+    """
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("PRAGMA busy_timeout=5000")
         cursor = await db.execute(
             """
-            SELECT command_name, enabled_roles, allowed_roles
+            SELECT command_name, enabled_roles, allowed_roles,
+                   disabled_roles, enabled_channels, disabled_channels,
+                   allowed_channels, owner_only
             FROM command_toggles
             WHERE guild_id = ?
             """,
             (int(guild_id),),
         )
-        out: dict[str, list[str]] = {}
-        for cmd_name, en_roles_raw, allow_roles_raw in await cursor.fetchall():
-            roles = (
-                _parse_legacy_role_id_list(en_roles_raw)
-                or _parse_legacy_role_id_list(allow_roles_raw)
+        out: dict[str, dict[str, object]] = {}
+        for row in await cursor.fetchall():
+            role_allowlist = (
+                _parse_legacy_role_id_list(row[1])
+                or _parse_legacy_role_id_list(row[2])
             )
-            if roles:
-                out[str(cmd_name)] = roles
+            active_restricted = bool(
+                _parse_legacy_role_id_list(row[3])
+                or _parse_legacy_role_id_list(row[4])
+                or _parse_legacy_role_id_list(row[5])
+                or _parse_legacy_role_id_list(row[6])
+            )
+            owner_only = bool(row[7])
+            if role_allowlist or active_restricted or owner_only:
+                out[str(row[0])] = {
+                    "role_allowlist": role_allowlist,
+                    "active_restricted": active_restricted,
+                    "owner_only": owner_only,
+                }
         return out
 
 
@@ -3431,6 +3589,7 @@ def api_commands_access_list():
         allow_global_registry_forced_refresh,
         analyze_application_level_overrides,
         classify_slash_command,
+        compute_effective_restriction,
         compute_policy_sync_status,
         evaluate_effective_command_access,
         fetch_global_slash_commands,
@@ -3462,7 +3621,7 @@ def api_commands_access_list():
         return _json_discord_cmd_error(err)
 
     raw_rows = run_async(_load_guild_access_policies_db(guild_id))
-    legacy_roles_by_cmd = run_async(_load_guild_legacy_role_allowlists_db(guild_id))
+    legacy_by_cmd = run_async(_load_guild_legacy_restrictions_db(guild_id))
     stored_by_name: dict[str, dict] = {}
     for row in raw_rows:
         parsed = parse_stored_policy_row(guild_id, row)
@@ -3484,7 +3643,10 @@ def api_commands_access_list():
         meta = classify_slash_command(cname, command_type=cmd["type"])
         stored_raw = stored_by_name.get(cname)
         cmd_ovs = cmd_overrides_map.get(cid, [])
-        legacy_role_ids = legacy_roles_by_cmd.get(cname, [])
+        legacy_info = legacy_by_cmd.get(cname, {})
+        legacy_role_ids = legacy_info.get("role_allowlist", [])
+        legacy_active = bool(legacy_info.get("active_restricted"))
+        legacy_owner_only = bool(legacy_info.get("owner_only"))
 
         sync_status = compute_policy_sync_status(
             guild_id=guild_id,
@@ -3513,6 +3675,23 @@ def api_commands_access_list():
                 "valid": stored_raw["valid"],
             }
 
+        # Same helper the /commands render uses, now with Discord's live
+        # registration default. This is what the browser uses to keep the
+        # Restricted chip/filter truthful.
+        effective_restriction = compute_effective_restriction(
+            policy_kind=meta["policy_kind"],
+            locked_mode=meta["locked_mode"],
+            stored_mode=(stored_raw["access_mode"] if stored_raw else None),
+            legacy_restricted=legacy_active,
+            legacy_role_allowlist_restricted=bool(legacy_role_ids),
+            legacy_owner_only=legacy_owner_only,
+            default_member_permissions=cmd["default_member_permissions"],
+            registered_slash_command=meta["category"] != "X",
+            stored_policy_rejected_by_runtime=bool(
+                stored_raw["runtime_rejected"] if stored_raw else False
+            ),
+        )
+
         commands_out.append({
             "command_name": cname,
             "discord_command_id": cid,
@@ -3535,8 +3714,12 @@ def api_commands_access_list():
             "has_inherited_restrictions": cmd_effective["has_inherited_restrictions"],
             "effective_access_unconditional": cmd_effective["effective_access_unconditional"],
             "effective_restriction_reasons": cmd_effective["effective_restriction_reasons"],
+            "effective_restriction": effective_restriction,
             "has_legacy_role_allowlist": bool(legacy_role_ids),
             "legacy_enabled_role_ids": legacy_role_ids,
+            "legacy_active_restricted": legacy_active,
+            "legacy_role_allowlist_restricted": bool(legacy_role_ids),
+            "legacy_owner_only": legacy_owner_only,
             "legacy_access_superseded": bool(stored_raw is not None and legacy_role_ids),
             "sync_status": sync_status,
         })
@@ -3587,6 +3770,7 @@ def api_commands_access_update(command_name: str):
         analyze_application_level_overrides,
         build_discord_permissions_list,
         classify_slash_command,
+        compute_effective_restriction,
         detect_replaceable_command_overrides,
         evaluate_discord_user_command_authority,
         evaluate_effective_command_access,
@@ -3983,8 +4167,11 @@ def api_commands_access_update(command_name: str):
             required_discord_permissions=live_meta["required_discord_permissions"],
             configurable=live_meta["configurable"],
         )
-        legacy_roles_map = run_async(_load_guild_legacy_role_allowlists_db(guild_id))
-        legacy_role_ids = legacy_roles_map.get(clean_cmd, [])
+        legacy_map = run_async(_load_guild_legacy_restrictions_db(guild_id))
+        legacy_info = legacy_map.get(clean_cmd, {})
+        legacy_role_ids = legacy_info.get("role_allowlist", [])
+        legacy_active = bool(legacy_info.get("active_restricted"))
+        legacy_owner_only = bool(legacy_info.get("owner_only"))
 
     log_action(
         guild_id,
@@ -4012,9 +4199,22 @@ def api_commands_access_update(command_name: str):
         "effective_restriction_reasons": post_effective["effective_restriction_reasons"],
         "has_legacy_role_allowlist": bool(legacy_role_ids),
         "legacy_enabled_role_ids": legacy_role_ids,
+        "legacy_active_restricted": legacy_active,
+        "legacy_role_allowlist_restricted": bool(legacy_role_ids),
+        "legacy_owner_only": legacy_owner_only,
         "legacy_access_superseded": bool(legacy_role_ids),
         "caveats": live_meta["caveats"],
         "required_discord_permissions": live_meta["required_discord_permissions"],
+        "effective_restriction": compute_effective_restriction(
+            policy_kind=live_meta["policy_kind"],
+            locked_mode=live_meta["locked_mode"],
+            stored_mode=clean_mode,
+            legacy_restricted=legacy_active,
+            legacy_role_allowlist_restricted=bool(legacy_role_ids),
+            legacy_owner_only=legacy_owner_only,
+            default_member_permissions=live_cmd["default_member_permissions"],
+            registered_slash_command=live_meta["category"] != "X",
+        ),
     })
 
 

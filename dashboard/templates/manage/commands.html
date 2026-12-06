@@ -27,24 +27,28 @@
     <div class="stat-card stat-accent">
         <div class="stat-label">Total Commands</div>
         <div class="stat-value" id="stat-total-count">{{ stats.total }}</div>
-        <div class="stat-sub">{{ stats.categories }} categories</div>
+        <div class="stat-sub">{{ stats.discord_slash }} Discord slash · {{ stats.non_discord }} other · {{ stats.categories }} categories</div>
     </div>
     <div class="stat-card stat-success">
         <div class="stat-label">Enabled</div>
         <div class="stat-value" id="stat-enabled-count">{{ stats.enabled }}</div>
-        <div class="stat-sub">Active in Discord</div>
+        <div class="stat-sub">Enabled commands</div>
     </div>
     <div class="stat-card stat-danger">
         <div class="stat-label">Disabled</div>
         <div class="stat-value" id="stat-disabled-count">{{ stats.disabled }}</div>
-        <div class="stat-sub">Blocked in Discord</div>
+        <div class="stat-sub">Disabled commands</div>
     </div>
     <div class="stat-card stat-warning">
         <div class="stat-label">Restricted</div>
         <div class="stat-value" id="stat-restricted-count">{{ stats.restricted }}</div>
-        <div class="stat-sub">Role / channel rules</div>
+        <div class="stat-sub">Discord visibility · registered slash commands</div>
     </div>
 </div>
+
+<!-- Authoritative visibility load state. Shown only when the Access API
+     cannot be read, so a failed fetch is never mistaken for "unrestricted". -->
+<div id="access-load-status" class="access-load-status" role="status" aria-live="polite" hidden></div>
 
 <!-- Search & Filter Controls -->
 <div class="card cmd-filter-card">
@@ -164,14 +168,21 @@
         {% set enabled = t.get('enabled', 1) %}
         {% set meta = metadata.get(cmd, {}) %}
         {% set has_restrictions = t.get('has_restrictions', false) %}
+        {% set restriction_reasons = t.get('restriction_reasons', []) %}
+        {% set restriction_label = t.get('restriction_label', '') %}
+        {% set legacy_restricted = t.get('legacy_restricted', false) %}
         {% set cooldown_val = t.get('cooldown') %}
 
         <div class="cmd-row {{ 'cmd-disabled-state' if not enabled else '' }}"
              id="cmd-{{ cmd }}"
              data-command="{{ cmd }}"
              data-category="{{ category }}"
+             data-catalog="1"
+             data-discord-command="{{ 1 if t.get('discord_command', True) else 0 }}"
              data-enabled="{{ 1 if enabled else 0 }}"
              data-restricted="{{ 1 if has_restrictions else 0 }}"
+             data-restriction-reasons="{{ restriction_reasons|default([], true)|join(',') }}"
+             data-legacy-restricted="{{ 1 if legacy_restricted else 0 }}"
              data-search="{{ cmd }} {{ meta.desc|default('') }} {{ (meta.params|default([]))|join(' ') }}">
 
             <div class="cmd-row-header">
@@ -194,9 +205,11 @@
                                 <span class="cooldown-num">{{ cooldown_val or 0 }}</span>s
                             </span>
                             <span class="cmd-chip cmd-chip-accent cmd-chip-restricted" id="chip-restricted-{{ cmd }}"
-                                  style="{{ '' if has_restrictions else 'display:none;' }}">
+                                  style="{{ '' if has_restrictions else 'display:none;' }}"
+                                  title="{{ restriction_label or 'Restricted' }}"
+                                  aria-label="Restricted — {{ restriction_label or 'see command settings' }}">
                                 <svg class="cmd-chip-icon" viewBox="0 0 16 16" width="11" height="11" aria-hidden="true"><rect x="3.5" y="7" width="9" height="7" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></svg>
-                                restricted
+                                <span class="cmd-chip-text">Restricted — {{ restriction_label or 'see command settings' }}</span>
                             </span>
                         </div>
                         {% if meta.desc %}
@@ -256,19 +269,27 @@
                             <span class="ns-spinner"></span> Loading settings…
                         </div>
                         <div class="cmd-edit-fields" id="edit-fields-{{ cmd }}" style="display:none;">
-                            <section class="access-manager" data-access-command="{{ cmd }}" aria-label="Command access policy">
-                                <h4>Discord command access</h4>
-                                <p class="access-summary" id="access-summary-{{ cmd }}">Loading authoritative access policy…</p>
+                            <section class="access-manager" data-access-command="{{ cmd }}"
+                                     data-access-saved-mode="{{ t.get('access_policy_mode') or '' }}"
+                                     data-access-unregistered="{{ 0 if t.get('discord_command', True) else 1 }}"
+                                     aria-label="Command Visibility for {{ cmd }}">
+                                <h4>Command Visibility</h4>
+                                <p class="access-intro">Control who can see and use this command in Discord.</p>
+                                <p class="access-summary" id="access-summary-{{ cmd }}">Loading authoritative visibility policy…</p>
                                 <div class="access-details" id="access-details-{{ cmd }}"></div>
-                                <label class="form-label" for="access-mode-{{ cmd }}">Access mode</label>
-                                <select class="form-select" id="access-mode-{{ cmd }}" disabled>
-                                    <option value="everyone">Everyone</option><option value="administrators">Administrators only</option><option value="roles">Selected Discord roles</option>
+                                <div class="access-stepup" id="access-stepup-{{ cmd }}" hidden></div>
+                                <label class="form-label" for="access-mode-{{ cmd }}">Visibility</label>
+                                <select class="form-select" id="access-mode-{{ cmd }}" disabled aria-describedby="access-details-{{ cmd }}">
+                                    <option value="">Loading…</option>
                                 </select>
                                 <label class="form-label" for="access-roles-{{ cmd }}">Eligible roles (select 1–99)</label>
                                 <select class="form-input access-role-select" id="access-roles-{{ cmd }}" multiple disabled></select>
                                 <div class="access-status" id="access-status-{{ cmd }}" role="status" aria-live="polite"></div>
-                                <button type="button" class="btn btn-sm btn-primary" id="access-save-{{ cmd }}" disabled onclick="saveAccessPolicy('{{ cmd }}', this)">Save access policy</button>
-                                <button type="button" class="btn btn-sm btn-secondary" onclick="refreshAccessPolicy('{{ cmd }}')">Refresh access status</button>
+                                <div class="access-actions">
+                                    <button type="button" class="btn btn-sm btn-primary" id="access-save-{{ cmd }}" disabled onclick="saveAccessPolicy('{{ cmd }}', this)">Save visibility</button>
+                                    <button type="button" class="btn btn-sm btn-secondary" onclick="refreshAccessPolicy('{{ cmd }}')">Refresh visibility status</button>
+                                </div>
+                                <p class="form-hint access-native-note">Discord's own command permissions decide what members see in the <code>/</code> picker. Members without permission do not see the command there; Discord administrators keep the administrator override. This control changes that Discord permission — it does not unregister or delete the command.</p>
                             </section>
                             <div class="cmd-edit-grid-top">
                                 <div class="form-group" style="margin-bottom:0;">
@@ -311,6 +332,7 @@
                                     </label>
                                     <select class="form-input cmd-multi" id="edit-enabled-roles-{{ cmd }}" multiple></select>
                                     <div class="form-hint">Only these roles can use this command (leave empty for everyone)</div>
+                                    <div class="form-hint access-managed-hint" id="legacy-allow-roles-hint-{{ cmd }}" style="display:none;">Command Visibility above manages who can use this command, so this role allowlist is disabled and no longer changes command access. Blocked roles and channel rules below still apply.</div>
                                 </div>
                                 <div>
                                     <label class="form-label">
@@ -411,6 +433,20 @@
 </div>
 
 <script>
+// Shared Command Access error contract, generated from the backend's
+// COMMAND_ACCESS_USER_MESSAGES so the browser cannot omit a backend code.
+window.__ACCESS_ERROR_MESSAGES__ = {{ access_error_messages|default({}, true)|tojson }};
+// Restricted-reason labels, generated from RESTRICTION_REASON_LABELS so the
+// browser renders exactly what the backend's effective-restriction helper means.
+window.__RESTRICTION_REASON_LABELS__ = {{ restriction_reason_labels|default({}, true)|tojson }};
+// Effective-Discord reason labels (the ``effective_restriction_reasons`` field).
+window.__EFFECTIVE_RESTRICTION_REASON_LABELS__ = {{ effective_restriction_reason_labels|default({}, true)|tojson }};
+// Classification / synchronization / inherited-restriction label contracts.
+window.__POLICY_KIND_LABELS__ = {{ policy_kind_labels|default({}, true)|tojson }};
+window.__SYNC_STATUS_LABELS__ = {{ sync_status_labels|default({}, true)|tojson }};
+window.__INHERITED_RESTRICTION_LABELS__ = {{ inherited_restriction_labels|default({}, true)|tojson }};
+</script>
+<script>
 (function () {
 // Re-published for the markup's inline handlers (onclick/onchange) and for
 // script-level harnesses that call page functions directly: this script is
@@ -452,8 +488,11 @@ const CATEGORY_COMMANDS = {
 let _currentStatusFilter = 'all';
 const _cmdPanelLoaded = new Set();
 
-// ── Phase 2.1 authoritative Discord access policy UI ────────────────
+// ── Command Visibility: authoritative Discord policy UI ────────────────
 const _accessState = new Map();
+// Last known guild role id -> display name, used only to make backend error
+// details (e.g. app_level_conflict IDs) readable. Never fabricated.
+let _accessRolesById = {};
 function accessHeaders(json) {
     const headers = {'X-Guild-ID': String(window.__GUILD_ID__ || '')};
     if (json) headers['Content-Type'] = 'application/json';
@@ -492,6 +531,8 @@ function renderUncataloguedCommands(commands) {
         row.className = 'cmd-row cmd-disabled-state cmd-uncatalogued-row';
         row.dataset.command = entry.name;
         row.dataset.category = 'Uncatalogued';
+        row.dataset.catalog = '0';
+        row.dataset.discordCommand = '0';
         row.dataset.enabled = '0';
         row.dataset.restricted = '0';
         row.dataset.search = entry.name;
@@ -515,7 +556,7 @@ function renderUncataloguedCommands(commands) {
         const sync = entry.policy && typeof entry.policy.sync_status === 'string' ? entry.policy.sync_status.trim() : '';
         if (sync) {
             const syncLine = document.createElement('div'); syncLine.className = 'cmd-usage text-muted text-xs';
-            syncLine.textContent = `Backend synchronization status: ${sync}`; meta.appendChild(syncLine);
+            syncLine.textContent = `Discord synchronization: ${syncStatusLabel(sync)}`; meta.appendChild(syncLine);
         }
         main.append(dot, meta); header.appendChild(main); row.appendChild(header); list.appendChild(row);
     });
@@ -531,46 +572,161 @@ function accessCaveatMessages(caveats) {
 }
 function accessSaveOutcome(refreshResult, cmd, saveAccepted = true) {
     const prefix = saveAccepted ? 'Policy saved; ' : '';
+    if (refreshResult && refreshResult.stale) {
+        return {message: `${prefix}status was refreshed by a newer request; reopen this command to confirm synchronization.`, synchronized: false};
+    }
     if (!refreshResult || !refreshResult.ok || !refreshResult.data || !Array.isArray(refreshResult.data.commands)) {
-        return {message: `${prefix}Synchronization could not be verified. Use Refresh access status to check again.`, synchronized: false};
+        return {message: `${prefix}Synchronization could not be verified. Use Refresh visibility status to check again.`, synchronized: false};
     }
     const policy = refreshResult.data.commands.find(item => item && item.command_name === cmd);
     const state = policy && typeof policy.sync_status === 'string' && policy.sync_status.trim()
         ? policy.sync_status.trim() : null;
-    if (state === 'in_sync') return {message: saveAccepted ? 'Policy saved and synchronized.' : 'Synchronization state: in_sync.', synchronized: true};
-    if (state) return {message: `${prefix}Synchronization state: ${state}.`, synchronized: false};
+    if (state === 'in_sync') return {message: saveAccepted ? 'Policy saved and synchronized.' : 'Synchronized with Discord.', synchronized: true};
+    if (state) return {message: `${prefix}Discord synchronization: ${syncStatusLabel(state)}.`, synchronized: false};
     return {message: `${prefix}Synchronization state is unavailable and could not be verified.`, synchronized: false};
 }
 function accessMessage(code, data) {
-    const messages = {
-        command_excluded: 'Owner/developer commands are permanently locked.',
-        command_admin_locked: 'Administrator-only commands cannot be delegated.',
-        command_unclassified: 'Unknown command classification: changes are locked (fail-closed).',
-        command_not_registered: 'This command is no longer registered with Discord.',
-        unauthorized: 'You are not authorized to manage command access.',
-        forbidden: 'Discord permissions or role hierarchy prevent this change.',
-        oauth_step_up_required: 'Additional Discord authorization is required.',
-        oauth_reauth_required: 'Discord authorization expired or was revoked.',
-        oauth_refresh_unavailable: 'Discord authorization refresh is temporarily unavailable.',
-        verification_mismatch: 'Discord did not confirm the requested permissions.',
-        compensation_failed: 'Partial failure: Discord update and recovery could not be confirmed. Refresh before retrying.',
-        database_unavailable: 'Policy persistence failed; no saved state is being shown.',
-        rate_limited: 'Too many requests. Wait and retry.',
-        command_access_conflict: 'Access changed elsewhere. Refresh authoritative state.',
-    };
-    return messages[code] || (data && data.error) || 'Access policy request failed.';
+    // Backend-generated contract (window.__ACCESS_ERROR_MESSAGES__); see
+    // COMMAND_ACCESS_USER_MESSAGES in dashboard/utils/discord_command_permissions.py.
+    const messages = (typeof window !== 'undefined' && window.__ACCESS_ERROR_MESSAGES__) || {};
+    return messages[code] || (data && data.error) || 'Command visibility request failed.';
 }
+// Shared labels / helpers for the authoritative access control.
+const ACCESS_MODE_LABELS = {everyone:'Everyone', administrators:'Administrators only', roles:'Selected roles'};
+const ACCESS_MODE_DEFAULT_VALUE = '__discord_default__';
+function policyKindLabels() {
+    return (typeof window !== 'undefined' && window.__POLICY_KIND_LABELS__) || {};
+}
+function policyKindLabel(kind) {
+    const map = policyKindLabels();
+    if (!kind) return 'Unclassified';
+    return map[kind] || 'Unknown classification';
+}
+function syncStatusLabels() {
+    return (typeof window !== 'undefined' && window.__SYNC_STATUS_LABELS__) || {};
+}
+function syncStatusLabel(status) {
+    const map = syncStatusLabels();
+    if (!status) return 'Sync state unavailable';
+    return map[status] || 'Sync state unavailable';
+}
+function accessModeLabel(mode) { return ACCESS_MODE_LABELS[mode] || policyKindLabel(mode); }
+function accessDefaultLabel(defaultMemberPermissions) {
+    if (defaultMemberPermissions === null || defaultMemberPermissions === undefined) return 'Discord default: Everyone';
+    const raw = String(defaultMemberPermissions).trim();
+    if (raw === '0') return 'Discord default: Administrator only';
+    if (raw === '') return 'Discord default: Everyone';
+    return 'Discord default: requires Discord permissions';
+}
+function accessDefaultIsRestrictive(defaultMemberPermissions) {
+    if (defaultMemberPermissions === null || defaultMemberPermissions === undefined) return false;
+    return String(defaultMemberPermissions).trim() !== '';
+}
+// The Discord registration default is always surfaced, even when a custom
+// policy overrides it, so a saved policy can never hide or misrepresent it.
+function accessDefaultDetail(defaultMemberPermissions, overridden) {
+    const base = accessDefaultLabel(defaultMemberPermissions);
+    if (!accessDefaultIsRestrictive(defaultMemberPermissions)) return base;
+    return overridden ? `${base} (overridden by the saved policy)` : base;
+}
+// Restricted-reason labels come from the backend contract, never a second map.
+function restrictionReasonLabels() {
+    return (typeof window !== 'undefined' && window.__RESTRICTION_REASON_LABELS__) || {};
+}
+function restrictionLabel(reasons) {
+    const map = restrictionReasonLabels();
+    const labels = (Array.isArray(reasons) ? reasons : [])
+        .map(code => map[code])
+        .filter(Boolean);
+    return labels.length ? labels.join(' · ') : 'Restricted';
+}
+// Effective-Discord reasons use their own backend-generated label contract so
+// the details line never exposes raw engine codes.
+function effectiveRestrictionReasonLabels() {
+    return (typeof window !== 'undefined' && window.__EFFECTIVE_RESTRICTION_REASON_LABELS__) || {};
+}
+function effectiveRestrictionLabel(reasons) {
+    const map = effectiveRestrictionReasonLabels();
+    const labels = (Array.isArray(reasons) ? reasons : [])
+        .map(code => map[code])
+        .filter(Boolean);
+    return labels.length ? labels.join(' · ') : 'Restricted by Discord';
+}
+// Inherited application-level overrides are explained in words; role names are
+// resolved when the guild role map is available. The raw API payload is kept.
+function inheritedRestrictionLabels() {
+    return (typeof window !== 'undefined' && window.__INHERITED_RESTRICTION_LABELS__) || {};
+}
+function inheritedRestrictionsLabel(restrictions) {
+    if (!Array.isArray(restrictions) || !restrictions.length) return '';
+    const map = inheritedRestrictionLabels();
+    const bits = restrictions.map(item => {
+        if (!item || typeof item !== 'object') return '';
+        const kind = String(item.kind || '');
+        if (kind === 'role_denied') {
+            const name = accessRoleNameById(String(item.id));
+            return name ? `role "${name}" denied` : (map.role_denied || 'a Discord role denied');
+        }
+        return map[kind] || '';
+    }).filter(Boolean);
+    return bits.length ? `Inherited Discord restrictions: ${bits.join(', ')}.` : '';
+}
+// Role names come from the authoritative /api/guild/roles payload.
+function accessRoleNameById(roleId) {
+    return _accessRolesById[String(roleId)] || '';
+}
+function setRowRestriction(row, reasons) {
+    const list = (Array.isArray(reasons) ? reasons : []).filter(Boolean);
+    row.dataset.restricted = list.length ? '1' : '0';
+    row.dataset.restrictionReasons = list.join(',');
+    const chip = document.getElementById(`chip-restricted-${row.dataset.command}`);
+    if (chip) {
+        const text = list.length ? `Restricted — ${restrictionLabel(list)}` : '';
+        chip.style.display = list.length ? 'inline-flex' : 'none';
+        const textEl = chip.querySelector('.cmd-chip-text');
+        if (textEl) textEl.textContent = text;
+        if (text) { chip.setAttribute('title', text); chip.setAttribute('aria-label', text); }
+        else { chip.removeAttribute('title'); chip.setAttribute('aria-label', 'Not restricted'); }
+    }
+}
+// Recompute every row's Restricted state from the authoritative API payload and
+// recount. The count is derived from the same rows, so it cannot disagree.
+function applyEffectiveRestrictions() {
+    document.querySelectorAll('.cmd-row[data-command]').forEach(row => {
+        const cmd = row.dataset.command;
+        const policy = _accessState.get(cmd);
+        let reasons = [];
+        if (policy && policy.effective_restriction && Array.isArray(policy.effective_restriction.reasons)) {
+            reasons = policy.effective_restriction.reasons.slice();
+        } else if (row.dataset.restrictionReasons) {
+            reasons = String(row.dataset.restrictionReasons).split(',').filter(Boolean);
+        }
+        setRowRestriction(row, reasons);
+    });
+    updateStatsCounts();
+    filterCommands();
+}
+let _accessLoadSeq = 0;
 async function loadAccessPolicies() {
     const guildAtStart = String(window.__GUILD_ID__ || '');
     if (!guildAtStart) return {ok:false, error:'No guild selected'};
+    // A newer request supersedes this one; a slow response must never overwrite
+    // a newer guild's state or a newer user selection.
+    const requestSeq = ++_accessLoadSeq;
+    const isStale = () => requestSeq !== _accessLoadSeq
+        || guildAtStart !== String(window.__GUILD_ID__ || '');
     try {
         const response = await fetch('/api/commands/access', {headers: accessHeaders(false)});
         const data = await response.json();
-        if (guildAtStart !== String(window.__GUILD_ID__ || '')) return {ok:false, stale:true};
+        if (isStale()) return {ok:false, stale:true};
         if (!response.ok || data.guild_id !== guildAtStart || !Array.isArray(data.commands)) throw new Error(accessMessage(data.code, data));
         const roles = await fetchAccessRoles();
-        if (guildAtStart !== String(window.__GUILD_ID__ || '')) return {ok:false, stale:true};
+        if (isStale()) return {ok:false, stale:true};
         data._roles = roles || []; data._rolesReady = Array.isArray(roles);
+        _accessRolesById = {};
+        for (const role of data._roles) {
+            if (role && role.id) _accessRolesById[String(role.id)] = role.text || role.name || String(role.id);
+        }
         _accessState.clear();
         for (const policy of data.commands) {
             if (!policy || typeof policy !== 'object' || typeof policy.command_name !== 'string') continue;
@@ -578,34 +734,201 @@ async function loadAccessPolicies() {
         }
         document.querySelectorAll('[data-access-command]').forEach(box => renderAccessPolicy(box.dataset.accessCommand, data));
         renderUncataloguedCommands(data.commands);
+        applyEffectiveRestrictions();
+        setAccessLoadStatus(null);
         return {ok:true, data};
     } catch (error) {
-        if (guildAtStart === String(window.__GUILD_ID__ || '')) {
-            document.querySelectorAll('.access-summary').forEach(el => {el.textContent = `Access state unavailable: ${error.message}`;});
-        }
-        return {ok:false, error:error.message || 'Malformed access response'};
+        if (isStale()) return {ok:false, stale:true, error:error.message || 'Malformed access response'};
+        const message = error.message || 'Malformed access response';
+        // Never leave a panel on "Loading…" and never let a failed fetch read
+        // as a settled/unrestricted state. The per-panel retry button remains.
+        setAccessLoadStatus('Authoritative visibility status could not be retrieved — Restricted counts may be incomplete. Use "Refresh visibility status" to retry.');
+        document.querySelectorAll('[data-access-command]').forEach(box => {
+            renderAccessUnavailable(box.dataset.accessCommand, `Visibility state unavailable: ${message}`);
+        });
+        return {ok:false, error:message};
     }
 }
 async function refreshAccessPolicy(cmd) {
     const guild = String(window.__GUILD_ID__ || '');
     const result = await loadAccessPolicies();
     if (guild !== String(window.__GUILD_ID__ || '')) return;
+    if (!result.ok) {
+        if (!result.stale) renderAccessUnavailable(cmd, result.error);
+        return;
+    }
     const status = document.getElementById(`access-status-${cmd}`);
     if (!status) return;
-    if (!result.ok) { status.textContent = 'Synchronization state could not be verified. Refresh access status to retry.'; return; }
     status.textContent = accessSaveOutcome(result, cmd, false).message;
 }
+function renderAccessStepUp(stepup, list) {
+    if (!stepup) return;
+    const available = !list || list.step_up_oauth_available !== false;
+    if (available) { stepup.hidden = true; stepup.textContent = ''; stepup.className = 'access-stepup'; return; }
+    const statusText = (list && list.step_up_oauth_status) || 'unavailable';
+    stepup.hidden = false;
+    stepup.className = 'access-stepup is-warn';
+    stepup.textContent = `Changing command visibility needs one more Discord authorization (status: ${statusText}). `;
+    if (list && list.step_up_oauth_url) {
+        const a = document.createElement('a');
+        a.href = list.step_up_oauth_url;
+        a.textContent = 'Authorize Discord command permissions';
+        a.className = 'access-stepup-link';
+        stepup.appendChild(a);
+    }
+    const hint = document.createElement('span');
+    hint.textContent = ' Without it, saving is blocked and your selection is kept.';
+    stepup.appendChild(hint);
+}
+function renderUnregisteredAccessState(cmd, els) {
+    const {mode, roles, status, save, details, summary} = els;
+    if (mode) mode.removeAttribute('data-unverified');
+    if (summary) summary.textContent = 'Not a Discord slash command';
+    if (details) details.textContent = 'This dashboard entry is a prefix or retired command with no Discord application command, so it never appears in Discord’s / picker and Command Visibility does not apply. The command still works in the bot and its other dashboard settings remain available. This is not an unregistration or a deletion.';
+    if (mode) {
+        mode.innerHTML = '';
+        const o = document.createElement('option');
+        o.value = '__unregistered__';
+        o.textContent = 'Not a Discord slash command';
+        mode.appendChild(o);
+        mode.value = '__unregistered__';
+        mode.disabled = true;
+        mode.onchange = null;
+    }
+    if (roles) { roles.innerHTML = ''; roles.disabled = true; roles.dataset.ready = '0'; }
+    if (save) save.disabled = true;
+    if (status) status.textContent = 'Not applicable';
+}
+// A failed Access fetch must never look like a settled state. The selector
+// becomes an explicit, disabled "unverified" option (never Everyone), the last
+// known saved policy is labelled unverified, and the panel's existing
+// "Refresh visibility status" button remains the retry action.
+function renderAccessUnavailable(cmd, message) {
+    const mode = document.getElementById(`access-mode-${cmd}`);
+    const roles = document.getElementById(`access-roles-${cmd}`);
+    const status = document.getElementById(`access-status-${cmd}`);
+    const save = document.getElementById(`access-save-${cmd}`);
+    const details = document.getElementById(`access-details-${cmd}`);
+    const summary = document.getElementById(`access-summary-${cmd}`);
+    const stepup = document.getElementById(`access-stepup-${cmd}`);
+    let serverSaved = '';
+    let box = null;
+    document.querySelectorAll('[data-access-command]').forEach(el => {
+        if (el.dataset.accessCommand === cmd) {
+            serverSaved = el.dataset.accessSavedMode || '';
+            box = el;
+        }
+    });
+    // A prefix/retired entry is already known to be outside Discord command
+    // permissions; a failed fetch must not replace that settled state.
+    if (box && box.dataset.accessUnregistered === '1') {
+        renderUnregisteredAccessState(cmd, {mode, roles, status, save, details, summary});
+        return;
+    }
+    const last = _accessState.get(cmd);
+    const lastSaved = (last && last.stored_policy && last.stored_policy.access_mode) || serverSaved || '';
+    if (summary) summary.textContent = 'Authoritative visibility status could not be retrieved.';
+    if (details) {
+        details.textContent = lastSaved
+            ? `Last saved policy: ${accessModeLabel(lastSaved)} (unverified). Discord’s current visibility state could not be read.`
+            : 'Discord’s current visibility state could not be read. Retry to confirm before relying on it.';
+    }
+    if (mode) {
+        mode.innerHTML = '';
+        const o = document.createElement('option');
+        o.value = '__unverified__';
+        o.textContent = 'Status unavailable — retry to load';
+        mode.appendChild(o);
+        mode.value = '__unverified__';
+        mode.disabled = true;
+        mode.onchange = null;
+        mode.setAttribute('data-unverified', '1');
+    }
+    if (roles) { roles.innerHTML = ''; roles.disabled = true; roles.dataset.ready = '0'; }
+    if (save) save.disabled = true;
+    if (stepup) { stepup.hidden = true; stepup.textContent = ''; stepup.className = 'access-stepup'; }
+    if (status) status.textContent = `${message || 'Visibility status could not be retrieved.'} Use "Refresh visibility status" to retry.`;
+}
+function setAccessLoadStatus(message) {
+    const el = document.getElementById('access-load-status');
+    if (!el) return;
+    if (!message) { el.hidden = true; el.textContent = ''; return; }
+    el.hidden = false;
+    el.textContent = message;
+}
 function renderAccessPolicy(cmd, list) {
-    const p = _accessState.get(cmd); if (!p) return;
     const mode = document.getElementById(`access-mode-${cmd}`), roles = document.getElementById(`access-roles-${cmd}`);
     const status = document.getElementById(`access-status-${cmd}`), save = document.getElementById(`access-save-${cmd}`);
     const details = document.getElementById(`access-details-${cmd}`), summary = document.getElementById(`access-summary-${cmd}`);
-    const ready = p.configurable === true && Array.isArray(p.allowed_modes) && p.allowed_modes.length > 0;
-    if (summary) summary.textContent = `${p.policy_kind || 'Unclassified'} · ${p.sync_status || 'sync state unavailable'}${p.effective_access_unconditional ? ' · effective access is unconditional' : ''}`;
-    if (details) details.textContent = [p.required_discord_permissions?.length ? `Requires: ${p.required_discord_permissions.map(item => item && typeof item === 'object' ? item.label : String(item || '')).filter(Boolean).join(', ')}` : '', p.permission_note || '', ...accessCaveatMessages(p.caveats), p.inherited_restrictions?.length ? `Inherited restrictions: ${JSON.stringify(p.inherited_restrictions)}` : '', p.legacy_access_superseded ? 'Legacy role allowlist is superseded by this policy.' : p.has_legacy_role_allowlist ? 'Legacy role allowlist exists.' : '', p.stored_policy ? `Saved: ${p.stored_policy.access_mode} · Effective: ${p.effective_restriction_reasons?.join('; ') || 'see Discord state'}` : 'Saved policy: none'] .filter(Boolean).join(' · ');
-    if (mode) { mode.innerHTML = ''; for (const m of (p.allowed_modes || [])) { const o=document.createElement('option'); o.value=m; o.textContent=({everyone:'Everyone',administrators:'Administrators only',roles:'Selected Discord roles'})[m] || m; mode.appendChild(o); } mode.value = p.stored_policy?.access_mode || p.locked_mode || (p.allowed_modes || [])[0] || ''; mode.disabled = !ready; }
+    const stepup = document.getElementById(`access-stepup-${cmd}`);
+    if (mode) mode.removeAttribute('data-unverified');
+    renderAccessStepUp(stepup, list);
+    const p = _accessState.get(cmd);
+    // Fail closed: a catalog entry with no authoritative API record is not a
+    // registered Discord slash command, so the access manager does not apply.
+    if (!p) { renderUnregisteredAccessState(cmd, {mode, roles, status, save, details, summary}); return; }
+    const allowed = Array.isArray(p.allowed_modes) ? p.allowed_modes : [];
+    const ready = p.configurable === true && allowed.length > 0;
+    const savedMode = p.stored_policy && typeof p.stored_policy.access_mode === 'string' ? p.stored_policy.access_mode : null;
+    // Summary separates the four distinct states the page must never conflate:
+    // classification, synchronization, saved configuration, Discord registration default.
+    const summaryBits = [
+        `classification: ${policyKindLabel(p.policy_kind)}`,
+        `sync: ${syncStatusLabel(p.sync_status)}`,
+        savedMode ? `saved: ${accessModeLabel(savedMode)}` : 'no custom policy',
+        accessDefaultDetail(p.default_member_permissions, Boolean(savedMode)),
+    ];
+    if (summary) summary.textContent = summaryBits.join(' · ');
+    if (details) details.textContent = [
+        p.required_discord_permissions?.length ? `Requires: ${p.required_discord_permissions.map(item => item && typeof item === 'object' ? item.label : String(item || '')).filter(Boolean).join(', ')}` : '',
+        p.permission_note || '',
+        ...accessCaveatMessages(p.caveats),
+        inheritedRestrictionsLabel(p.inherited_restrictions),
+        p.legacy_access_superseded ? 'Legacy role allowlist is superseded by this policy.' : p.has_legacy_role_allowlist ? 'Legacy role allowlist exists.' : '',
+        savedMode ? `Saved configuration: ${accessModeLabel(savedMode)}` : 'No custom policy',
+        // Discord's live permission state is a separate fact from the saved
+        // configuration. Always render it — including the unconditional case —
+        // so drift is visible in both directions instead of being omitted.
+        `Discord currently: ${(p.effective_restriction_reasons && p.effective_restriction_reasons.length)
+            ? effectiveRestrictionLabel(p.effective_restriction_reasons)
+            : 'allows everyone'}`,
+        (p.default_member_permissions === null || p.default_member_permissions === undefined)
+            ? 'Discord default: Everyone'
+            : accessDefaultDetail(p.default_member_permissions, Boolean(savedMode)),
+    ].filter(Boolean).join(' · ');
+    if (mode) {
+        mode.innerHTML = '';
+        mode.onchange = null;
+        if (ready) {
+            // Explicit placeholder: never imply "Everyone" is the effective
+            // policy when Discord's own default may be administrator-only.
+            const ph = document.createElement('option');
+            ph.value = ACCESS_MODE_DEFAULT_VALUE;
+            ph.textContent = 'No custom policy — using Discord default';
+            mode.appendChild(ph);
+            for (const m of allowed) {
+                const o = document.createElement('option');
+                o.value = m;
+                o.textContent = accessModeLabel(m);
+                mode.appendChild(o);
+            }
+            mode.value = savedMode && allowed.includes(savedMode) ? savedMode : ACCESS_MODE_DEFAULT_VALUE;
+            mode.disabled = false;
+            mode.onchange = () => { if (roles) roles.disabled = mode.value !== 'roles' || !ready; };
+        } else {
+            const lockedText = p.locked_mode
+                ? accessModeLabel(p.locked_mode)
+                : policyKindLabel(p.policy_kind);
+            const o = document.createElement('option');
+            o.value = p.locked_mode || '__locked__';
+            o.textContent = lockedText;
+            mode.appendChild(o);
+            mode.value = o.value;
+            mode.disabled = true;
+        }
+    }
     if (roles) {
-        roles.disabled = !ready || !p.allowed_modes.includes('roles');
+        roles.disabled = !ready || mode?.value !== 'roles';
         const selected = new Set((p.stored_policy?.role_ids || []).map(String));
         roles.innerHTML = '';
         for (const r of (list._roles || [])) {
@@ -614,47 +937,88 @@ function renderAccessPolicy(cmd, list) {
         }
         roles.dataset.ready = list._rolesReady ? '1' : '0';
     }
-    if (mode) mode.onchange = () => { if (roles) roles.disabled = mode.value !== 'roles' || !ready; };
     if (save) save.disabled = !ready;
-    if (status) status.textContent = ready ? '' : `Locked: ${p.policy_kind || 'unknown classification'}`;
+    if (status && !ready) status.textContent = `Locked: ${policyKindLabel(p.policy_kind)}`;
+}
+function accessAppLevelConflictDetail(data) {
+    const roles = ((data && data.conflicting_role_ids) || []).map(id => _accessRolesById[String(id)] || String(id));
+    const users = ((data && data.conflicting_user_ids) || []).map(String);
+    const bits = [];
+    if (roles.length) bits.push(`Conflicting roles: ${roles.join(', ')}.`);
+    if (users.length) bits.push(`Conflicting users: ${users.join(', ')}.`);
+    bits.push('Review Discord Server Settings → Integrations → this bot and remove the broader access, then retry.');
+    return ' ' + bits.join(' ');
+}
+function restorePendingAccessSelection(cmd, requestedMode, code) {
+    const p = _accessState.get(cmd);
+    const mode = document.getElementById(`access-mode-${cmd}`);
+    const status = document.getElementById(`access-status-${cmd}`);
+    if (p && mode) {
+        const allowed = Array.isArray(p.allowed_modes) ? p.allowed_modes : [];
+        if (allowed.includes(requestedMode)) {
+            mode.value = requestedMode;
+            mode.classList.add('access-pending');
+        }
+    }
+    if (status) {
+        const saved = p && p.stored_policy ? accessModeLabel(p.stored_policy.access_mode) : 'none';
+        status.textContent += ` Unsaved selection kept: ${accessModeLabel(requestedMode)} (saved: ${saved}).`;
+    }
 }
 async function saveAccessPolicy(cmd, button) {
     const p=_accessState.get(cmd), mode=document.getElementById(`access-mode-${cmd}`), roles=document.getElementById(`access-roles-${cmd}`), status=document.getElementById(`access-status-${cmd}`);
-    if (!p || p.configurable !== true || !p.allowed_modes?.includes(mode?.value) || button.dataset.busy === '1') return;
+    if (!p || p.configurable !== true || button.dataset.busy === '1') return;
+    const requestedMode = mode?.value;
+    if (!requestedMode || requestedMode === ACCESS_MODE_DEFAULT_VALUE) {
+        if (status) status.textContent = 'Choose a visibility setting to save. "No custom policy" is not a saved policy.';
+        return;
+    }
+    if (!Array.isArray(p.allowed_modes) || !p.allowed_modes.includes(requestedMode)) return;
     const role_ids=Array.from(roles?.selectedOptions || []).map(o=>String(o.value));
-    if (mode.value === 'roles' && (!roles || roles.dataset.ready !== '1' || role_ids.length < 1 || role_ids.length > 99)) { status.textContent='Load eligible roles and select between 1 and 99.'; return; }
-    const body={mode:mode.value, role_ids};
+    if (requestedMode === 'roles' && (!roles || roles.dataset.ready !== '1' || role_ids.length < 1 || role_ids.length > 99)) { if (status) status.textContent='Load eligible roles and select between 1 and 99.'; return; }
+    const body={mode:requestedMode, role_ids};
     const guild=String(window.__GUILD_ID__ || ''); button.dataset.busy='1'; button.disabled=true;
     try {
         let response=await fetch(`/api/commands/access/${encodeURIComponent(cmd)}`,{method:'POST',headers:accessHeaders(true),body:JSON.stringify(body)});
         let data=await response.json();
         if (response.status===409 && data.code==='confirm_replace_required') {
             const users=data.existing_user_overrides || [], channels=data.existing_channel_overrides || [];
-            if (!confirm(`This replaces ${users.length} user and ${channels.length} channel override(s) in Discord. Continue?`)) {status.textContent='No changes made; replacement cancelled.';return;}
+            if (!confirm(`This replaces ${users.length} user and ${channels.length} channel override(s) in Discord. Continue?`)) { if (status) status.textContent='No changes made; replacement cancelled.'; return; }
             response=await fetch(`/api/commands/access/${encodeURIComponent(cmd)}`,{method:'POST',headers:accessHeaders(true),body:JSON.stringify({...body,confirm_replace:true})}); data=await response.json();
         }
         if (guild !== String(window.__GUILD_ID__ || '')) return;
         if (!response.ok || !data.success) {
-            const failureMessage = accessMessage(data.code,data);
-            await loadAccessPolicies();
-            if (guild !== String(window.__GUILD_ID__ || '')) return;
-            status.textContent = failureMessage;
-            if (['oauth_step_up_required','oauth_reauth_required'].includes(data.code) && data.step_up_oauth_url) {
+            // Show the failure BEFORE anything can redraw the control, and keep
+            // the user's attempted selection. Only re-read authoritative state
+            // when the failure means it may have changed elsewhere.
+            if (status) status.textContent = accessMessage(data.code, data);
+            if (data.code === 'app_level_conflict' && status) status.appendChild(document.createTextNode(accessAppLevelConflictDetail(data)));
+            if (['oauth_step_up_required','oauth_reauth_required'].includes(data.code) && data.step_up_oauth_url && status) {
                 const a=document.createElement('a'); a.href=data.step_up_oauth_url; a.textContent='Authorize Discord command permissions'; status.appendChild(a);
             }
+            if (data.code === 'command_access_conflict' || data.code === 'persistence_superseded_no_rollback') {
+                await loadAccessPolicies();
+                if (guild !== String(window.__GUILD_ID__ || '')) return;
+            }
+            // Always mark the attempted value as unsaved so it can never be
+            // mistaken for the authoritative saved policy.
+            restorePendingAccessSelection(cmd, requestedMode, data.code);
             return;
         }
-        status.textContent='Policy saved; checking authoritative synchronization state…';
+        if (status) status.textContent='Policy saved; checking authoritative synchronization state…';
         const refreshResult = await loadAccessPolicies();
         if (guild !== String(window.__GUILD_ID__ || '')) return;
         const outcome = accessSaveOutcome(refreshResult, cmd);
-        status.textContent = outcome.message;
+        if (status) status.textContent = outcome.message;
     } catch (error) {
         const message=`Write outcome is unconfirmed: ${error.message || 'transport error'}. Refresh status before retrying.`;
-        await loadAccessPolicies();
-        if (guild === String(window.__GUILD_ID__ || '')) status.textContent=message;
+        if (guild === String(window.__GUILD_ID__ || '') && status) status.textContent=message;
     }
-    finally { delete button.dataset.busy; button.disabled=false; }
+    finally {
+        delete button.dataset.busy;
+        const cur = _accessState.get(cmd);
+        button.disabled = !(cur && cur.configurable === true && Array.isArray(cur.allowed_modes) && cur.allowed_modes.length > 0);
+    }
 }
 async function fetchAccessRoles() {
     try { const res=await fetch('/api/guild/roles'); const data=await res.json(); if (!res.ok || data.error || !Array.isArray(data.results)) throw Error(data.error || 'Roles unavailable'); return data.results; } catch (_) { return null; }
@@ -943,6 +1307,15 @@ async function loadCommandSettings(cmd) {
             pickers.map(([id, kind, pre]) => NeroSelect.initMulti(document.getElementById(id), kind, pre))
         );
 
+        // When a Command Visibility policy manages this command, the legacy
+        // role allowlist no longer controls access. Disable it and explain why,
+        // while leaving blocked roles / channel rules (still valid) untouched.
+        const managedByPolicy = data.access_policy_managed === true;
+        const enabledRolesEl = document.getElementById(`edit-enabled-roles-${cmd}`);
+        const managedHint = document.getElementById(`legacy-allow-roles-hint-${cmd}`);
+        if (enabledRolesEl) enabledRolesEl.disabled = managedByPolicy;
+        if (managedHint) managedHint.style.display = managedByPolicy ? 'block' : 'none';
+
         // Mark all four role/channel pickers as "ready for save" — the save
         // path below uses NeroSelect.isReady() to refuse to post empty role
         // values when the user never got a chance to interact with a
@@ -1020,6 +1393,10 @@ async function saveCommandSettings(cmd, btn) {
         disabled_roles:    disabledRoles,
         enabled_channels:  enabledChannels,
         disabled_channels: disabledChannels,
+        // Echoed back by /api/commands/settings/<cmd> as access_policy_mode so
+        // the Restricted chip stays truthful when a Discord Command Access
+        // policy is the only restriction (see refreshRowChips).
+        access_policy_mode: _accessState.get(cmd)?.stored_policy?.access_mode || null,
     };
 
     const statusEl = document.getElementById(`edit-status-${cmd}`);
@@ -1035,10 +1412,17 @@ async function saveCommandSettings(cmd, btn) {
             statusEl.innerHTML = checkIconHtml() + ' Saved';
             statusEl.classList.add('ok');
         }
-        refreshRowChips(cmd, payload);
+        // Refresh the Restricted chip from the settings response, then pull the
+        // authoritative visibility state so Discord defaults and policies that
+        // changed elsewhere are reflected too. ``owner_only`` is read from the
+        // authoritative response, never from the request body.
+        refreshRowChips(cmd, {...payload, owner_only: data.owner_only});
         updateStatsCounts();
         filterCommands();
         refreshAliasStatus();
+        if (typeof loadAccessPolicies === 'function') {
+            loadAccessPolicies().catch(() => { /* status already shown */ });
+        }
     } else {
         if (statusEl) {
             statusEl.textContent = '❌ ' + ((data && data.error) || 'Save failed');
@@ -1088,7 +1472,12 @@ async function refreshAliasStatus() {
     }
 }
 
-document.addEventListener('DOMContentLoaded', refreshAliasStatus);
+document.addEventListener('DOMContentLoaded', () => {
+    refreshAliasStatus();
+    // Load authoritative visibility state once on page load so every
+    // visibility panel and the Restricted statistic start accurate.
+    loadAccessPolicies().catch(() => { /* panels keep their loading state */ });
+});
 
 function refreshRowChips(cmd, payload) {
     const row = document.getElementById(`cmd-${cmd}`);
@@ -1105,16 +1494,31 @@ function refreshRowChips(cmd, payload) {
         }
     }
 
-    const hasRestr = (payload.enabled_roles && payload.enabled_roles.length > 0) ||
-                     (payload.disabled_roles && payload.disabled_roles.length > 0) ||
-                     (payload.enabled_channels && payload.enabled_channels.length > 0) ||
-                     (payload.disabled_channels && payload.disabled_channels.length > 0);
+    // Mirror runtime precedence: a saved visibility policy supersedes the
+    // legacy enabled-role allowlist, but deny/channel rules keep gating
+    // execution and must stay visible as restrictions.
+    const policy = _accessState.get(cmd);
+    const policyAuthoritative = Boolean(
+        policy && policy.stored_policy && policy.stored_policy.access_mode
+    );
+    const legacyRestr = (payload.disabled_roles && payload.disabled_roles.length > 0) ||
+                        (payload.enabled_channels && payload.enabled_channels.length > 0) ||
+                        (payload.disabled_channels && payload.disabled_channels.length > 0) ||
+                        (!policyAuthoritative && payload.enabled_roles && payload.enabled_roles.length > 0);
+    row.dataset.legacyRestricted = legacyRestr ? '1' : '0';
 
-    const restrChip = document.getElementById(`chip-restricted-${cmd}`);
-    if (restrChip) {
-        restrChip.style.display = hasRestr ? 'inline-flex' : 'none';
+    // Restricted is recomputed from the authoritative policy payload plus the
+    // legacy rules just saved, so the chip and the filter can never disagree.
+    // The owner-only toggle is a runtime restriction that keeps applying even
+    // when a policy exists, so it is merged in the same single computation.
+    const legacyOwnerOnly = Boolean(payload.owner_only);
+    let reasons = [];
+    if (policy && policy.effective_restriction && Array.isArray(policy.effective_restriction.reasons)) {
+        reasons = policy.effective_restriction.reasons.filter(r => r !== 'legacy_rules' && r !== 'legacy_owner_only');
     }
-    row.dataset.restricted = hasRestr ? '1' : '0';
+    if (legacyRestr && !reasons.includes('legacy_rules')) reasons.push('legacy_rules');
+    if (legacyOwnerOnly && !reasons.includes('legacy_owner_only')) reasons.push('legacy_owner_only');
+    setRowRestriction(row, reasons);
 
     // Update alias usage hint
     const aliasHint = document.getElementById(`usage-alias-${cmd}`);
@@ -1250,7 +1654,12 @@ function filterCommands() {
     const selectionLabel = document.getElementById('cmd-selection-label');
     if (selectionLabel) selectionLabel.textContent = catVal || 'All Commands';
 
+    // One counting model shared with updateStatsCounts(): catalog rows are the
+    // server-rendered command list; dynamically discovered uncatalogued rows are
+    // excluded so totals never drift. The Restricted filter counts only
+    // registered Discord slash rows, matching the Restricted statistic.
     let visibleCommands = 0;
+    let visibleAny = false;
     const catCards = document.querySelectorAll('.cmd-category-card');
 
     catCards.forEach(catCard => {
@@ -1267,20 +1676,24 @@ function filterCommands() {
             const searchData = (row.dataset.search || '').toLowerCase();
             const enabled = row.dataset.enabled === '1';
             const restricted = row.dataset.restricted === '1';
+            const isCatalog = row.dataset.catalog === '1';
+            const isDiscord = row.dataset.discordCommand === '1';
 
             // Text search match
             const matchesSearch = !searchVal || searchData.includes(searchVal);
 
-            // Status filter match
+            // Status filter match. Restricted is a Discord-visibility statistic,
+            // so prefix/retired/uncatalogued rows never match it.
             let matchesStatus = true;
             if (_currentStatusFilter === 'enabled')   matchesStatus = enabled;
             if (_currentStatusFilter === 'disabled')  matchesStatus = !enabled;
-            if (_currentStatusFilter === 'restricted') matchesStatus = restricted;
+            if (_currentStatusFilter === 'restricted') matchesStatus = restricted && isDiscord;
 
             if (matchesSearch && matchesStatus) {
                 row.style.display = 'block';
                 catHasVisibleCmds = true;
-                visibleCommands++;
+                visibleAny = true;
+                if (isCatalog) visibleCommands++;
             } else {
                 row.style.display = 'none';
             }
@@ -1290,7 +1703,7 @@ function filterCommands() {
     });
 
     const emptyState = document.getElementById('cmd-empty-state');
-    if (emptyState) emptyState.style.display = (visibleCommands === 0) ? 'block' : 'none';
+    if (emptyState) emptyState.style.display = (!visibleAny) ? 'block' : 'none';
 
     const summaryEl = document.getElementById('cmd-active-filter-summary');
     if (summaryEl) {
@@ -1333,17 +1746,21 @@ function resetFilters() {
 }
 
 function updateStatsCounts() {
-    const allRows = document.querySelectorAll('.cmd-row');
-    let total = allRows.length;
+    // Only server-rendered catalog rows count, so the total always matches the
+    // catalog the server rendered and dynamically discovered uncatalogued rows
+    // cannot inflate it. Restricted counts registered Discord slash rows only,
+    // the same population the Restricted filter matches.
+    const catalogRows = Array.from(document.querySelectorAll('.cmd-row[data-catalog="1"]'));
     let enabled = 0;
     let disabled = 0;
     let restricted = 0;
 
-    allRows.forEach(row => {
+    catalogRows.forEach(row => {
         if (row.dataset.enabled === '1') enabled++;
         else disabled++;
-        if (row.dataset.restricted === '1') restricted++;
+        if (row.dataset.discordCommand === '1' && row.dataset.restricted === '1') restricted++;
     });
+    const total = catalogRows.length;
 
     const elTotal = document.getElementById('stat-total-count');
     const elEnabled = document.getElementById('stat-enabled-count');

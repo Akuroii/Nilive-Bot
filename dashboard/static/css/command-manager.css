@@ -625,6 +625,29 @@
 #command-manager-page .access-manager .access-summary, #command-manager-page .access-manager .access-details { color: var(--text2); font-size: 12px; line-height: 1.6; }
 #command-manager-page .access-manager .access-role-select { min-height: 92px; margin-bottom: 8px; }
 #command-manager-page .access-manager .access-status { min-height: 22px; margin: 8px 0; color: var(--text2); font-size: 12px; }
+#command-manager-page .access-manager .access-status a { color: var(--accent); margin-left: 6px; }
+#command-manager-page .access-manager .access-stepup { margin: 6px 0; color: var(--warning); font-size: 12px; line-height: 1.5; }
+#command-manager-page .access-manager .access-stepup.is-warn { color: var(--warning); }
+#command-manager-page .access-manager .access-stepup-link { color: var(--accent); margin-left: 4px; }
+#command-manager-page .access-manager select.access-pending { border-color: var(--warning); }
+#command-manager-page .access-manager select[data-unverified="1"] { border-color: var(--warning); color: var(--text2); }
+#command-manager-page .access-load-status { margin: 0 0 12px; padding: 10px 12px; border: 1px solid var(--warning); border-radius: 8px; background: rgba(255,193,7,.08); color: var(--warning); font-size: 12px; line-height: 1.5; }
+#command-manager-page .access-manager .access-managed-hint { color: var(--warning); margin-top: 4px; }
+#command-manager-page .access-manager .access-intro { margin: 0 0 10px; color: var(--text2); font-size: 12px; }
+#command-manager-page .access-manager .access-native-note { margin: 10px 0 0; color: var(--text2); font-size: 11px; line-height: 1.6; }
+#command-manager-page .access-manager .access-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+#command-manager-page .access-manager .access-actions button { min-height: 34px; }
+#command-manager-page .access-manager select:focus-visible,
+#command-manager-page .access-manager button:focus-visible,
+#command-manager-page .access-manager a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#command-manager-page .cmd-chip-restricted { max-width: 100%; }
+#command-manager-page .cmd-chip-restricted .cmd-chip-text { min-width: 0; overflow-wrap: anywhere; }
+@media (max-width: 720px) {
+    #command-manager-page .access-manager { padding: 12px; }
+    #command-manager-page .access-manager .access-actions { flex-direction: column; align-items: stretch; }
+    #command-manager-page .access-manager .access-actions button { width: 100%; }
+    #command-manager-page .cmd-chip-restricted { width: 100%; margin-top: 4px; }
+}
 #command-manager-page .cmd-uncatalogued-row .cmd-name-line { flex-wrap: wrap; }
 #command-manager-page .cmd-uncatalogued-row .cmd-row-name { white-space: normal; overflow-wrap: anywhere; word-break: break-word; }
 #command-manager-page .cmd-uncatalogued-row .cmd-meta-wrap { min-width: 0; }

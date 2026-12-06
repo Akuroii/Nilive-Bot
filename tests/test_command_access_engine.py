@@ -9,9 +9,12 @@ from __future__ import annotations
 import ast
 import asyncio
 import contextlib
+import discord
 import io
 import json
 import os
+import re
+from pathlib import Path
 import sqlite3
 import sys
 import tempfile
@@ -45,6 +48,14 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import database  # noqa: E402
 import utils.db_config as db_config  # noqa: E402
+
+# database.py snapshots DB_PATH from utils.db_config at import. If another test
+# module imported it first, the env override above is too late, and
+# dashboard.app's import-time init_db() would target the real /app/data path.
+# Point both at the scratch DB explicitly so import order cannot matter.
+database.DB_PATH = _BOOT_PROD_DB
+db_config.DB_PATH = _BOOT_PROD_DB
+
 import dashboard.permissions as dash_perms  # noqa: E402
 import dashboard.auth as dash_auth  # noqa: E402
 import dashboard.oauth_vault as oauth_vault  # noqa: E402
@@ -173,6 +184,20 @@ class _BasePhase2TestCase(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.db_path = os.path.join(self._tmp.name, "test_phase2.db")
+        # Snapshot every DB-path global/env var this test repoints, then restore
+        # the exact previous values afterwards. addCleanup also runs on failure
+        # paths. Without this, a module that snapshots DB_PATH at import (e.g.
+        # utils.prestige) diverges from database.DB_PATH and its setup_module
+        # initializes the wrong file when both modules share one pytest process.
+        self._saved_db_state = (
+            database.DB_PATH,
+            db_config.DB_PATH,
+            dash_perms.DB_PATH,
+            dash_auth.DB_PATH,
+            dash_app.DB_PATH,
+            os.environ.get("DATABASE_PATH"),
+        )
+        self.addCleanup(self._restore_db_state)
         os.environ["DATABASE_PATH"] = self.db_path
         database.DB_PATH = self.db_path
         db_config.DB_PATH = self.db_path
@@ -194,6 +219,26 @@ class _BasePhase2TestCase(unittest.TestCase):
         dcp.reset_global_registry_refresh_limiter()
         command_gating._command_cooldowns.clear()
         self._tmp.cleanup()
+        self._restore_db_state()
+
+    def _restore_db_state(self) -> None:
+        """Restore the DB-path globals/env captured in setUp (idempotent)."""
+        state = getattr(self, "_saved_db_state", None)
+        if state is None:
+            return
+        self._saved_db_state = None
+        (
+            database.DB_PATH,
+            db_config.DB_PATH,
+            dash_perms.DB_PATH,
+            dash_auth.DB_PATH,
+            dash_app.DB_PATH,
+            previous_database_path,
+        ) = state
+        if previous_database_path is None:
+            os.environ.pop("DATABASE_PATH", None)
+        else:
+            os.environ["DATABASE_PATH"] = previous_database_path
 
     def _seed_dashboard_owners(self) -> None:
         conn = sqlite3.connect(self.db_path)
@@ -2732,6 +2777,1338 @@ class Phase21RemediationRegressionTests(_BasePhase2TestCase):
                 now_monotonic=time.monotonic() + dcp.GLOBAL_REGISTRY_REFRESH_COOLDOWN_SECONDS + 1.0
             )
         )
+
+    # ── Dashboard integration: Restricted stat/filter + rendered error contract ──
+
+    def _seed_access_policy(
+        self, guild_id, command_name, mode, command_id=CMD_GIVE_ID, role_ids=None
+    ):
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute(
+                """
+                INSERT INTO command_access_policies
+                    (guild_id, command_name, discord_command_id, access_mode,
+                     role_ids_json, updated_by, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, '2026-12-05T00:00:00+00:00')
+                """,
+                (
+                    guild_id,
+                    command_name,
+                    command_id,
+                    mode,
+                    json.dumps(list(role_ids or [])),
+                    ADMIN_USER_ID,
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _seed_legacy_restriction(self, guild_id, command_name, field, value):
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute(
+                f"INSERT INTO command_toggles "
+                f"(guild_id, command_name, enabled, {field}, updated_at) "
+                f"VALUES (?, ?, 1, ?, CURRENT_TIMESTAMP)",
+                (guild_id, command_name, json.dumps(value)),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _access_payload(self, guild_id=GUILD_A):
+        fake_get, fake_put, _, _ = self._mock_discord_router()
+        with patch.object(dcp._req, "get", side_effect=fake_get), patch.object(
+            dcp._req, "put", side_effect=fake_put
+        ):
+            cli, headers = self._new_authed_client(
+                user_id=ADMIN_USER_ID, guild_id=guild_id
+            )
+            body = cli.get("/api/commands/access", headers=headers).get_json()
+        return {c["command_name"]: c for c in body["commands"]}
+
+    def _commands_page(self, guild_id=GUILD_A):
+        cli, headers = self._new_authed_client(user_id=ADMIN_USER_ID, guild_id=guild_id)
+        resp = cli.get("/commands", headers=headers)
+        self.assertEqual(resp.status_code, 200)
+        return resp.get_data(as_text=True)
+
+    @staticmethod
+    def _restricted_count(page):
+        match = re.search(r'id="stat-restricted-count"[^>]*>(\d+)<', page)
+        return int(match.group(1)) if match else None
+
+    @staticmethod
+    def _row_restricted(page, command):
+        match = re.search(r'id="cmd-' + re.escape(command) + r'"[^>]*data-restricted="(\d)"', page)
+        return match.group(1) if match else None
+
+    def _locked_ab_count(self):
+        """Category A/B commands are restricted by authoritative metadata."""
+        all_cmds = [
+            cmd for cmds in dash_app.COMMAND_CATEGORIES.values() for cmd in cmds
+        ]
+        return sum(
+            1
+            for cmd in all_cmds
+            if dcp.classify_slash_command(cmd)["category"] in ("A", "B")
+        )
+
+    def test_commands_dashboard_restricted_includes_policies_legacy_and_locked(self):
+        """Restricted = locked categories + saved policies + legacy rules."""
+        locked = self._locked_ab_count()
+        self._seed_access_policy(GUILD_A, "give", "administrators")
+        # An `everyone` policy is not a restriction.
+        self._seed_access_policy(GUILD_A, "kick", "everyone", command_id=CMD_KICK_ID)
+        # Legacy role allowlist still counts.
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute(
+                """
+                INSERT INTO command_toggles
+                    (guild_id, command_name, enabled, enabled_roles, updated_at)
+                VALUES (?, 'wallet', 1, ?, CURRENT_TIMESTAMP)
+                """,
+                (GUILD_A, json.dumps([ROLE_MOD])),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        page = self._commands_page()
+        self.assertEqual(self._restricted_count(page), locked + 2)  # + give + wallet
+        self.assertEqual(self._row_restricted(page, "give"), "1")
+        self.assertEqual(self._row_restricted(page, "wallet"), "1")
+        self.assertEqual(self._row_restricted(page, "kick"), "0")
+        # The row chip states the reason, not a bare "restricted".
+        self.assertIn("Restricted — Administrators only", page)
+        self.assertIn("Restricted — Legacy role/channel rules", page)
+
+    def test_commands_dashboard_restricted_count_matches_rendered_rows(self):
+        """The statistic counts the same registered slash rows the filter shows."""
+        page = self._commands_page()
+        rows = re.findall(
+            r'id="cmd-[^"]+"[^>]*data-discord-command="(\d)"[^>]*data-restricted="(\d)"',
+            page,
+        )
+        self.assertTrue(rows, "no command rows rendered")
+        self.assertEqual(
+            self._restricted_count(page),
+            sum(1 for discord, flag in rows if discord == "1" and flag == "1"),
+        )
+        # Every restricted row states a reason; unrestricted rows state none.
+        restricted = re.findall(
+            r'id="cmd-([^"]+)"[^>]*data-restricted="1"[^>]*data-restriction-reasons="([^"]*)"', page
+        )
+        self.assertTrue(restricted)
+        for _cmd, reasons in restricted:
+            self.assertTrue(reasons.strip(), "restricted row without a reason")
+
+    def test_commands_dashboard_restricted_stat_excludes_non_discord_rows(self):
+        """A prefix-only entry's legacy rule restricts its row, not the stat."""
+        self._seed_legacy_restriction(GUILD_A, "afk", "disabled_roles", [ROLE_MOD])
+        page = self._commands_page()
+        self.assertEqual(self._row_restricted(page, "afk"), "1")
+        registered = re.findall(
+            r'id="cmd-[^"]+"[^>]*data-discord-command="(\d)"[^>]*data-restricted="(\d)"',
+            page,
+        )
+        expected = sum(
+            1 for discord, flag in registered if discord == "1" and flag == "1"
+        )
+        self.assertGreater(expected, 0)
+        self.assertEqual(self._restricted_count(page), expected)
+
+    def test_commands_dashboard_restricted_reasons_come_from_backend_labels(self):
+        page = self._commands_page()
+        labels = json.loads(
+            re.search(
+                r"window\.__RESTRICTION_REASON_LABELS__\s*=\s*(\{.*?\});", page, re.S
+            ).group(1)
+        )
+        self.assertEqual(labels, dcp.RESTRICTION_REASON_LABELS)
+        # Category A renders the permanent lock reason, B the administrator reason.
+        self.assertIn("Permanently locked", labels.values())
+        self.assertIn("Administrators only", labels.values())
+
+    def test_effective_restriction_matrix(self):
+        """The shared helper is the single source of truth for Restricted."""
+        helper = dcp.compute_effective_restriction
+        labels = dcp.restriction_reason_labels
+
+        # 1. Administrator-only custom policy.
+        r = helper(stored_mode="administrators")
+        self.assertTrue(r["restricted"])
+        self.assertEqual(labels(r["reasons"]), ["Administrators only"])
+
+        # 2. Selected-role custom policy.
+        r = helper(stored_mode="roles")
+        self.assertTrue(r["restricted"])
+        self.assertEqual(labels(r["reasons"]), ["Selected roles"])
+
+        # 3. Everyone custom policy (no other restriction).
+        r = helper(stored_mode="everyone")
+        self.assertFalse(r["restricted"])
+        self.assertEqual(r["reasons"], [])
+
+        # 4. No custom policy + administrator-only Discord default.
+        r = helper(default_member_permissions="0")
+        self.assertTrue(r["restricted"])
+        self.assertEqual(labels(r["reasons"]), ["Discord default"])
+
+        # 5. No custom policy + another restrictive Discord default.
+        for bitmask in ("8", "2", "512"):
+            r = helper(default_member_permissions=bitmask)
+            self.assertTrue(r["restricted"], bitmask)
+            self.assertEqual(labels(r["reasons"]), ["Discord default"], bitmask)
+
+        # 6. Legacy role/channel restriction without a new policy.
+        r = helper(legacy_restricted=True)
+        self.assertTrue(r["restricted"])
+        self.assertEqual(labels(r["reasons"]), ["Legacy role/channel rules"])
+
+        # 7. New policy + legacy restriction: both reported, counted once.
+        r = helper(stored_mode="administrators", legacy_restricted=True)
+        self.assertTrue(r["restricted"])
+        self.assertEqual(
+            labels(r["reasons"]),
+            ["Administrators only", "Legacy role/channel rules"],
+        )
+
+        # 8a. Clearing the custom policy leaves the legacy restriction.
+        r = helper(stored_mode=None, legacy_restricted=True)
+        self.assertTrue(r["restricted"])
+        self.assertEqual(labels(r["reasons"]), ["Legacy role/channel rules"])
+
+        # 8b. Clearing the legacy rule leaves the custom policy.
+        r = helper(stored_mode="roles", legacy_restricted=False)
+        self.assertTrue(r["restricted"])
+        self.assertEqual(labels(r["reasons"]), ["Selected roles"])
+
+        # 8c. An explicit Everyone policy overrides the Discord default...
+        r = helper(stored_mode="everyone", default_member_permissions="0")
+        self.assertFalse(r["restricted"])
+        # ...but never hides an independent legacy restriction.
+        r = helper(stored_mode="everyone", legacy_restricted=True)
+        self.assertTrue(r["restricted"])
+        self.assertEqual(labels(r["reasons"]), ["Legacy role/channel rules"])
+
+        # 8d. A legacy enabled-role allowlist is superseded by a saved policy...
+        r = helper(stored_mode="everyone", legacy_role_allowlist_restricted=True)
+        self.assertFalse(r["restricted"])
+        self.assertEqual(r["reasons"], [])
+        r = helper(stored_mode="roles", legacy_role_allowlist_restricted=True)
+        self.assertEqual(labels(r["reasons"]), ["Selected roles"])
+        # ...but remains a real restriction when no policy is authoritative.
+        r = helper(legacy_role_allowlist_restricted=True)
+        self.assertTrue(r["restricted"])
+        self.assertEqual(labels(r["reasons"]), ["Legacy role/channel rules"])
+        # Active deny/channel rules are never superseded.
+        r = helper(
+            stored_mode="everyone",
+            legacy_restricted=True,
+            legacy_role_allowlist_restricted=True,
+        )
+        self.assertEqual(labels(r["reasons"]), ["Legacy role/channel rules"])
+
+        # 9. No double-counting: one command yields one boolean.
+        r = helper(
+            stored_mode="administrators", legacy_restricted=True,
+            default_member_permissions="0",
+        )
+        self.assertIsInstance(r["restricted"], bool)
+        self.assertEqual(r["restricted"], True)
+
+        # 11. Category A/B locked states.
+        r = helper(policy_kind="excluded")
+        self.assertTrue(r["restricted"])
+        self.assertEqual(labels(r["reasons"]), ["Permanently locked"])
+        r = helper(policy_kind="admin_locked", locked_mode="administrators")
+        self.assertTrue(r["restricted"])
+        self.assertEqual(labels(r["reasons"]), ["Administrators only"])
+
+        # 12. Unregistered non-Discord command: never invent a Discord policy.
+        r = helper(
+            policy_kind="retired", registered_slash_command=False,
+            default_member_permissions="0",
+        )
+        self.assertFalse(r["restricted"])
+        self.assertEqual(r["reasons"], [])
+        # A real legacy rule still applies to it.
+        r = helper(policy_kind="retired", registered_slash_command=False, legacy_restricted=True)
+        self.assertTrue(r["restricted"])
+        self.assertEqual(labels(r["reasons"]), ["Legacy role/channel rules"])
+
+    def test_access_api_effective_restriction_uses_live_discord_default(self):
+        """The authoritative payload carries the same effective state as rows."""
+        fake_get, fake_put, _, _ = self._mock_discord_router()
+        with patch.object(dcp._req, "get", side_effect=fake_get), patch.object(
+            dcp._req, "put", side_effect=fake_put
+        ):
+            cli, headers = self._new_authed_client(
+                user_id=ADMIN_USER_ID, guild_id=GUILD_A
+            )
+            body = cli.get("/api/commands/access", headers=headers).get_json()
+        by_name = {c["command_name"]: c for c in body["commands"]}
+
+        # No custom policy + Discord default '0' -> Restricted via Discord default.
+        self.assertEqual(by_name["kick"]["stored_policy"], None)
+        self.assertEqual(
+            by_name["kick"]["effective_restriction"],
+            {"restricted": True, "reasons": ["discord_default"]},
+        )
+        # give has default None and no policy -> unrestricted.
+        self.assertFalse(by_name["give"]["effective_restriction"]["restricted"])
+        # Category B locked command.
+        self.assertEqual(
+            by_name["addcoins"]["effective_restriction"]["reasons"],
+            ["locked_administrators"],
+        )
+        # Category A locked command.
+        self.assertEqual(
+            by_name["backup_now"]["effective_restriction"]["reasons"],
+            ["locked_permanent"],
+        )
+
+    def test_superseded_legacy_allowlist_does_not_restrict_under_policy(self):
+        """A saved policy supersedes the legacy enabled-role allowlist."""
+        self._seed_access_policy(GUILD_A, "give", "everyone")
+        self._seed_legacy_restriction(GUILD_A, "give", "enabled_roles", [ROLE_MOD])
+        give = self._access_payload()["give"]
+        self.assertEqual(give["stored_policy"]["access_mode"], "everyone")
+        self.assertTrue(give["has_legacy_role_allowlist"])
+        self.assertTrue(give["legacy_access_superseded"])
+        self.assertFalse(give["legacy_active_restricted"])
+        self.assertFalse(give["effective_restriction"]["restricted"])
+        self.assertEqual(give["effective_restriction"]["reasons"], [])
+        # The server-rendered row agrees with the API payload.
+        self.assertEqual(self._row_restricted(self._commands_page(), "give"), "0")
+
+    def test_active_legacy_denied_roles_remain_restricted_under_policy(self):
+        """Legacy deny rules still gate execution when a policy exists."""
+        self._seed_access_policy(GUILD_A, "give", "everyone")
+        self._seed_legacy_restriction(GUILD_A, "give", "disabled_roles", [ROLE_MOD])
+        give = self._access_payload()["give"]
+        self.assertTrue(give["legacy_active_restricted"])
+        self.assertTrue(give["effective_restriction"]["restricted"])
+        self.assertEqual(give["effective_restriction"]["reasons"], ["legacy_rules"])
+        self.assertEqual(self._row_restricted(self._commands_page(), "give"), "1")
+
+    def test_active_legacy_channel_restriction_remains_restricted_under_policy(self):
+        self._seed_access_policy(GUILD_A, "give", "everyone")
+        self._seed_legacy_restriction(
+            GUILD_A, "give", "disabled_channels", ["700000000000000001"]
+        )
+        give = self._access_payload()["give"]
+        self.assertTrue(give["legacy_active_restricted"])
+        self.assertEqual(give["effective_restriction"]["reasons"], ["legacy_rules"])
+
+    def test_policy_combined_with_applicable_legacy_restriction(self):
+        self._seed_access_policy(
+            GUILD_A, "give", "roles", role_ids=[ROLE_MGR]
+        )
+        self._seed_legacy_restriction(
+            GUILD_A, "give", "enabled_channels", ["700000000000000001"]
+        )
+        give = self._access_payload()["give"]
+        self.assertTrue(give["legacy_active_restricted"])
+        self.assertEqual(
+            give["effective_restriction"]["reasons"],
+            ["policy_roles", "legacy_rules"],
+        )
+
+    def test_removing_policy_restores_legacy_allowlist_restriction(self):
+        self._seed_legacy_restriction(GUILD_A, "give", "enabled_roles", [ROLE_MOD])
+        # No policy: the legacy allowlist is authoritative and restricts.
+        give = self._access_payload()["give"]
+        self.assertTrue(give["effective_restriction"]["restricted"])
+        self.assertEqual(give["effective_restriction"]["reasons"], ["legacy_rules"])
+        # Saving a policy supersedes it...
+        self._seed_access_policy(GUILD_A, "give", "everyone")
+        give = self._access_payload()["give"]
+        self.assertFalse(give["effective_restriction"]["restricted"])
+        # ...and removing the policy restores the allowlist restriction.
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute(
+                "DELETE FROM command_access_policies "
+                "WHERE guild_id=? AND command_name='give'",
+                (GUILD_A,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        give = self._access_payload()["give"]
+        self.assertTrue(give["effective_restriction"]["restricted"])
+        self.assertEqual(give["effective_restriction"]["reasons"], ["legacy_rules"])
+
+    def test_everyone_policy_overrides_default_without_hiding_it(self):
+        """An explicit Everyone policy is honoured, and the default stays visible."""
+        self._seed_access_policy(GUILD_A, "kick", "everyone", command_id=CMD_KICK_ID)
+        fake_get, fake_put, _, _ = self._mock_discord_router()
+        with patch.object(dcp._req, "get", side_effect=fake_get), patch.object(
+            dcp._req, "put", side_effect=fake_put
+        ):
+            cli, headers = self._new_authed_client(
+                user_id=ADMIN_USER_ID, guild_id=GUILD_A
+            )
+            body = cli.get("/api/commands/access", headers=headers).get_json()
+        kick = next(c for c in body["commands"] if c["command_name"] == "kick")
+        self.assertEqual(kick["stored_policy"]["access_mode"], "everyone")
+        # The Discord default is still reported (never erased)...
+        self.assertEqual(kick["default_member_permissions"], "0")
+        # ...and the explicit Everyone policy overrides it for effective access.
+        self.assertFalse(kick["effective_restriction"]["restricted"])
+        # The browser still renders the default, marked as overridden.
+        template = (
+            Path(__file__).resolve().parents[1]
+            / "dashboard/templates/manage/commands.html"
+        ).read_text()
+        self.assertIn("(overridden by the saved policy)", template)
+
+    def test_effective_access_unconditional_accounts_for_runtime_permission_gates(self):
+        """``effective_access_unconditional`` means no runtime gate at all.
+
+        A visibility policy can make ``@everyone`` eligible, but a command that
+        still requires a Discord permission (category C) is never reported as
+        unconditional. This pins the field's semantics so a saved Everyone
+        policy on /kick is not misread as unconditional access, and so a
+        stored policy is not mistaken for Discord's live effective state.
+        """
+        self._seed_access_policy(GUILD_A, "kick", "everyone", command_id=CMD_KICK_ID)
+        self._seed_access_policy(GUILD_A, "balance", "everyone", command_id=CMD_BALANCE_ID)
+        live = [
+            {
+                "id": CMD_KICK_ID, "application_id": APP_ID, "guild_id": str(GUILD_A),
+                "permissions": [{"id": str(GUILD_A), "type": 1, "permission": True}],
+            },
+            {
+                "id": CMD_BALANCE_ID, "application_id": APP_ID, "guild_id": str(GUILD_A),
+                "permissions": [{"id": str(GUILD_A), "type": 1, "permission": True}],
+            },
+        ]
+        fake_get, fake_put, _, _ = self._mock_discord_router(guild_perms_payload=live)
+        with patch.object(dcp._req, "get", side_effect=fake_get), patch.object(
+            dcp._req, "put", side_effect=fake_put
+        ):
+            cli, headers = self._new_authed_client(
+                user_id=ADMIN_USER_ID, guild_id=GUILD_A
+            )
+            body = cli.get("/api/commands/access", headers=headers).get_json()
+        by_name = {c["command_name"]: c for c in body["commands"]}
+
+        # /kick still requires Kick Members at runtime, so it is not unconditional
+        # even though the Everyone policy makes it visible to everyone.
+        self.assertFalse(by_name["kick"]["effective_access_unconditional"])
+        self.assertEqual(
+            by_name["kick"]["effective_restriction_reasons"],
+            ["required_discord_permissions"],
+        )
+        self.assertEqual(by_name["kick"]["sync_status"], "in_sync")
+        self.assertFalse(by_name["kick"]["effective_restriction"]["restricted"])
+
+        # /balance has no runtime permission gate, so the Everyone policy is unconditional.
+        self.assertTrue(by_name["balance"]["effective_access_unconditional"])
+        self.assertEqual(by_name["balance"]["effective_restriction_reasons"], [])
+        self.assertEqual(by_name["balance"]["sync_status"], "in_sync")
+
+        # Without the live @everyone overwrite, Discord's '0' default restricts
+        # /balance even though the stored policy says everyone.
+        fake_get2, fake_put2, _, _ = self._mock_discord_router()
+        with patch.object(dcp._req, "get", side_effect=fake_get2), patch.object(
+            dcp._req, "put", side_effect=fake_put2
+        ):
+            cli2, headers2 = self._new_authed_client(
+                user_id=ADMIN_USER_ID, guild_id=GUILD_A
+            )
+            body2 = cli2.get("/api/commands/access?refresh=1", headers=headers2).get_json()
+        balance2 = next(c for c in body2["commands"] if c["command_name"] == "balance")
+        self.assertFalse(balance2["effective_access_unconditional"])
+        self.assertEqual(balance2["sync_status"], "discord_drift")
+        self.assertIn(
+            "default_member_permissions_restricted",
+            balance2["effective_restriction_reasons"],
+        )
+        # The stored-policy view still reports the saved Everyone policy as unrestricted.
+        self.assertFalse(balance2["effective_restriction"]["restricted"])
+
+    def test_effective_restriction_is_guild_specific(self):
+        self._seed_access_policy(GUILD_A, "give", "administrators")
+        fake_get, fake_put, _, _ = self._mock_discord_router()
+        with patch.object(dcp._req, "get", side_effect=fake_get), patch.object(
+            dcp._req, "put", side_effect=fake_put
+        ):
+            cli_a, hdr_a = self._new_authed_client(
+                user_id=ADMIN_USER_ID, guild_id=GUILD_A
+            )
+            cli_b, hdr_b = self._new_authed_client(
+                user_id=ADMIN_USER_ID, guild_id=GUILD_B
+            )
+            a = cli_a.get("/api/commands/access", headers=hdr_a).get_json()
+            b = cli_b.get("/api/commands/access", headers=hdr_b).get_json()
+        give_a = next(c for c in a["commands"] if c["command_name"] == "give")
+        give_b = next(c for c in b["commands"] if c["command_name"] == "give")
+        self.assertEqual(
+            give_a["effective_restriction"]["reasons"], ["policy_administrators"]
+        )
+        self.assertFalse(give_b["effective_restriction"]["restricted"])
+
+        page_a = self._commands_page(GUILD_A)
+        page_b = self._commands_page(GUILD_B)
+        self.assertEqual(self._row_restricted(page_a, "give"), "1")
+        self.assertEqual(self._row_restricted(page_b, "give"), "0")
+
+    def _seed_access_policy_unchecked(self, guild_id, command_name, mode, role_ids_json):
+        """Insert a policy row the schema CHECK would normally reject.
+
+        ``PRAGMA ignore_check_constraints=ON`` reproduces a legacy or altered
+        database that holds an access mode outside the supported set, which the
+        runtime policy gate denies even though the dashboard used to trust it.
+        """
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute("PRAGMA ignore_check_constraints=ON")
+            conn.execute(
+                """
+                INSERT INTO command_access_policies
+                    (guild_id, command_name, discord_command_id, access_mode,
+                     role_ids_json, updated_by, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, '2026-12-05T00:00:00+00:00')
+                """,
+                (guild_id, command_name, CMD_GIVE_ID, mode, role_ids_json, ADMIN_USER_ID),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def test_unknown_stored_mode_fails_closed_in_render_and_access_api(self):
+        """A stored mode the runtime gate denies must never read as unrestricted."""
+        self._seed_access_policy_unchecked(GUILD_A, "give", "bogus", "[]")
+
+        page = self._commands_page(GUILD_A)
+        self.assertEqual(self._row_restricted(page, "give"), "1")
+        self.assertIn("Saved policy not enforced by Discord", page)
+
+        by_name = self._access_payload(GUILD_A)
+        self.assertEqual(
+            by_name["give"]["effective_restriction"],
+            {"restricted": True, "reasons": ["stored_policy_invalid"]},
+        )
+
+    def test_malformed_stored_role_payload_is_never_unrestricted(self):
+        """Role payloads the runtime gate rejects fail closed in both surfaces."""
+        # Unparseable JSON for a ``roles`` policy.
+        self._seed_access_policy_unchecked(GUILD_A, "give", "roles", "not-json")
+        page = self._commands_page(GUILD_A)
+        self.assertEqual(self._row_restricted(page, "give"), "1")
+        by_name = self._access_payload(GUILD_A)
+        self.assertEqual(
+            by_name["give"]["effective_restriction"]["reasons"],
+            ["stored_policy_invalid"],
+        )
+
+        # A structurally valid role list that the runtime still rejects because
+        # ``everyone`` must carry no roles.
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute(
+                "DELETE FROM command_access_policies WHERE guild_id=? AND command_name=?",
+                (GUILD_A, "give"),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        self._seed_access_policy_unchecked(
+            GUILD_A, "give", "everyone", json.dumps([ROLE_MEMBER])
+        )
+        page = self._commands_page(GUILD_A)
+        self.assertEqual(self._row_restricted(page, "give"), "1")
+        by_name = self._access_payload(GUILD_A)
+        self.assertEqual(
+            by_name["give"]["effective_restriction"]["reasons"],
+            ["stored_policy_invalid"],
+        )
+
+    def test_valid_everyone_policy_with_empty_roles_is_unrestricted(self):
+        """The fail-closed rule must not over-apply to a policy runtime accepts."""
+        self._seed_access_policy(GUILD_A, "give", "everyone", role_ids=[])
+
+        page = self._commands_page(GUILD_A)
+        self.assertEqual(self._row_restricted(page, "give"), "0")
+        # The rendered saved-mode attribute must stay the plain mode string.
+        self.assertEqual(page.count('data-access-saved-mode="everyone"'), 1)
+        by_name = self._access_payload(GUILD_A)
+        self.assertEqual(
+            by_name["give"]["effective_restriction"],
+            {"restricted": False, "reasons": []},
+        )
+
+    def test_invalid_command_id_is_sync_metadata_not_a_runtime_rejection(self):
+        """A malformed discord_command_id must not be reported as a runtime denial.
+
+        The runtime policy gate never reads ``discord_command_id``; the parser's
+        generic ``valid`` flag covers it, so the dashboard must key the
+        fail-closed rule on the mode and role payload instead.
+        """
+        self._seed_access_policy(
+            GUILD_A, "give", "administrators", command_id="not-a-snowflake"
+        )
+        page = self._commands_page(GUILD_A)
+        self.assertEqual(self._row_restricted(page, "give"), "1")
+        by_name = self._access_payload(GUILD_A)
+        self.assertEqual(
+            by_name["give"]["effective_restriction"],
+            {"restricted": True, "reasons": ["policy_administrators"]},
+        )
+
+    def test_locked_and_legacy_restrictions_are_unchanged(self):
+        """The fail-closed flag must not alter locked categories or legacy rules."""
+        helper = dcp.compute_effective_restriction
+        # Locked category A/B still report their own reason, not the new one.
+        self.assertEqual(
+            helper(policy_kind="excluded", stored_policy_rejected_by_runtime=True)[
+                "reasons"
+            ],
+            ["locked_permanent"],
+        )
+        self.assertEqual(
+            helper(
+                policy_kind="admin_locked",
+                locked_mode="administrators",
+                stored_policy_rejected_by_runtime=True,
+            )["reasons"],
+            ["locked_administrators"],
+        )
+        # Legacy rules remain restrictions and combine with the new reason.
+        r = helper(stored_policy_rejected_by_runtime=True, legacy_restricted=True)
+        self.assertTrue(r["restricted"])
+        self.assertEqual(
+            r["reasons"], ["stored_policy_invalid", "legacy_rules"]
+        )
+        r = helper(stored_policy_rejected_by_runtime=True, legacy_owner_only=True)
+        self.assertEqual(
+            r["reasons"], ["stored_policy_invalid", "legacy_owner_only"]
+        )
+        # The dashboard's locked baseline is unaffected.
+        locked = self._locked_ab_count()
+        self.assertEqual(self._restricted_count(self._commands_page()), locked)
+
+    def test_stored_policy_predicate_matches_runtime_gate_validation(self):
+        """The dashboard predicate must agree with the real runtime gate.
+
+        For a guild owner the gate returns True exactly when the row's mode and
+        role payload pass validation, so this compares the fail-closed predicate
+        against :func:`utils.command_gating._evaluate_access_policy_gate` over a
+        matrix of stored rows.
+        """
+        owner = SimpleNamespace(id=GUILD_OWNER_ID)
+        cases = [
+            ("everyone", "[]"),
+            ("everyone", json.dumps([ROLE_MEMBER])),
+            ("administrators", "[]"),
+            ("administrators", json.dumps([ROLE_ADMIN])),
+            ("roles", json.dumps([ROLE_MEMBER])),
+            ("roles", "[]"),
+            ("roles", json.dumps([ROLE_MEMBER, ROLE_MOD])),
+            ("roles", json.dumps([str(GUILD_A)])),
+            ("roles", json.dumps([ROLE_MEMBER, ROLE_MEMBER])),
+            ("roles", "not-json"),
+            ("roles", json.dumps([True])),
+            ("roles", json.dumps([None])),
+            ("roles", json.dumps(["123456789012345678901"])),
+            ("roles", json.dumps(["-1"])),
+            ("roles", json.dumps([str(ROLE_MEMBER)] * 100)),
+            ("bogus", "[]"),
+            (None, "[]"),
+            ("roles", json.dumps([int(ROLE_MEMBER)])),
+            ("roles", json.dumps([1.5])),
+            ("roles", "null"),
+            ("roles", json.dumps({"id": ROLE_MEMBER})),
+        ]
+        for mode, raw in cases:
+            with self.subTest(mode=mode, raw=raw):
+                runtime_allowed, _ = command_gating._evaluate_access_policy_gate(
+                    {"access_mode": mode, "role_ids_json": raw},
+                    guild_id=GUILD_A,
+                    member=owner,
+                    member_role_ids=set(),
+                    has_member_roles=False,
+                    guild_owner_id=GUILD_OWNER_ID,
+                )
+                self.assertEqual(
+                    dcp._stored_policy_rejected_by_runtime(mode, raw, GUILD_A),
+                    not runtime_allowed,
+                )
+
+    def test_unregistered_catalog_entries_are_not_restricted_by_a_discord_policy(self):
+        page = self._commands_page()
+        for cmd in ("daily", "shop", "afk"):
+            self.assertEqual(self._row_restricted(page, cmd), "0")
+        self.assertIn("Not a Discord slash command", page)
+
+    def test_settings_save_echoes_access_policy_mode_for_restricted_chip(self):
+        """Saving unrelated settings must not lose the Restricted chip."""
+        self._seed_access_policy(GUILD_A, "give", "administrators")
+        cli, headers = self._new_authed_client(user_id=ADMIN_USER_ID, guild_id=GUILD_A)
+        resp = cli.post(
+            "/api/commands/settings/give",
+            json={"aliases": ["gift"]},
+            headers=headers,
+        )
+        self.assertEqual(resp.status_code, 200, resp.get_json())
+        body = resp.get_json()
+        self.assertTrue(body["success"])
+        self.assertEqual(body["access_policy_mode"], "administrators")
+        self.assertTrue(body["access_policy_managed"])
+
+    def test_commands_dashboard_renders_backend_error_contract(self):
+        """The page's frontend contracts are generated from the backend."""
+        page = self._commands_page()
+        self.assertIn("access_policy_mode", page)
+        self.assertIn("effective_restriction", page)
+        match = re.search(r'window\.__ACCESS_ERROR_MESSAGES__\s*=\s*(\{.*?\});', page, re.S)
+        self.assertIsNotNone(match, "rendered error contract missing")
+        rendered = json.loads(match.group(1))
+        self.assertEqual(
+            set(rendered.keys()),
+            set(dcp.COMMAND_ACCESS_USER_MESSAGES.keys()),
+        )
+        for code in ("app_level_conflict", "oauth_step_up_required", "command_access_conflict"):
+            self.assertIn(code, rendered)
+            self.assertTrue(rendered[code].strip())
+        eff_match = re.search(
+            r"window\.__EFFECTIVE_RESTRICTION_REASON_LABELS__\s*=\s*(\{.*?\});", page, re.S
+        )
+        self.assertIsNotNone(eff_match, "rendered effective-reason labels missing")
+        self.assertEqual(
+            json.loads(eff_match.group(1)),
+            dcp.EFFECTIVE_RESTRICTION_REASON_LABELS,
+        )
+
+    # ── owner_only / legacy owner-only restriction ───────────────────────────
+
+    def test_owner_only_is_a_restriction_in_the_shared_effective_model(self):
+        """owner_only gates runtime even with an authoritative policy.
+
+        ``utils.command_gating.evaluate_toggle_row`` checks ``owner_only`` before
+        the access-policy gate, so it is a live restriction. The Restricted
+        statistic/filter/chip must therefore include it, without double-counting
+        the command as two restricted entries.
+        """
+        helper = dcp.compute_effective_restriction
+        labels = dcp.restriction_reason_labels
+
+        # Standalone legacy owner-only toggle.
+        r = helper(legacy_owner_only=True)
+        self.assertTrue(r["restricted"])
+        self.assertEqual(labels(r["reasons"]), ["Server owner only"])
+
+        # An authoritative policy does not remove the owner-only gate.
+        r = helper(stored_mode="everyone", legacy_owner_only=True)
+        self.assertTrue(r["restricted"])
+        self.assertEqual(labels(r["reasons"]), ["Server owner only"])
+
+        r = helper(stored_mode="roles", legacy_owner_only=True)
+        self.assertTrue(r["restricted"])
+        self.assertEqual(labels(r["reasons"]), ["Selected roles", "Server owner only"])
+
+        # It composes with legacy deny rules without collapsing into one reason.
+        r = helper(legacy_restricted=True, legacy_owner_only=True)
+        self.assertTrue(r["restricted"])
+        self.assertEqual(
+            labels(r["reasons"]),
+            ["Legacy role/channel rules", "Server owner only"],
+        )
+
+        # Non-Discord rows: the same rule still applies, and is still excluded
+        # from the Discord Restricted statistic by the caller.
+        r = helper(
+            policy_kind="retired",
+            registered_slash_command=False,
+            legacy_owner_only=True,
+        )
+        self.assertTrue(r["restricted"])
+        self.assertEqual(labels(r["reasons"]), ["Server owner only"])
+
+        # No toggle -> no restriction.
+        self.assertFalse(helper(legacy_owner_only=False)["restricted"])
+        self.assertFalse(helper(stored_mode="everyone")["restricted"])
+
+    def test_owner_only_restriction_is_reported_and_counted_consistently(self):
+        """Dashboard row, Restricted stat and filter all reflect owner_only."""
+        conn = sqlite3.connect(self.db_path)
+        try:
+            # give: saved policy makes it restricted; owner_only adds a reason.
+            self._seed_access_policy(GUILD_A, "give", "everyone")
+            conn.execute(
+                "INSERT INTO command_toggles "
+                "(guild_id, command_name, enabled, owner_only, updated_at) "
+                "VALUES (?, 'give', 1, 1, CURRENT_TIMESTAMP)",
+                (GUILD_A,),
+            )
+            conn.commit()
+            # kick: only the legacy owner-only toggle restricts it.
+            conn.execute(
+                "INSERT INTO command_toggles "
+                "(guild_id, command_name, enabled, owner_only, updated_at) "
+                "VALUES (?, 'kick', 1, 1, CURRENT_TIMESTAMP)",
+                (GUILD_A,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        page = self._commands_page()
+        self.assertEqual(self._row_restricted(page, "give"), "1")
+        self.assertEqual(self._row_restricted(page, "kick"), "1")
+        self.assertIn("Server owner only", page)
+        self.assertNotIn("unknown classification", page)
+
+        registered = re.findall(
+            r'id="cmd-[^"]+"[^>]*data-discord-command="(\d)"[^>]*data-restricted="(\d)"',
+            page,
+        )
+        expected = sum(
+            1 for discord, flag in registered if discord == "1" and flag == "1"
+        )
+        self.assertEqual(self._restricted_count(page), expected)
+
+        payload = self._access_payload()
+        kick = payload["kick"]
+        self.assertTrue(kick["effective_restriction"]["restricted"])
+        self.assertIn(
+            "legacy_owner_only", kick["effective_restriction"]["reasons"]
+        )
+        self.assertTrue(kick["legacy_owner_only"])
+
+    def test_policy_and_sync_labels_render_without_raw_codes(self):
+        """User-facing label contracts cover every classification/sync value."""
+        page = self._commands_page()
+        kind_match = re.search(
+            r"window\.__POLICY_KIND_LABELS__\s*=\s*(\{.*?\});", page, re.S
+        )
+        sync_match = re.search(
+            r"window\.__SYNC_STATUS_LABELS__\s*=\s*(\{.*?\});", page, re.S
+        )
+        inherited_match = re.search(
+            r"window\.__INHERITED_RESTRICTION_LABELS__\s*=\s*(\{.*?\});", page, re.S
+        )
+        self.assertIsNotNone(kind_match)
+        self.assertIsNotNone(sync_match)
+        self.assertIsNotNone(inherited_match)
+        self.assertEqual(json.loads(kind_match.group(1)), dcp.POLICY_KIND_LABELS)
+        self.assertEqual(json.loads(sync_match.group(1)), dcp.SYNC_STATUS_LABELS)
+        self.assertEqual(
+            json.loads(inherited_match.group(1)),
+            dcp.INHERITED_RESTRICTION_LABELS,
+        )
+        # Every classification/sync value has a label; none is left raw.
+        for kind in dcp.POLICY_KIND_LABELS:
+            self.assertTrue(dcp.POLICY_KIND_LABELS[kind].strip(), kind)
+        for status in dcp.SYNC_STATUS_LABELS:
+            self.assertTrue(dcp.SYNC_STATUS_LABELS[status].strip(), status)
+        self.assertIn("role_denied", dcp.INHERITED_RESTRICTION_LABELS)
+
+        # The label maps must cover exactly the values the backend can emit.
+        emitted_kinds = {
+            dcp.classify_slash_command(name)["policy_kind"]
+            for name in (
+                "give", "kick", "addcoins", "backup_now", "afk", "daily",
+                "Report Message", "boostcolor", "never_registered_cmd",
+            )
+        }
+        emitted_kinds.add(
+            dcp.classify_slash_command(
+                "Report Message", command_type=2
+            )["policy_kind"]
+        )
+        self.assertEqual(emitted_kinds, set(dcp.POLICY_KIND_LABELS))
+        self.assertEqual(
+            {
+                "unconfigured",
+                "invalid_stored_policy",
+                "command_re_registered",
+                "discord_drift",
+                "in_sync",
+                "command_renamed",
+                "command_deleted_or_unavailable",
+            },
+            set(dcp.SYNC_STATUS_LABELS),
+        )
+        self.assertEqual(
+            {
+                "everyone_denied",
+                "role_denied",
+                "user_denied",
+                "all_channels_denied",
+                "channel_denied",
+                "channel_allowed",
+            },
+            set(dcp.INHERITED_RESTRICTION_LABELS),
+        )
+
+
+_REAL_COMMAND_CACHE = None
+
+
+def _real_command_map():
+    """Map slash command name -> the real ``app_commands.Command`` object.
+
+    Loads only the cog modules that define slash commands. The permission
+    requirement under test lives on these objects
+    (``@app_commands.checks.has_permissions``), so reading them directly is what
+    makes the drift guard below behavioural rather than a source-text check.
+    """
+    global _REAL_COMMAND_CACHE
+    if _REAL_COMMAND_CACHE is not None:
+        return _REAL_COMMAND_CACHE
+
+    import importlib
+
+    from discord import app_commands as ac
+
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    cogs_dir = os.path.join(repo_root, "cogs")
+    module_names = set()
+    for fn in sorted(os.listdir(cogs_dir)):
+        if not fn.endswith(".py") or fn.startswith("_"):
+            continue
+        path = os.path.join(cogs_dir, fn)
+        try:
+            with open(path, encoding="utf-8") as fh:
+                tree = ast.parse(fh.read(), filename=path)
+        except (OSError, SyntaxError):
+            continue
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "command"
+            ):
+                module_names.add("cogs." + fn[:-3])
+                break
+
+    found = {}
+    for module_name in sorted(module_names):
+        try:
+            mod = importlib.import_module(module_name)
+        except Exception:
+            continue
+        for attr in dir(mod):
+            obj = getattr(mod, attr)
+            if not isinstance(obj, type):
+                continue
+            for attr2 in dir(obj):
+                try:
+                    candidate = getattr(obj, attr2)
+                except Exception:
+                    continue
+                if isinstance(candidate, ac.Command) and candidate.name not in found:
+                    found[candidate.name] = candidate
+    _REAL_COMMAND_CACHE = found
+    return found
+
+
+class RequiredDiscordPermissionEnforcementTests(_BasePhase2TestCase):
+    """Category C commands must enforce their declared Discord permission.
+
+    The requirement is enforced by the command itself
+    (``@app_commands.checks.has_permissions(...)``): discord.py runs it on every
+    slash invocation, and the alias runner re-applies the parent command's
+    checks. These tests prove the requirement holds regardless of the saved
+    Everyone / Selected-Roles policy, that holding a selected role cannot bypass
+    it, and that Administrators and the guild owner keep access.
+    """
+
+    COMMAND = "kick"
+
+    # ── helpers ────────────────────────────────────────────────────────
+
+    def _member(self, uid, *, permissions=None, role_ids=(), all_permissions=False):
+        if all_permissions:
+            perms = discord.Permissions.all()
+        elif permissions is not None:
+            perms = permissions
+        else:
+            perms = discord.Permissions.none()
+        roles = [
+            SimpleNamespace(id=int(rid), permissions=SimpleNamespace(administrator=False))
+            for rid in role_ids
+        ]
+        return SimpleNamespace(id=int(uid), roles=roles, guild_permissions=perms)
+
+    def _seed_policy(self, mode, role_ids=None):
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute(
+                """
+                INSERT INTO command_access_policies
+                    (guild_id, command_name, discord_command_id, access_mode,
+                     role_ids_json, updated_by, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, '2026-12-05T00:00:00+00:00')
+                """,
+                (
+                    GUILD_A,
+                    self.COMMAND,
+                    CMD_KICK_ID,
+                    mode,
+                    json.dumps([str(rid) for rid in (role_ids or [])]),
+                    ADMIN_USER_ID,
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _seed_toggle(
+        self,
+        *,
+        enabled=1,
+        owner_only=0,
+        disabled_roles=None,
+        enabled_channels=None,
+        disabled_channels=None,
+    ):
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute(
+                """
+                INSERT INTO command_toggles
+                    (guild_id, command_name, enabled, enabled_roles, allowed_roles,
+                     disabled_roles, enabled_channels, disabled_channels,
+                     cooldown_seconds, owner_only)
+                VALUES (?, ?, ?, '[]', '[]', ?, ?, ?, 0, ?)
+                """,
+                (
+                    GUILD_A,
+                    self.COMMAND,
+                    enabled,
+                    json.dumps(disabled_roles or []),
+                    json.dumps(enabled_channels or []),
+                    json.dumps(disabled_channels or []),
+                    owner_only,
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _run_full_invocation(
+        self, command_name, member, *, channel_id=1001, guild_id=GUILD_A
+    ):
+        """End-to-end verdict for slash and alias: gate AND command checks.
+
+        Returns ``(slash_ok, alias_ok)`` where each is ``True`` only when the
+        dashboard gate *and* the command's own Discord-permission check both
+        pass — i.e. the callback would actually run.
+        """
+        from main import NeroCommandTree
+        from cogs.command_aliases import AliasGateError, CommandAliases, _run_slash_checks
+        from discord.ext import commands
+
+        real_commands = _real_command_map()
+
+        async def _exec():
+            intents = discord.Intents.none()
+            bot = commands.Bot(command_prefix="!", intents=intents, tree_cls=NeroCommandTree)
+            try:
+                guild_ns = SimpleNamespace(
+                    id=guild_id,
+                    owner_id=GUILD_OWNER_ID,
+                    unavailable=False,
+                    roles=[1],
+                )
+                bot._connection._guilds[guild_id] = guild_ns
+                itx = SimpleNamespace(
+                    id=int(time.time() * 1_000_000) & 0x7FFFFFFFFFFFFFFF,
+                    type=discord.InteractionType.application_command,
+                    client=bot,
+                    guild_id=guild_id,
+                    guild=guild_ns,
+                    _integration_owners={0: guild_id},
+                    user=member,
+                    channel_id=channel_id,
+                    permissions=member.guild_permissions,
+                    command=SimpleNamespace(qualified_name=command_name, name=command_name),
+                    response=SimpleNamespace(is_done=lambda: False, send_message=AsyncMock()),
+                    followup=SimpleNamespace(send=AsyncMock()),
+                )
+
+                # Slash path: tree gate first, then the command's own checks.
+                slash_ok = bool(await bot.tree.interaction_check(itx))
+                if slash_ok:
+                    cmd = real_commands.get(command_name)
+                    if cmd is None:
+                        slash_ok = False
+                    else:
+                        try:
+                            slash_ok = bool(await cmd._check_can_run(itx))
+                        except Exception:
+                            slash_ok = False
+
+                # Alias path: same gate, then the parent command's checks.
+                cog = object.__new__(CommandAliases)
+                gate_fn = cog._make_gate(command_name)
+                ctx = SimpleNamespace(
+                    bot=bot,
+                    guild=guild_ns,
+                    author=member,
+                    channel=SimpleNamespace(id=channel_id),
+                )
+                alias_ok = False
+                try:
+                    alias_ok = bool(await gate_fn(ctx))
+                except AliasGateError:
+                    alias_ok = False
+                if alias_ok:
+                    cmd = real_commands.get(command_name)
+                    if cmd is None:
+                        alias_ok = False
+                    else:
+                        alias_interaction = SimpleNamespace(
+                            user=member,
+                            guild=guild_ns,
+                            channel=ctx.channel,
+                            channel_id=channel_id,
+                            permissions=member.guild_permissions,
+                            response=SimpleNamespace(),
+                            followup=SimpleNamespace(),
+                            message=None,
+                            command=cmd,
+                        )
+                        alias_ok, _ = await _run_slash_checks(
+                            list(getattr(cmd, "checks", None) or []), alias_interaction
+                        )
+                return slash_ok, alias_ok
+            finally:
+                await bot.close()
+
+        return dash_app.run_async(_exec())
+
+    # ── 1/2. Everyone policy ───────────────────────────────────────────
+
+    def test_everyone_policy_allows_only_members_with_the_permission(self) -> None:
+        self._seed_policy("everyone")
+        with_perm = self._member(
+            REGULAR_USER_ID, permissions=discord.Permissions(dcp.PERM_KICK_MEMBERS)
+        )
+        without_perm = self._member(REGULAR_USER_ID, permissions=discord.Permissions.none())
+
+        self.assertEqual(self._run_full_invocation(self.COMMAND, with_perm), (True, True))
+        self.assertEqual(self._run_full_invocation(self.COMMAND, without_perm), (False, False))
+
+    # ── 3/4/5. Selected-roles policy ───────────────────────────────────
+
+    def test_selected_role_member_with_permission_is_allowed(self) -> None:
+        self._seed_policy("roles", role_ids=[int(ROLE_MOD)])
+        member = self._member(
+            REGULAR_USER_ID,
+            permissions=discord.Permissions(dcp.PERM_KICK_MEMBERS),
+            role_ids=[int(ROLE_MOD)],
+        )
+        self.assertEqual(self._run_full_invocation(self.COMMAND, member), (True, True))
+
+    def test_selected_role_member_without_permission_is_denied(self) -> None:
+        self._seed_policy("roles", role_ids=[int(ROLE_MEMBER)])
+        member = self._member(
+            REGULAR_USER_ID,
+            permissions=discord.Permissions.none(),
+            role_ids=[int(ROLE_MEMBER)],
+        )
+        self.assertEqual(self._run_full_invocation(self.COMMAND, member), (False, False))
+
+    def test_selected_role_cannot_bypass_the_permission(self) -> None:
+        self._seed_policy("roles", role_ids=[int(ROLE_MOD)])
+        # Holds the selected role but not the Discord permission.
+        role_without_perm = self._member(
+            REGULAR_USER_ID,
+            permissions=discord.Permissions.none(),
+            role_ids=[int(ROLE_MOD)],
+        )
+        # Holds the Discord permission but not the selected role.
+        perm_without_role = self._member(
+            REGULAR_USER_ID,
+            permissions=discord.Permissions(dcp.PERM_KICK_MEMBERS),
+            role_ids=[int(ROLE_MEMBER)],
+        )
+        self.assertEqual(
+            self._run_full_invocation(self.COMMAND, role_without_perm), (False, False)
+        )
+        self.assertEqual(
+            self._run_full_invocation(self.COMMAND, perm_without_role), (False, False)
+        )
+
+    # ── 6/7. Administrator and guild owner ─────────────────────────────
+
+    def test_administrator_and_guild_owner_keep_access(self) -> None:
+        self._seed_policy("everyone")
+        administrator = self._member(ADMIN_USER_ID, all_permissions=True)
+        guild_owner = self._member(GUILD_OWNER_ID, all_permissions=True)
+        self.assertEqual(self._run_full_invocation(self.COMMAND, administrator), (True, True))
+        self.assertEqual(self._run_full_invocation(self.COMMAND, guild_owner), (True, True))
+
+    # ── 8. owner_only ──────────────────────────────────────────────────
+
+    def test_owner_only_blocks_everyone_but_the_guild_owner(self) -> None:
+        self._seed_policy("everyone")
+        self._seed_toggle(owner_only=1)
+        guild_owner = self._member(GUILD_OWNER_ID, all_permissions=True)
+        administrator = self._member(ADMIN_USER_ID, all_permissions=True)
+        with_perm_non_owner = self._member(
+            REGULAR_USER_ID, permissions=discord.Permissions(dcp.PERM_KICK_MEMBERS)
+        )
+        self.assertEqual(self._run_full_invocation(self.COMMAND, guild_owner), (True, True))
+        self.assertEqual(self._run_full_invocation(self.COMMAND, administrator), (False, False))
+        self.assertEqual(
+            self._run_full_invocation(self.COMMAND, with_perm_non_owner), (False, False)
+        )
+
+    # ── 9. disabled + denied roles / channels ──────────────────────────
+
+    def test_disabled_command_blocks_everyone_including_admins(self) -> None:
+        self._seed_policy("everyone")
+        self._seed_toggle(enabled=0)
+        administrator = self._member(ADMIN_USER_ID, all_permissions=True)
+        guild_owner = self._member(GUILD_OWNER_ID, all_permissions=True)
+        self.assertEqual(self._run_full_invocation(self.COMMAND, administrator), (False, False))
+        self.assertEqual(self._run_full_invocation(self.COMMAND, guild_owner), (False, False))
+
+    def test_denied_roles_and_channels_block_even_with_the_permission(self) -> None:
+        self._seed_policy("everyone")
+        self._seed_toggle(disabled_roles=[int(ROLE_MOD)], disabled_channels=[1001])
+        with_perm_and_role = self._member(
+            REGULAR_USER_ID,
+            permissions=discord.Permissions(dcp.PERM_KICK_MEMBERS),
+            role_ids=[int(ROLE_MOD)],
+        )
+        with_perm_other_channel = self._member(
+            REGULAR_USER_ID, permissions=discord.Permissions(dcp.PERM_KICK_MEMBERS)
+        )
+        self.assertEqual(
+            self._run_full_invocation(self.COMMAND, with_perm_and_role), (False, False)
+        )
+        self.assertEqual(
+            self._run_full_invocation(self.COMMAND, with_perm_other_channel, channel_id=1001),
+            (False, False),
+        )
+        self.assertEqual(
+            self._run_full_invocation(self.COMMAND, with_perm_other_channel, channel_id=9999),
+            (True, True),
+        )
+
+    # ── 10. alias parity ───────────────────────────────────────────────
+
+    def test_alias_and_slash_verdicts_match_across_policies(self) -> None:
+        self._seed_policy("everyone")
+        with_perm = self._member(
+            REGULAR_USER_ID, permissions=discord.Permissions(dcp.PERM_KICK_MEMBERS)
+        )
+        without_perm = self._member(REGULAR_USER_ID, permissions=discord.Permissions.none())
+        for member in (with_perm, without_perm):
+            slash_ok, alias_ok = self._run_full_invocation(self.COMMAND, member)
+            self.assertEqual(slash_ok, alias_ok)
+
+    # ── 11. missing / invalid classification metadata ──────────────────
+
+    def test_missing_or_invalid_metadata_does_not_disable_enforcement(self) -> None:
+        """Enforcement is intrinsic to the command, not read from the dashboard.
+
+        The dashboard's ``required_discord_permissions`` metadata is a
+        *declaration* used for display and sync; the runtime check lives on the
+        command. Corrupting or removing that metadata therefore cannot open a
+        hole — the command still refuses a member without the permission.
+        """
+        self._seed_policy("everyone")
+        without_perm = self._member(REGULAR_USER_ID, permissions=discord.Permissions.none())
+        with_perm = self._member(
+            REGULAR_USER_ID, permissions=discord.Permissions(dcp.PERM_KICK_MEMBERS)
+        )
+
+        corrupted = {
+            "command_name": self.COMMAND,
+            "category": "C",
+            "policy_kind": "delegable_with_permissions",
+            "configurable": True,
+            "allowed_modes": list(dcp.VALID_ACCESS_MODES),
+            "locked_mode": None,
+            "required_discord_permissions": "not-a-list",
+            "permission_note": None,
+            "caveats": [],
+        }
+        with patch.object(dcp, "classify_slash_command", return_value=corrupted):
+            self.assertEqual(
+                self._run_full_invocation(self.COMMAND, without_perm), (False, False)
+            )
+            self.assertEqual(
+                self._run_full_invocation(self.COMMAND, with_perm), (True, True)
+            )
+
+    def test_unclassified_command_fails_closed_at_the_default_gate(self) -> None:
+        """With no policy row, a command the classifier cannot place is denied."""
+        unclassified = {
+            "command_name": self.COMMAND,
+            "category": "U",
+            "policy_kind": "unclassified_locked",
+            "configurable": False,
+            "allowed_modes": [],
+            "locked_mode": None,
+            "required_discord_permissions": [],
+            "permission_note": None,
+            "caveats": [],
+        }
+        administrator = self._member(ADMIN_USER_ID, all_permissions=True)
+        with patch.object(dcp, "classify_slash_command", return_value=unclassified):
+            self.assertEqual(
+                self._run_full_invocation(self.COMMAND, administrator), (False, False)
+            )
+
+    # ── drift guard: metadata matches the registered command checks ────
+
+    def test_classification_metadata_matches_registered_command_checks(self) -> None:
+        """Every category C command must carry the check its metadata declares.
+
+        The dashboard tells members "you must also hold the Discord X permission
+        at runtime". If a command's ``has_permissions`` check and
+        ``CATEGORY_C_REQUIRED_PERMISSIONS`` drift apart, that statement becomes
+        a lie in one direction or the other. This asserts they agree for all
+        classified commands.
+        """
+        real_commands = _real_command_map()
+        self.assertTrue(set(dcp.CATEGORY_C_REQUIRED_PERMISSIONS).issubset(real_commands))
+
+        async def _verdict(cmd, perm_value):
+            interaction = SimpleNamespace(
+                permissions=discord.Permissions(perm_value),
+                user=SimpleNamespace(id=REGULAR_USER_ID),
+                guild=SimpleNamespace(id=GUILD_A, owner_id=GUILD_OWNER_ID),
+                guild_id=GUILD_A,
+                channel_id=1001,
+                response=SimpleNamespace(is_done=lambda: False),
+                followup=SimpleNamespace(),
+            )
+            try:
+                return bool(await cmd._check_can_run(interaction))
+            except Exception:
+                return False
+
+        async def _sweep():
+            problems = []
+            for command_name, flags in sorted(dcp.CATEGORY_C_REQUIRED_PERMISSIONS.items()):
+                cmd = real_commands[command_name]
+                required = 0
+                for flag in flags:
+                    required |= int(dcp.PERMISSION_METADATA[flag]["int_bit"])
+                if await _verdict(cmd, 0):
+                    problems.append((command_name, "allowed without the permission"))
+                if not await _verdict(cmd, required):
+                    problems.append((command_name, "denied with exactly the required permission"))
+                if not await _verdict(cmd, discord.Permissions.all().value):
+                    problems.append((command_name, "denied with all permissions"))
+            return problems
+
+        self.assertEqual(dash_app.run_async(_sweep()), [])
 
 
 if __name__ == "__main__":
