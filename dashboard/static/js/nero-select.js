@@ -4,24 +4,28 @@ window.NeroSelect = (function () {
     const _OPTIONS_CACHE_TTL_MS = 20000;
 
     async function fetchOptions(kind, forceRefresh = false) {
+        const guild = String(window.__GUILD_ID__ || '');
+        const key = guild + ':' + kind;
         const now = Date.now();
-        const cached = _optionsCache[kind];
+        const cached = _optionsCache[key];
         if (!forceRefresh && cached && cached.expiresAt > now) {
             return { results: cached.results, ok: true, botStatus: cached.botStatus };
         }
         if (cached) {
-            delete _optionsCache[kind];
+            delete _optionsCache[key];
         }
-        if (_inflight[kind]) {
-            if (!forceRefresh) return _inflight[kind];
-            await _inflight[kind];
+        if (_inflight[key]) {
+            if (!forceRefresh) return _inflight[key];
+            await _inflight[key];
         }
         const baseUrl = kind === 'role' ? '/api/guild/roles' : '/api/guild/channels';
         const url = forceRefresh ? `${baseUrl}?refresh=1` : baseUrl;
-        _inflight[kind] = (async () => {
+        _inflight[key] = (async () => {
             try {
-                const res = await fetch(url);
-                const data = await res.json();
+                const sharedRoles = kind === 'role' && window.NeroCommandGroups?.isActive();
+                const res = sharedRoles ? {ok: true} : await fetch(url, {headers: {'X-Guild-ID': guild}});
+                const data = sharedRoles ? await window.NeroCommandGroups.roles(forceRefresh) : await res.json();
+                if (guild !== String(window.__GUILD_ID__ || '')) return {results: [], ok: false, botStatus: 'unknown'};
                 if (!res.ok || (data && data.error)) {
                     return { results: [], ok: false, botStatus: 'unknown' };
                 }
@@ -30,7 +34,7 @@ window.NeroSelect = (function () {
                     ? ((data && data.bot_status) || 'present')
                     : 'present';
                 if (botStatus === 'present' || botStatus === 'absent') {
-                    _optionsCache[kind] = {
+                    _optionsCache[key] = {
                         results,
                         expiresAt: Date.now() + _OPTIONS_CACHE_TTL_MS,
                         botStatus,
@@ -41,10 +45,10 @@ window.NeroSelect = (function () {
                 console.error('NeroSelect fetch failed', e);
                 return { results: [], ok: false, botStatus: 'unknown' };
             } finally {
-                delete _inflight[kind];
+                delete _inflight[key];
             }
         })();
-        return _inflight[kind];
+        return _inflight[key];
     }
 
     // ── Display helpers ────────────────────────────────────────────────
@@ -411,7 +415,8 @@ window.NeroSelect = (function () {
         if (kind !== 'role' && kind !== 'channel') {
             throw new Error('Unsupported option type');
         }
-        delete _optionsCache[kind];
+        const key = String(window.__GUILD_ID__ || '') + ':' + kind;
+        delete _optionsCache[key];
         return fetchOptions(kind, true);
     }
 
