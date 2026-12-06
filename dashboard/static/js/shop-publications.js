@@ -34,6 +34,26 @@
         function channelIsValid() {
             return /^\d{17,20}$/.test(channelValue());
         }
+        function selectedOption() {
+            // Property-based match over the option list: deterministic in
+            // every DOM (selectedOptions and compound selectors are not
+            // modeled everywhere).
+            if (!select || !select.querySelectorAll || !select.value) return null;
+            var options = select.querySelectorAll('option');
+            for (var i = 0; i < options.length; i += 1) {
+                if (String(options[i].value) === String(select.value)) return options[i];
+            }
+            return null;
+        }
+        function selectedDraftProblems() {
+            // Derived by the server at load/save time and carried on the option
+            // (DRAFT SAVE contract). Never a protection — Preview/Publish
+            // re-validate strictly server-side regardless of this value.
+            var opt = selectedOption();
+            var raw = opt && (opt.draftProblems || (opt.dataset && opt.dataset.draftProblems));
+            if (!raw) return null;
+            try { return JSON.parse(raw) || []; } catch (_e) { return null; }
+        }
         function readinessItems() {
             var items = [];
             items.push({
@@ -42,6 +62,28 @@
                     ? 'A saved design is selected (#' + select.value + ').'
                     : 'Select a saved design first — publishing always sends the saved snapshot.',
             });
+            if (select.value) {
+                var draftProblems = selectedDraftProblems();
+                if (draftProblems === null) {
+                    items.push({
+                        state: 'warn', ok: true,
+                        text: 'Design completeness will be re-checked on the server before anything is published.',
+                    });
+                } else if (draftProblems.length) {
+                    var first = draftProblems[0];
+                    items.push({
+                        ok: false,
+                        text: 'This saved design is not publish-ready yet: ' +
+                            (first && first.message ? first.message : 'it still has blocking problems.') +
+                            (draftProblems.length > 1 ? ' (+' + (draftProblems.length - 1) + ' more)' : ''),
+                    });
+                } else {
+                    items.push({
+                        ok: true,
+                        text: 'The saved design passes the publish-readiness checks.',
+                    });
+                }
+            }
             var listOk = publicationListState === 'loaded' && publicationListDesign === select.value;
             items.push({
                 ok: listOk,
@@ -82,9 +124,15 @@
                 if (!item.ok && kind === 'blocked' && !firstBlocked) firstBlocked = item.text;
             });
             if (publishReason) {
+                var draftProblems = select.value ? selectedDraftProblems() : null;
+                var notReady = draftProblems !== null && draftProblems.length > 0;
                 publishReason.textContent = button.disabled
                     ? (firstBlocked || 'Publishing is not available yet.')
-                    : (channelIsValid() ? 'Ready to publish this saved design.' : '');
+                    : (channelIsValid()
+                        ? (notReady
+                            ? 'Not publish-ready — the saved design still has blocking problems; publishing will be refused.'
+                            : 'Ready to publish this saved design.')
+                        : '');
             }
             if (button.disabled && firstBlocked) button.title = firstBlocked;
             else if (!button.disabled) button.title = channelIsValid() ? '' : 'The channel ID is still missing or invalid.';

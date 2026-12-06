@@ -58,7 +58,7 @@ function bootDesigner() {
 
     const calls = [];
     const pendingPreviews = [];
-    const state = { save: null };
+    const state = { save: null, draftProblems: [] };
     const ctx = {
         on(target, type, handler) { target.addEventListener(type, handler); },
         fetchJSON(url, options) {
@@ -70,6 +70,7 @@ function bootDesigner() {
                 if (state.save) return Promise.reject(new Error(state.save));
                 return Promise.resolve({
                     success: true,
+                    draft_problems: state.draftProblems,
                     design: {
                         id: 41, name: body.name, source_template_name: body.source_template_name || null,
                         design: body.design, created_at: 'now', updated_at: 'now',
@@ -129,6 +130,7 @@ async function scenarioAutoPreview() {
 async function scenarioAutosave() {
     console.log('▶ auto-save: dirty drafts persist themselves and report it');
     const a = bootDesigner();
+    a.state.draftProblems = [{ code: 'action_entry_count', path: 'action.entries', message: 'A button action needs 1–25 entries.' }];
     await tick();
     const available = a.root.querySelector('#sd-available');
     const addProduct = available.querySelectorAll('button').find(b => b.getAttribute('data-add-product') === '5');
@@ -139,8 +141,13 @@ async function scenarioAutosave() {
     const saves = a.calls.filter(c => c.url === '/api/shop-publisher/designs' && c.method === 'POST');
     assert(saves.length === 1, 'exactly one auto-save request is sent for one settled edit');
     assert(String(saves[0].body.name || '').trim().length > 0, 'the auto-save names a brand-new draft instead of failing the name check');
+    // Draft SAVE contract: an incomplete draft saves successfully and the
+    // badge says so loudly — success is never claimed before the server
+    // confirmed the write, and "not publish-ready" is never hidden.
     assert(a.root.querySelector('#sd-autosave-status').textContent.includes('Auto-saved'),
-        'the header badge reports the successful auto-save');
+        'the header badge reports the server-confirmed auto-save');
+    assert(a.root.querySelector('#sd-autosave-status').textContent.includes('not publish-ready'),
+        'an incomplete draft is saved and visibly marked not publish-ready');
     assert(a.root.querySelector('#sd-dirty').hidden === true, 'the dirty mark clears after the auto-save');
 
     // A failing auto-save stays visible and keeps the draft dirty.
@@ -151,6 +158,16 @@ async function scenarioAutosave() {
     assert(a.root.querySelector('#sd-autosave-status').textContent.includes('Auto-save failed'),
         'a failed auto-save is reported in the badge');
     assert(a.root.querySelector('#sd-dirty').hidden === false, 'a failed auto-save keeps the draft dirty');
+
+    // Once the draft is complete, the plain success badge returns.
+    a.state.save = null;
+    a.state.draftProblems = [];
+    const mapping = a.root.querySelector('#sd-action-product');
+    mapping.value = '5';
+    a.root.querySelector('#sd-action-add').dispatch('click');
+    await sleep(80);
+    assert(a.root.querySelector('#sd-autosave-status').textContent === 'Auto-saved ✓',
+        'a complete draft auto-saves with the plain success badge');
 }
 
 function bootPublications(channelsReply) {
@@ -178,7 +195,7 @@ function bootPublications(channelsReply) {
     const sandbox = { window: win, document: dom.document, fetch: win.fetch, Promise, Number, String, Object, Array, Error, TypeError, RegExp, Math, JSON, console, setTimeout, clearTimeout };
     vm.createContext(sandbox);
     vm.runInContext(fs.readFileSync(js('shop-publications.js'), 'utf8'), sandbox, { filename: 'shop-publications.js' });
-    return { root, calls, deferred };
+    return { root, calls, deferred, document: dom.document };
 }
 
 async function scenarioReadinessAndPicker() {
@@ -220,7 +237,23 @@ async function scenarioReadinessAndPicker() {
     assert(button.disabled === false, 'Publish becomes available once the saved design and channel are ready');
     const ready = readiness.children.map(li => li.textContent).join(' | ');
     assert(ready.includes('No pending or uncertain publication blocks'), 'the checklist reports a clean publish path');
+    assert(ready.includes('re-checked on the server'), 'unknown completeness degrades to an honest re-check notice, never silence');
     assert(reason.textContent.includes('Ready to publish'), 'the readiness line states the design can be published');
+
+    // Draft SAVE contract: server-derived completeness travels on the option
+    // and is stated in the checklist (never trusted — the server re-validates).
+    const option = a.document.createElement('option');
+    option.value = '4';
+    option.draftProblems = JSON.stringify([{ code: 'action_entry_count', path: 'action.entries', message: 'A button action needs 1–25 entries.' }]);
+    select.appendChild(option);
+    select.value = '4';
+    select.dispatch('change');
+    const listReq2 = a.deferred.shift();
+    listReq2.resolve({ success: true, publications: [] });
+    await tick(); await tick();
+    const draftReady = readiness.children.map(li => li.textContent).join(' | ');
+    assert(draftReady.includes('not publish-ready'), 'an incomplete saved design is called out in the readiness checklist');
+    assert(reason.textContent.includes('Not publish-ready'), 'the readiness line explains why publishing would be refused');
 }
 
 async function scenarioPickerFailure() {

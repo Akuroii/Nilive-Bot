@@ -330,11 +330,16 @@ window.NERO = window.NERO || {};
                     if (!data || !data.success || !data.design) throw new Error((data && (data.error || data.message)) || 'Design could not be saved.');
                     var record = data.design;
                     if (deletedDesignIds[Number(record.id)] === true) return;
+                    record.draft_problems = data.draft_problems || [];
                     upsertSavedDesign(record);
                     setDesignSelection(String(record.id));
                     setSavedBaseline(record);
                     refreshDirtyState();
-                    setAutosaveStatus('Auto-saved ✓', 'ok');
+                    if (record.draft_problems.length) {
+                        setAutosaveStatus('Auto-saved (draft — not publish-ready)', 'busy');
+                    } else {
+                        setAutosaveStatus('Auto-saved ✓', 'ok');
+                    }
                     setDesignStatus('Design saved.');
                     updateDesignControls();
                 }).catch(function (error) {
@@ -564,6 +569,9 @@ window.NERO = window.NERO || {};
                 (savedDesigns || []).forEach(function (record) {
                     var option = make(doc, 'option', '', record.name || ('Design #' + record.id));
                     option.value = String(record.id);
+                    // Derived publish-readiness (DRAFT SAVE contract) travels on
+                    // the option so the Publish checklist can explain the gate.
+                    option.draftProblems = JSON.stringify(record.draft_problems || []);
                     designSelect.appendChild(option);
                 });
                 var found = savedDesigns.some(function (record) { return String(record.id) === selected; });
@@ -2064,6 +2072,10 @@ window.NERO = window.NERO || {};
                     var record = data.design;
                     // Deleted while this save was in flight: a late reply must not bring it back.
                     if (deletedDesignIds[Number(record.id)] === true) return;
+                    // DRAFT SAVE contract: carry the derived readiness problems
+                    // onto the record so the option + publish checklist can show
+                    // "not publish-ready" without hiding any failure.
+                    record.draft_problems = data.draft_problems || [];
                     upsertSavedDesign(record);
                     setDesignSelection(String(record.id));
                     if (revision === editRevision) {

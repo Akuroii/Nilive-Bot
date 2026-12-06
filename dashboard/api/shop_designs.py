@@ -35,13 +35,17 @@ CONTRACT:
     references the Design it is refused with 409 design_has_publications
     (Unpublish first); Publications are never unlinked or cascaded here.
   * Saves are validated with the SAME Step 0 design contract the preview
-    route uses (utils.shop_publisher.validate_design): broken drafts are
-    rejected with the existing problem codes (empty_roster,
-    invalid_product_ref, unknown_product, entry_not_in_roster, ...). A stale
-    product reference discovered later (product deleted after save) surfaces
-    those SAME existing codes at preview time — this module never invents a
-    product-reference error code. `unknown_design` is only for the design id
-    in this CRUD.
+    route uses (utils.shop_publisher.validate_design), in DRAFT mode: product
+    truth and integrity gaps are rejected with the existing problem codes
+    (invalid_product_ref, unknown_product, entry_not_in_roster, ...) exactly
+    as before, while COMPLETENESS gaps (empty_roster, min-side entry/menu
+    count checks) do not block the save — they are returned as the derived
+    `draft_problems` list and remain hard blockers at Preview and Publish
+    (REVIEW/DRAFT_SAVE_DESIGN.md). A stale product reference discovered
+    later (product deleted after save) surfaces those SAME existing codes at
+    preview time and in each record's derived `draft_problems` — this module
+    never invents a product-reference error code. `unknown_design` is only
+    for the design id in this CRUD.
   * products[] remains a ROOT-product roster. Root/option membership is
     resolved from shop_items.option_of_id; this design document stores only
     product IDs and action presentation configuration, never option commerce.
@@ -182,6 +186,16 @@ def api_shop_designs_list():
             return await cursor.fetchall()
 
     designs = [_record(row) for row in run_async(fetch())]
+    # DRAFT SAVE contract (D-B): draft_problems is DERIVED at read from the
+    # stored config + the CURRENT catalog — never stored. One batched catalog
+    # read covers every design (no N+1). The list is the strict Step 0 output,
+    # so a product deleted or changed after the save is reflected here too.
+    wanted = set()
+    for record in designs:
+        wanted.update(_collect_ids(record["design"]))
+    rows_by_id = _rows_by_id(guild_id, wanted)
+    for record in designs:
+        record["draft_problems"] = SP.validate_design(record["design"], rows_by_id)
     return jsonify({"success": True, "designs": designs})
 
 
@@ -295,7 +309,13 @@ def api_shop_designs_save():
         "action": stored_action,
     }
 
-    problems = SP.validate_design(draft, _rows_by_id(guild_id, _collect_ids(draft)))
+    # DRAFT SAVE contract (REVIEW/DRAFT_SAVE_DESIGN.md): completeness gaps
+    # (empty_roster, min-side count checks) do not block the save — they are
+    # returned as `draft_problems` and stay enforced at Preview/Publish.
+    # Integrity and product-truth gaps still reject with 400 as before.
+    draft_problems = []
+    problems = SP.validate_design(draft, _rows_by_id(guild_id, _collect_ids(draft)),
+                                  deferred=draft_problems)
     if problems:
         return _bad_request(problems)
 
@@ -325,7 +345,11 @@ def api_shop_designs_save():
     record, missing = run_async(write())
     if missing:
         return _not_found("unknown_design", "id")
-    return jsonify({"success": True, "design": record})
+    # Success is reported only from the row READ BACK after db.commit() —
+    # never from the request. draft_problems lists what still blocks
+    # publish-readiness (empty = the design is complete).
+    return jsonify({"success": True, "design": record,
+                    "draft_problems": draft_problems})
 
 
 @api_bp.route("/shop-publisher/designs/<int:design_id>", methods=["DELETE"])
