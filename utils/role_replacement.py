@@ -42,11 +42,24 @@ database commit:
 
 Guarantee: once a configuration update reports success, no removal that has not
 already passed its guard read can begin under the superseded configuration; it
-observes the new committed state and is refused. The only action that can still
-land is one already past its guard read (``remove_roles`` in flight) — at most
-one per guild, because processing is sequential under a per-guild lock. It is
-detected by the post-action token re-read, logged, and cannot repeat, because
-the next guard read sees the change.
+observes the new committed state and is refused.
+
+Two different locks are involved, and only one of them is about members:
+
+  * ``_guild_reconcile_lock`` serialises the reconciliation WORKER per guild, so
+    one guild is never scanned by two batches at once. It says nothing about
+    member events, which Discord dispatches concurrently.
+  * ``_guild_removal_gate`` is the one that makes the ordering claim hold for
+    every caller: the scan, ``on_member_update``/``on_member_join`` and the
+    retry sweep all take it around the guard-read -> ``remove_roles`` window,
+    so they cannot overlap even though they run in independent tasks.
+
+What that buys: at most ONE removal per guild can be past its guard read when a
+configuration change commits. That one is a bounded in-flight action, not a
+cancellation - it may still land; it is detected by the post-action token
+re-read, logged, and cannot repeat, because the next guard read sees the new
+state. Nothing else is "sequential": events, the scan and the retry sweep run
+concurrently, and only the guard->remove window is serialised.
 
 Deliberately NOT a lock: holding a SQLite write transaction across the Discord
 round-trip would block dashboard saves for the duration of an HTTP call (and
@@ -404,6 +417,14 @@ RECONCILE_PAGE_SIZE = 250
 # remove_roles + fetch_member, so this is the throttle that keeps a large guild
 # away from the role-edit rate limits. It is independent of the page size: a
 # bigger page does not raise the write rate.
+#
+# The budget is charged by work that costs something outside this process: a
+# removal issued to Discord (removed / failed / unconfirmed) or a retry
+# obligation written to the pending table (blocked / unverified). Outcomes that
+# neither write to Discord nor create an obligation - kept by ownership, role
+# already gone, keep role gone, member gone - are free. Charging those was what
+# let one member's non-actionable conflicts eat the whole budget and stop the
+# scan (see ``reconcile_member``).
 RECONCILE_MAX_ACTIONS = 25
 
 # Historical name of the "members evaluated per tick" argument. Kept as the
@@ -974,6 +995,23 @@ async def pending_count(*, guild_id: int | None = None) -> int:
     return int(row[0] or 0)
 
 
+async def pending_role_ids(guild_id: int, user_id: int) -> set[int]:
+    """Role ids this member already has a durable retry obligation for.
+
+    The pending row IS the obligation: it survives a restart and the retry
+    sweep owns it (with the ``retry_delay`` backoff). The scan uses this set to
+    skip work it has already recorded instead of re-attempting it every 15
+    seconds - which is what stops one member's permanently unremovable
+    conflicts from consuming the whole per-tick budget forever, and what makes
+    the scan's forward progress independent of whether a removal can succeed.
+    """
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute(
+            "SELECT role_id FROM role_replacement_pending "
+            "WHERE guild_id=? AND user_id=?", (int(guild_id), int(user_id)))
+        return {int(row[0]) for row in await cursor.fetchall()}
+
+
 def retry_delay(attempts: int) -> int:
     """Seconds owed before the next attempt after ``attempts`` failed attempts.
 
@@ -1421,26 +1459,54 @@ def _compute_static_targets(held_ids: set[int], rules: dict[str, dict]) -> dict[
     return targets
 
 
+# Outcomes that spend the per-tick budget: a removal was issued to Discord
+# (removed / failed / unconfirmed) or a new retry obligation was written to
+# ``role_replacement_pending`` (blocked / unverified). Everything else either
+# writes nothing to Discord and creates no obligation (kept, already_absent,
+# keep_absent, missing_role, member_absent) or is a decision to stop
+# (stale_config), so charging it would only let non-actionable conflicts starve
+# the removable ones behind them - and the members behind that.
+_BUDGET_STATUSES = frozenset({"removed", "failed", "unconfirmed",
+                              "unverified", "blocked"})
+
+
 async def reconcile_member(bot, member, *, rules: dict[str, dict] | None = None,
                            token: str | None = None,
                            max_actions: int | None = None) -> dict:
     """Reconcile a single member (e.g. ``on_member_join`` or batch scan item)
     against all currently enabled rules for their guild.
 
-    ``max_actions`` caps how many removals this call may attempt. When the cap
-    stops the member half-way, ``complete`` is False and the caller MUST NOT
-    advance past the member: the next pass re-evaluates it, and the roles
-    already taken off read as ``already_absent`` (idempotent), so no remaining
-    conflict is skipped.
+    ``max_actions`` caps what this call may spend; the budget is charged only by
+    outcomes that cost something outside this process - a Discord removal or a
+    new retry obligation (see :data:`_BUDGET_STATUSES`). When the cap stops the
+    member half-way, ``complete`` is False and the caller MUST NOT advance past
+    the member.
+
+    Progress is guaranteed even though the caller holds the cursor, because
+    every target is handled in exactly one of four ways, and three of them are
+    terminal for this member:
+
+    * it is removed / has no obligation (``already_absent``, ``kept``, ...), so
+      it is not a target next time;
+    * it already has a pending row, which IS the durable obligation the retry
+      sweep owns - it is deferred here (``deferred``) instead of re-attempted;
+    * the attempt records a pending row and spends budget;
+    * it is deferred to the next pass because the budget ran out.
+
+    So each pass either finishes the member or moves its frontier forward: the
+    non-actionable conflicts cannot pin the budget, and a conflict that cannot
+    be removed is handed to the retry sweep once instead of being re-attempted
+    forever. Without that, a member holding more conflicts than the per-tick
+    budget - the first ones non-removable - would stop the whole guild's scan.
 
     ``token`` is passed through to the per-action configuration guard. Returns
-    ``actions`` (attempts made), ``complete`` and ``stale`` (the committed
-    configuration stopped the work) for the caller's accounting.
+    ``actions`` (budget spent), ``deferred`` (obligations already recorded),
+    ``complete`` and ``stale`` (the committed configuration stopped the work).
     """
     result: dict = {"evaluated": False, "removed": [], "kept": [],
                     "blocked": [], "failed": [], "unconfirmed": [],
-                    "events": [], "actions": 0, "complete": True,
-                    "stale": False}
+                    "events": [], "actions": 0, "deferred": [],
+                    "complete": True, "stale": False}
     guild = getattr(member, "guild", None)
     if guild is None or getattr(member, "bot", False):
         return result
@@ -1456,15 +1522,25 @@ async def reconcile_member(bot, member, *, rules: dict[str, dict] | None = None,
     if not targets:
         return result
 
+    durable = await pending_role_ids(int(guild.id), int(member.id))
+
     for role_id in sorted(targets):
         if max_actions is not None and result["actions"] >= int(max_actions):
             result["complete"] = False
             break
+        if int(role_id) in durable:
+            # Already recorded by an earlier attempt: the retry sweep owns it,
+            # with its backoff. Re-attempting it here would only re-pay the same
+            # cost every tick and - when the removal can never succeed - keep
+            # the cursor pinned to this member forever.
+            result["deferred"].append(int(role_id))
+            continue
         rule = targets[role_id]
-        result["actions"] += 1
         outcome = await _remove_role_verified(
             bot, guild, int(member.id), role_id, rule_id=rule.get("id"),
             keep_role_id=rule.get("keep_role_id"), token=token)
+        if outcome.get("status") in _BUDGET_STATUSES:
+            result["actions"] += 1
         result["events"].append(outcome)
         status = outcome["status"]
         if status == "stale_config":
@@ -1572,18 +1648,28 @@ async def reconcile_guild_batch(bot, guild, *,
     - If already ``completed`` for the current ``rules_token``, does nothing.
     - Evaluates up to ``batch_size`` members from ONE ``fetch_members`` page
       (one HTTP request for up to 1000 members, so the page size changes the
-      request COUNT, not the payload volume) and attempts at most
-      ``max_actions`` removals. With the 15-second loop that is ~250 members
-      scanned and at most 25 removal attempts per tick, per guild (~1,000
-      scanned and at most 100 attempts per minute), independent of each other.
+      request COUNT, not the payload volume) and spends at most ``max_actions``
+      of the per-tick budget. The budget is charged only by a removal issued to
+      Discord or by writing a new retry obligation - not by a conflict that is
+      kept by ownership or otherwise needs no action - see
+      :func:`reconcile_member`. With the 15-second loop that is ~250 members
+      scanned and at most 25 removals / 25 new retry records per tick, per guild
+      (~1,000 scanned, at most 100 removals and 100 retry records per minute),
+      independent of each other.
     - Processes members strictly sequentially: no task per member, bounded
       memory, one write per tick. A crash or a cancellation therefore loses at
       most the page in flight (the cursor is persisted once per page); that
       page is simply re-evaluated, which is idempotent, never a second action.
     - The cursor only ever advances past a member that was FULLY processed. If
-      the action cap or a configuration change stops the page, the cursor stays
-      on the last completed member, so the next tick re-evaluates the
-      interrupted one and no remaining conflict is skipped.
+      the budget or a configuration change stops the page, the cursor stays on
+      the last completed member, so the next tick re-evaluates the interrupted
+      one and no remaining conflict is skipped.
+    - That resumability cannot stall the scan: a member is only left incomplete
+      by work that costs budget, and every target of that member is either
+      removed, needs no action, or already has a pending row that the retry
+      sweep owns (see :func:`reconcile_member`). Each pass therefore moves the
+      member's frontier forward until it completes, even when its conflicts can
+      never be removed.
     - Every failed/unconfirmed removal is durably recorded in
       ``role_replacement_pending`` inside ``_remove_role_verified`` BEFORE the
       cursor advances.
@@ -1604,6 +1690,7 @@ async def reconcile_guild_batch(bot, guild, *,
         "kept": 0,
         "failed": 0,
         "actions": 0,
+        "deferred": 0,
         "config_changed_in_flight": 0,
         "next_after_user_id": 0,
     }
@@ -1704,6 +1791,7 @@ async def reconcile_guild_batch(bot, guild, *,
             res = await reconcile_member(bot, member, rules=rules_view,
                                          token=token, max_actions=budget)
             summary["actions"] += int(res.get("actions", 0))
+            summary["deferred"] += len(res.get("deferred") or ())
             summary["removed"] += len(res["removed"])
             summary["kept"] += len(res["kept"])
             summary["failed"] += len(res["blocked"]) + len(res["failed"])
@@ -1855,7 +1943,8 @@ async def reconcile_pending_guilds(bot, *,
     The candidate list comes from the read-only pre-check, so completed guilds
     cost three SELECTs per tick instead of a write transaction.
     """
-    totals = {"guilds_checked": 0, "batches_ran": 0, "removed": 0, "failed": 0}
+    totals = {"guilds_checked": 0, "batches_ran": 0, "removed": 0, "failed": 0,
+              "deferred": 0, "config_changed_in_flight": 0}
     for gid in await guilds_needing_reconcile():
         guild = bot.get_guild(gid) if hasattr(bot, "get_guild") else None
         if guild is None:
@@ -1867,6 +1956,12 @@ async def reconcile_pending_guilds(bot, *,
             totals["batches_ran"] += 1
             totals["removed"] += int(res.get("removed", 0))
             totals["failed"] += int(res.get("failed", 0))
+            totals["deferred"] += int(res.get("deferred", 0))
+            # Summed here so the sweep log can report the bounded in-flight
+            # action (cogs/rolereplacement.py reads this key); before it was
+            # only visible in the per-guild batch summary.
+            totals["config_changed_in_flight"] += int(
+                res.get("config_changed_in_flight", 0))
     return totals
 
 

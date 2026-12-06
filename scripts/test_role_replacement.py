@@ -25,7 +25,9 @@ Run from the repository root:
 The exit code is the harness's own (0 only when every check passed).
 """
 import asyncio
+import contextlib
 import inspect
+import io
 import discord
 import json
 import sqlite3
@@ -2005,6 +2007,238 @@ async def test_action_cap_interrupting_a_member_keeps_its_other_conflicts():
     second = await RR.reconcile_guild_batch(bot, guild, max_actions=1)
     check("cap: the next tick removes the member's remaining conflict",
           member.role_ids() == {KEEP} and second["removed"] == 1, str(second))
+
+
+# ── Scan liveness: a member whose conflicts cannot be removed ────────────
+#
+# The reported failure: 25+ conflicts on ONE member, the first ones
+# non-removable, so the per-tick budget was spent before the removable ones and
+# the cursor never advanced - the guild's scan stopped silently, and every later
+# member was never even looked at. These three arrangements pin the fix from
+# three directions: blocked, permanently failing, and "nothing removable at all".
+
+async def test_blocked_conflicts_do_not_stall_the_scan_or_starve_removable_ones():
+    await reset_database()
+    guild = PageGuild()
+    bot = Bot(guild)
+    # Above the bot's own top role (position 50): hierarchy refuses removal.
+    blocked = [guild.add_role(5000 + i, position=60 + i).id for i in range(25)]
+    removable = [guild.add_role(6000 + i, position=5).id for i in range(3)]
+    first = guild.cached(Member(guild, user_id=7601,
+                                roles=[KEEP] + blocked + removable))
+    later = guild.cached(Member(guild, user_id=7602, roles=[KEEP, removable[0]]))
+    await add_rule(KEEP, blocked + removable)
+
+    ticks = []
+    for _ in range(6):
+        ticks.append(await RR.reconcile_guild_batch(bot, guild))
+        if ticks[-1]["status"] == "completed":
+            break
+    state = await RR.get_reconcile_state(GUILD)
+
+    check("stall(blocked): the scan is not stuck on the blocked member",
+          state["status"] == "completed",
+          f"{[t['status'] for t in ticks]} / {state}")
+    check("stall(blocked): the member's removable conflicts were removed",
+          not (first.role_ids() & set(removable)), str(sorted(first.role_ids())))
+    check("stall(blocked): the later member was evaluated and cleaned",
+          later.role_ids() == {KEEP}, str(sorted(later.role_ids())))
+    check("stall(blocked): the blocked conflicts are still held, never removed",
+          set(blocked) <= first.role_ids())
+    check("stall(blocked): every blocked conflict is a durable retry obligation",
+          len(pending_rows()) == len(blocked), str(len(pending_rows())))
+    check("stall(blocked): a non-removable conflict never reaches Discord",
+          len(first.remove_calls) == len(removable), str(first.remove_calls))
+    check("stall(blocked): the per-tick budget is never exceeded",
+          all(t["actions"] <= RR.RECONCILE_MAX_ACTIONS for t in ticks),
+          str([t["actions"] for t in ticks]))
+
+
+async def test_failing_removals_do_not_stall_the_scan_and_stay_retryable():
+    await reset_database()
+    guild = PageGuild()
+    bot = Bot(guild)
+    conflicts = [guild.add_role(6100 + i, position=5).id for i in range(30)]
+    first = guild.cached(Member(guild, user_id=7701, roles=[KEEP] + conflicts,
+                                fail_remove=True))
+    later = guild.cached(Member(guild, user_id=7702, roles=[KEEP, conflicts[0]]))
+    await add_rule(KEEP, conflicts)
+
+    ticks = []
+    for _ in range(6):
+        ticks.append(await RR.reconcile_guild_batch(bot, guild))
+        if ticks[-1]["status"] == "completed":
+            break
+    state = await RR.get_reconcile_state(GUILD)
+
+    check("stall(failing): a permanently failing removal does not pin the cursor",
+          state["status"] == "completed" and later.role_ids() == {KEEP},
+          f"{[t['status'] for t in ticks]} / {state} / {sorted(later.role_ids())}")
+    check("stall(failing): the later member is reached after the failing one",
+          later.role_ids() == {KEEP} and state["next_after_user_id"] == 7702,
+          f"{sorted(later.role_ids())} / {state}")
+    check("stall(failing): each failure is recorded exactly once per conflict",
+          len(pending_rows()) == len(conflicts), str(len(pending_rows())))
+    check("stall(failing): every removed-role attempt stayed inside the budget",
+          all(t["actions"] <= RR.RECONCILE_MAX_ACTIONS for t in ticks),
+          str([t["actions"] for t in ticks]))
+
+    # The obligation is not lost: once the failure is gone the retry sweep
+    # resolves all of it without the scan ever re-attempting it.
+    first.fail_remove = False
+    out = await RR.retry_pending(bot)
+    check("stall(failing): the recorded obligations are retried and resolved",
+          out["removed"] == len(conflicts) and first.role_ids() == {KEEP}
+          and pending_rows() == [], f"{out} / {sorted(first.role_ids())}")
+
+
+async def test_more_non_actionable_conflicts_than_the_budget_still_completes():
+    await reset_database()
+    guild = PageGuild()
+    bot = Bot(guild)
+    blocked = [guild.add_role(5200 + i, position=60 + i).id for i in range(30)]
+    first = guild.cached(Member(guild, user_id=7801, roles=[KEEP] + blocked))
+    later = guild.cached(Member(guild, user_id=7802, roles=[KEEP, CONFLICT_B]))
+    await add_rule(KEEP, blocked + [CONFLICT_B])
+
+    ticks = []
+    for _ in range(6):
+        ticks.append(await RR.reconcile_guild_batch(bot, guild))
+        if ticks[-1]["status"] == "completed":
+            break
+    state = await RR.get_reconcile_state(GUILD)
+
+    check("stall(none removable): a member with only blocked conflicts finishes",
+          state["status"] == "completed" and state["next_after_user_id"] == 7802,
+          f"{[t['status'] for t in ticks]} / {state}")
+    check("stall(none removable): the later member is still processed",
+          later.role_ids() == {KEEP}, str(sorted(later.role_ids())))
+    check("stall(none removable): nothing reached Discord for the blocked member",
+          first.remove_calls == [] and len(pending_rows()) == len(blocked),
+          f"{first.remove_calls} / {len(pending_rows())}")
+    check("stall(none removable): already-recorded obligations are deferred",
+          sum(t["deferred"] for t in ticks) >= len(blocked) - RR.RECONCILE_MAX_ACTIONS,
+          str([t["deferred"] for t in ticks]))
+
+
+async def test_legitimately_kept_conflicts_do_not_stall_the_scan():
+    """The other non-removable arrangement: ownership keeps every conflict, so
+    nothing is ever removed - and nothing may be charged for checking either."""
+    await reset_database()
+    guild = PageGuild()
+    bot = Bot(guild)
+    conflicts = [guild.add_role(6300 + i, position=5).id for i in range(26)]
+    future = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
+    for role_id in conflicts:
+        db_exec("INSERT INTO timed_holdings (guild_id,user_id,item_name,"
+                "item_type,quantity,role_id,expires_at) VALUES (?,?,?,?,1,?,?)",
+                (GUILD, USER, "Timed", "role", role_id, future))
+    first = guild.cached(Member(guild, user_id=USER, roles=[KEEP] + conflicts))
+    later = guild.cached(Member(guild, user_id=8301, roles=[KEEP, conflicts[0]]))
+    await add_rule(KEEP, conflicts)
+
+    ticks = []
+    for _ in range(6):
+        ticks.append(await RR.reconcile_guild_batch(bot, guild))
+        if ticks[-1]["status"] == "completed":
+            break
+    state = await RR.get_reconcile_state(GUILD)
+
+    check("stall(kept): a member whose conflicts are all owned finishes at once",
+          len(ticks) == 1 and ticks[0]["status"] == "completed",
+          f"{[t['status'] for t in ticks]} / {state}")
+    check("stall(kept): the later member is processed in the same pass",
+          later.role_ids() == {KEEP} and state["next_after_user_id"] == 8301,
+          f"{sorted(later.role_ids())} / {state}")
+    check("stall(kept): owned conflicts are never handed to Discord or retried",
+          first.remove_calls == [] and pending_rows() == []
+          and set(conflicts) <= first.role_ids(),
+          f"{first.remove_calls} / {len(pending_rows())}")
+    check("stall(kept): only the real removal was charged to the budget",
+          ticks[0]["actions"] == 1, str(ticks[0]))
+
+
+# ── Sweep reporting: the bounded in-flight action reaches the production log ──
+
+class _MultiGuildBot:
+    """A bot double holding several guilds (the sweep iterates them)."""
+
+    def __init__(self, guilds):
+        self._by_id = {int(g.id): g for g in guilds}
+
+    def get_guild(self, guild_id):
+        return self._by_id.get(int(guild_id))
+
+
+async def _two_configured_guilds():
+    await reset_database()
+    worlds = {}
+    rule_ids = {}
+    for guild_id in (GUILD, GUILD + 10):
+        world = World(held=(KEEP, CONFLICT_B), guild_id=guild_id)
+        rule = await add_rule(KEEP, [CONFLICT_B], guild_id=guild_id)
+        worlds[guild_id] = world
+        rule_ids[guild_id] = rule["id"]
+    bot = _MultiGuildBot([w.guild for w in worlds.values()])
+    return bot, worlds, rule_ids
+
+
+def _interleave_dashboard_delete(rule_ids):
+    """Patch the guard so the dashboard commits the deletion right after it
+    returns "go", for EVERY guild - i.e. one bounded in-flight action each."""
+    real = RR._committed_config_verdict
+    fired = set()
+
+    async def guard_then_commit(guild_id, **kwargs):
+        verdict = await real(guild_id, **kwargs)
+        gid = int(guild_id)
+        if verdict is None and gid not in fired:
+            fired.add(gid)
+            dashboard_commit_delete(rule_ids[gid], gid)
+        return verdict
+
+    RR._committed_config_verdict = guard_then_commit
+    return real, fired
+
+
+async def test_sweep_aggregates_the_in_flight_config_change_counter():
+    bot, worlds, rule_ids = await _two_configured_guilds()
+    real, fired = _interleave_dashboard_delete(rule_ids)
+    try:
+        totals = await RR.reconcile_pending_guilds(bot)
+    finally:
+        RR._committed_config_verdict = real
+
+    check("sweep: both guilds hit the bounded in-flight race",
+          fired == set(rule_ids), str(fired))
+    check("sweep: the counter is aggregated across batches, not dropped",
+          totals.get("config_changed_in_flight") == 2, str(totals))
+    check("sweep: both batches really ran and removed the in-flight role",
+          totals.get("batches_ran") == 2 and totals.get("removed") == 2
+          and all(w.member.role_ids() == {KEEP} for w in worlds.values()),
+          f"{totals} / {[sorted(w.member.role_ids()) for w in worlds.values()]}")
+
+
+async def test_sweep_log_reports_the_aggregated_in_flight_counter():
+    from cogs.rolereplacement import RoleReplacement
+
+    bot, worlds, rule_ids = await _two_configured_guilds()
+    cog = object.__new__(RoleReplacement)
+    cog._rearmed_for_process = True      # the startup re-arm is covered elsewhere
+    cog.bot = bot
+    real, _fired = _interleave_dashboard_delete(rule_ids)
+    buffer = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buffer):
+            await RoleReplacement.reconcile_loop.coro(cog)
+    finally:
+        RR._committed_config_verdict = real
+
+    printed = buffer.getvalue()
+    check("sweep log: the production sweep line is emitted at all",
+          "[ROLE REPLACEMENT] reconcile sweep:" in printed, printed)
+    check("sweep log: the in-flight counter is in the reported summary",
+          "config_changed_in_flight': 2" in printed, printed)
 
 
 async def test_retry_rechecks_the_committed_config_right_before_removing():
