@@ -11,6 +11,7 @@
 | `dashboard/static/js/shop-publications.js` | **A3 publish bar**: `#sd-readiness` checklist (4 items: saved design, publication list, channel ID, duplicate risk) + `#sd-publish-reason` line + disabled-button tooltip — **the disabled/enabled gate logic itself is byte-for-byte unchanged**; channel picker (`#sd-publish-channel-picker`) lazily loads `/api/guild/channels` on first interaction and fills the existing numeric `#sd-publication-channel` input (typed IDs still work; picker failure degrades to manual entry). |
 | `dashboard/static/css/shop-designer.css` | Studio grid + autosave badge + readiness/publish-bar styles (append-only). |
 | `scripts/test_shop_designer_live_ux.js` | **New harness** (26 checks): auto-preview debounce + coexistence with manual Validate; auto-save success/failure + auto-naming; readiness non-silent gates + picker fill + picker failure degradation. Runs through the REAL template + REAL modules; only HTTP faked. Auto-discovered by `run_js_tests.sh`. |
+| `scripts/test_shop_options.py` | **Not Phase A UI work — clarification.** This file was modified earlier (decision D1 closure in Phase 0/1): the intentional removal of `/shop` is now asserted by a guard test, after verifying the file's existing commerce contracts match the intended behavior (5/5, exit 0). It was committed together with Phase A in commit `5417438`, which is why it appears in that commit's modified-files list. No Phase A change touched this file; no test assertion was deleted or weakened. |
 
 ## Acceptance (concept §7) — measured
 
@@ -20,7 +21,7 @@
 | A2: live preview from the same `POST /api/shop-publisher/preview` | ✅ | `test_shop_designer_live_ux.js`: debounced request per settled edit, rapid edits coalesce, loading/ready states identical to manual Validate, button still works |
 | A3: publish bar with visible channel selector + non-silent disabled states | ✅ | Checklist states every blocking reason; button tooltip + reason line; picker fills the kept numeric input; `/api/guild/channels` reused (embed-builder contract) |
 | A4: auto-save draft to `/api/shop-publisher/designs` + visible status | ✅ | One save per settled edit, auto-name for new drafts, 'Auto-saved ✓' badge, dirty mark clears, failure keeps draft dirty and is reported |
-| No behavior regressions | ✅ | Full matrix green (below) — 0 test files modified for this phase |
+| No behavior regressions | ✅ | Full matrix green (below). **No existing test file was modified by the Phase A UI work itself**; the only test-file change in the Phase A commit is `scripts/test_shop_options.py`, the earlier D1 `/shop`-removal guard described in the table above (kept and explained, not hidden). |
 
 ## Full regression matrix (executed 2026-12-06)
 

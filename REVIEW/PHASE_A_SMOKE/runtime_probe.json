@@ -1,0 +1,31 @@
+{
+  "note": "Captured by headless Chromium (@sparticuz/chromium) against the isolated local server (scratch DB, demo login, fake bot handshake) on the merged branch (main 6adf1cc + Phase A).",
+  "page_status": 200,
+  "probe_after_interactions": {
+    "readyItems": [
+      "sd-ready-blocked: Select a saved design first — publishing always sends the saved snapshot.",
+      "sd-ready-blocked: Waiting for this design’s publication list to load.",
+      "sd-ready-ok: Channel 980000000000000001 is a valid channel ID.",
+      "sd-ready-ok: No pending or uncertain publication blocks this design and channel."
+    ],
+    "autosave": "Auto-save failed: A button action needs 1–25 entries.",
+    "previewStatus": "Add at least one rostered product as a button before previewing.",
+    "designStatus": "No saved designs yet.",
+    "pickerOptions": ["|Select a channel…", "980000000000000001|#general", "980000000000000002|#announcements"],
+    "channelValue": "980000000000000001",
+    "rosterCount": 1,
+    "publishDisabled": true
+  },
+  "http_smoke": {
+    "GET /demo-login": "302 → /",
+    "GET /shop-designer (session)": "200 (62032 bytes, all studio IDs present)",
+    "GET /shop-designer (no session)": "302 login redirect",
+    "GET /api/guild/channels (no session)": "401",
+    "GET /api/guild/channels (session, no X-Guild-ID header)": "200 {results:[{id,text}...]} (demo channels)",
+    "GET /api/shop-publisher/designs": "200 {designs:[],success:true}",
+    "POST /api/shop-publisher/preview (no CSRF)": "403 CSRF validation failed",
+    "POST /api/shop-publisher/preview (buttons)": "200 — shop_buy_1 / shop_buy_2 built, product.name/product.price tokens recognized",
+    "POST /api/shop-publisher/preview (product_select ×2 menus)": "200 — custom ids shop_buy_sel_0_0 / shop_buy_sel_0_1, entries routed by menu_index",
+    "static js/css (shop-designer.js, shop-publications.js, command-groups.js, nero-select.js, shop-designer.css)": "200"
+  }
+}
