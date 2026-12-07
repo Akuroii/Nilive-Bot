@@ -816,7 +816,7 @@ class PermanentRoleKeptUnequippedTests(RewardPreservationCase):
                 "AND item_name='Flame'", (GUILD, USER))
         self.member.send = AsyncMock()
         self.member.primary_guild = SimpleNamespace(
-            identity_enabled=True, identity_guild_id=GUILD)
+            identity_enabled=True, id=GUILD)
         self.guild.fetch_member = AsyncMock(return_value=self.member)
         tm_id = execute(
             "INSERT INTO tag_missions (guild_id, title, reward_type, "
@@ -848,7 +848,7 @@ class PermanentRoleKeptUnequippedTests(RewardPreservationCase):
                 "VALUES (?,?,'role',?, 'WELCOME - ROLE GRANTED', 1)",
                 (GUILD, partner, FLAME))
         self.member.primary_guild = SimpleNamespace(
-            identity_enabled=True, identity_guild_id=partner)
+            identity_enabled=True, id=partner)
         tp_cog = TagPartners.__new__(TagPartners)
         tp_cog.bot = self.bot
         await TagPartners.on_member_join(tp_cog, self.member)
@@ -1023,7 +1023,7 @@ class PendingRewardIdentityTests(_ActionCase):
 
         # 4) TagMissions (temp_role): replay _resolve_mission twice -> 1 held row
         self.member.primary_guild = SimpleNamespace(
-            identity_enabled=True, identity_guild_id=GUILD)
+            identity_enabled=True, id=GUILD)
         tm_id = execute(
             "INSERT INTO tag_missions (guild_id, title, reward_type, "
             "reward_role_id, reward_duration_hours, starts_at, ends_at, status, "
@@ -1047,7 +1047,7 @@ class PendingRewardIdentityTests(_ActionCase):
                 "VALUES (?,?,'role',?, 'WELCOME', 1)",
                 (GUILD, partner, BLUE))
         self.member.primary_guild = SimpleNamespace(
-            identity_enabled=True, identity_guild_id=partner)
+            identity_enabled=True, id=partner)
         tp_cog = TagPartners.__new__(TagPartners)
         tp_cog.bot = self.bot
         for _ in range(2):

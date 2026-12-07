@@ -30,10 +30,12 @@ class TagPartners(commands.Cog):
             return
 
         primary = member.primary_guild
-        if not primary or not primary.identity_enabled or not primary.identity_guild_id:
+        # discord.py maps the payload's ``identity_guild_id`` to PrimaryGuild.id.
+        # The payload key is not exposed as an attribute on the model.
+        if not primary or not primary.identity_enabled or not primary.id:
             return
 
-        partner_guild_id = primary.identity_guild_id
+        partner_guild_id = primary.id
 
         async with aiosqlite.connect(DB_PATH) as db:
             cursor = await db.execute("""

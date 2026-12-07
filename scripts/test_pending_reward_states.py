@@ -430,7 +430,7 @@ class TagRewardTests(HeldRewardCase):
                 "VALUES (?,?,'role',?, 'WELCOME - ROLE GRANTED', 1)",
                 (GUILD, partner, FLAME))
         self.member.primary_guild = SimpleNamespace(
-            identity_enabled=True, identity_guild_id=partner)
+            identity_enabled=True, id=partner)
         cog = TagPartners.__new__(TagPartners)
         cog.bot = self.bot
         for _ in range(3):
@@ -446,7 +446,7 @@ class TagRewardTests(HeldRewardCase):
 
     async def test_tag_mission_reports_the_held_reward_not_a_failure(self):
         self.member.primary_guild = SimpleNamespace(
-            identity_enabled=True, identity_guild_id=GUILD)
+            identity_enabled=True, id=GUILD)
         mission = execute(
             "INSERT INTO tag_missions (guild_id, title, reward_type, "
             "reward_role_id, starts_at, ends_at, status, success_message, "
