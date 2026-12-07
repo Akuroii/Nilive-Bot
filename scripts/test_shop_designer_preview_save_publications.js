@@ -75,7 +75,18 @@ async function boot() {
 }
 const q = (a, s) => a.root.querySelector(s);
 const text = n => !n ? '' : (n._text || '') + (n.children || []).map(text).join(' ');
-async function validate(a) { q(a, '#sd-action-validate').dispatch('click'); await tick(); await tick(); }
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+let checkSeq = 0;
+// M2 (D5): no manual Validate button — each check is driven by a real edit
+// plus the automatic debounced pipeline (timers provided; 400ms debounce).
+async function validate(a) {
+    const entries = q(a, '#sd-action-entries');
+    const entry = entries.querySelectorAll('[data-action-entry]')[0];
+    const input = entry.querySelectorAll('input').find(n => n.getAttribute('data-action-field') === 'label');
+    input.value = 'Auto check ' + (++checkSeq);
+    entries.dispatch('input', { target: input });
+    await sleep(480); await tick(); await tick();
+}
 async function save(a, name) { q(a, '#sd-design-name').value = name; q(a, '#sd-design-name').dispatch('input'); q(a, '#sd-design-save').dispatch('click'); for (let i = 0; i < 6; i++) await tick(); }
 
 (async function () {
@@ -85,6 +96,7 @@ async function save(a, name) { q(a, '#sd-design-name').value = name; q(a, '#sd-d
     await validate(a);
     assert(q(a, '#sd-preview-status').textContent === 'No product 7 in this guild.', 'a 400 with problems[] shows the first problem, not "HTTP 400"', q(a, '#sd-preview-status').textContent);
     assert(q(a, '#sd-action-validation').textContent === 'No product 7 in this guild.', 'the action validation line shows it too');
+    assert(q(a, '#sd-design-check-status').getAttribute('data-check-state') === 'problems', 'the Design Check panel reports the blocking-problems state');
     a.state.preview = res(400, {success: false, error: 'presentation.content must be text.', problems: []});
     await validate(a);
     assert(q(a, '#sd-preview-status').textContent === 'presentation.content must be text.', 'a 400 with only error shows the error text', q(a, '#sd-preview-status').textContent);
@@ -101,6 +113,7 @@ async function save(a, name) { q(a, '#sd-design-name').value = name; q(a, '#sd-d
     await validate(a);
     assert(q(a, '#sd-preview-status').textContent === 'network down', 'a transport failure shows its message and is not a preview');
     assert(/No preview yet/.test(q(a, '#sd-preview-warnings').textContent), 'every failed preview leaves no stale result behind');
+    assert(q(a, '#sd-design-check-status').getAttribute('data-check-state') === 'error', 'a transport failure reports the request-failure state');
 
     console.log('B. Save shows the server\'s reason');
     a = await boot();

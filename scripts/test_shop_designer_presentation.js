@@ -54,6 +54,12 @@ async function main() {
     const templateSelect = root.querySelector('#sd-template');
     let content = root.querySelector('#sd-embed-inspector').querySelectorAll('textarea')[0] || null;
     assert(mode && mode.value === 'per_product' && mode.children.map(x => x.getAttribute('value')).join(',') === 'per_product,frame', 'mode selector exposes exactly the two Shop modes with per_product default');
+    // The DOM stub does not materialize template text nodes, so the D4 copy is
+    // asserted against the template source while the controls are checked live.
+    const templateHtml = fs.readFileSync(path.join(rootDir, 'dashboard/templates/manage/shopdesigner.html'), 'utf8');
+    assert(templateHtml.includes('Product cards (one Discord message)') && templateHtml.includes('Shop banner (static)'), 'mode labels state what members receive in Discord');
+    assert(templateHtml.includes('Fields are not product categories') && templateHtml.includes('does not create another Discord message'), 'presentation copy explains Message/Embed/Field hierarchy');
+    assert(root.querySelector('#sd-mode-hint') !== null, 'the mode hint element exists for the selected presentation mode');
     assert(root.getAttribute('data-limits') === JSON.stringify(limits), 'existing server limits payload is present for V2 validation');
     assert(templateSelect.children.some(option => option.value === 'sample'), 'template names are populated from the existing catalog response');
     const addProduct = root.querySelector('#sd-available').querySelectorAll('button').find(button => button.getAttribute('data-add-product') === '7');

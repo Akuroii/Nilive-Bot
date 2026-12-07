@@ -747,7 +747,7 @@ def build_purchase_action(action_cfg: dict, rows_by_id: dict, currency: dict,
     return action
 
 def validate_action_entries(action_cfg: dict, rows_by_id: dict,
-                            roster_ids=None) -> list:
+                            roster_ids=None, deferred=None) -> list:
     """Structural + locked-invariant checks for one action config.
 
     Returns a list of {"code", "path", "message"} problems (empty = valid):
@@ -759,8 +759,17 @@ def validate_action_entries(action_cfg: dict, rows_by_id: dict,
 
     roster_ids (the Design's products[]) enforces the locked roster rule: an
     entry's ROOT product must be in the roster. Pass None to skip that rule.
+
+    DRAFT SAVE contract (REVIEW/DRAFT_SAVE_DESIGN.md): when `deferred` is a
+    list, COMPLETENESS problems (the minimum side of the entry/menu count
+    checks — fixable by continuing to build) are collected there instead of
+    blocking. Hard maxima and every integrity check always go to the returned
+    list. Strict callers pass nothing and get the unchanged Step 0 contract.
     """
     problems = []
+    def fail(code, path, message, completeness=False):
+        bucket = deferred if (completeness and deferred is not None) else problems
+        bucket.append({"code": code, "path": path, "message": message})
     cfg = action_cfg if isinstance(action_cfg, dict) else {}
     kind = cfg.get("kind")
     if kind not in ACTION_KINDS:
@@ -780,17 +789,21 @@ def validate_action_entries(action_cfg: dict, rows_by_id: dict,
         if menus_present:
             problems.append({"code": "action_menus_not_allowed", "path": "action.menus",
                              "message": "Only a Select action can contain multiple menus."})
-        count_ok = 1 <= len(entries) <= 25
         count_message = "A button action needs 1–25 entries."
-        if not count_ok:
+        if len(entries) > 25:
             problems.append({"code": "action_entry_count", "path": "action.entries",
                              "message": count_message})
+        elif len(entries) < 1:
+            fail("action_entry_count", "action.entries", count_message, completeness=True)
     elif not menus_present:
-        count_ok = SELECT_OPTIONS_MIN <= len(entries) <= SELECT_OPTIONS_MAX
-        if not count_ok:
+        if len(entries) > SELECT_OPTIONS_MAX:
             problems.append({"code": "action_entry_count", "path": "action.entries",
                              "message": (f"A Select action needs {SELECT_OPTIONS_MIN}–"
                                          f"{SELECT_OPTIONS_MAX} entries.")})
+        elif len(entries) < SELECT_OPTIONS_MIN:
+            fail("action_entry_count", "action.entries",
+                 (f"A Select action needs {SELECT_OPTIONS_MIN}–"
+                  f"{SELECT_OPTIONS_MAX} entries."), completeness=True)
         for i, entry in enumerate(entries):
             if isinstance(entry, dict) and "menu_index" in entry:
                 problems.append({"code": "unexpected_menu_index",
@@ -802,11 +815,16 @@ def validate_action_entries(action_cfg: dict, rows_by_id: dict,
                              "message": (f"action.menus must be a list containing 1–"
                                          f"{COMPONENT_ROWS_MAX} Select Menus.")})
             menus = []
-        elif not SELECT_OPTIONS_MIN <= len(menus) <= COMPONENT_ROWS_MAX:
+        elif len(menus) > COMPONENT_ROWS_MAX:
             problems.append({"code": "action_menu_count", "path": "action.menus",
                              "message": (f"A Select action must contain 1–{COMPONENT_ROWS_MAX} "
                                          "menus; Discord allows at most one Select Menu per "
                                          "Action Row and five component rows per message.")})
+        elif len(menus) < SELECT_OPTIONS_MIN:
+            fail("action_menu_count", "action.menus",
+                 (f"A Select action must contain 1–{COMPONENT_ROWS_MAX} "
+                  "menus; Discord allows at most one Select Menu per "
+                  "Action Row and five component rows per message."), completeness=True)
 
         menu_counts = [0] * len(menus)
         for i, entry in enumerate(entries):
@@ -839,11 +857,14 @@ def validate_action_entries(action_cfg: dict, rows_by_id: dict,
                                  "message": (f"A Select Menu placeholder must be at most "
                                              f"{SELECT_PLACEHOLDER_MAX} characters.")})
             count = menu_counts[menu_index]
-            if not SELECT_OPTIONS_MIN <= count <= SELECT_OPTIONS_MAX:
+            count_message = (f"Select Menu {menu_index + 1} must have "
+                             f"{SELECT_OPTIONS_MIN}–{SELECT_OPTIONS_MAX} "
+                             f"choices; it currently has {count}.")
+            if count > SELECT_OPTIONS_MAX:
                 problems.append({"code": "action_menu_entry_count", "path": path,
-                                 "message": (f"Select Menu {menu_index + 1} must have "
-                                             f"{SELECT_OPTIONS_MIN}–{SELECT_OPTIONS_MAX} "
-                                             f"choices; it currently has {count}.")})
+                                 "message": count_message})
+            elif count < SELECT_OPTIONS_MIN:
+                fail("action_menu_entry_count", path, count_message, completeness=True)
 
     seen = set()
     family_roots = []
@@ -924,20 +945,29 @@ def validate_action_entries(action_cfg: dict, rows_by_id: dict,
     return problems
 
 
-def validate_design(design: dict, rows_by_id: dict) -> list:
+def validate_design(design: dict, rows_by_id: dict, deferred=None) -> list:
     """The locked Design-draft contract (Step 0). Empty list = valid.
 
     products[] is the ROOT-PRODUCT roster: only rows with option_of_id IS NULL
     may appear; a purchase-option row there is rejected (option_in_roster).
     Action entries then follow validate_action_entries()' rules, including
     "an option row may appear in entries only when its root is in products[]".
+
+    DRAFT SAVE contract (REVIEW/DRAFT_SAVE_DESIGN.md): when `deferred` is a
+    list, COMPLETENESS problems (empty_roster + the minimum-side count checks)
+    are collected there instead of blocking — the draft-save call site only.
+    Preview and Publish pass nothing and keep the strict Step 0 gate.
     """
     problems = []
     design = design if isinstance(design, dict) else {}
     products = design.get("products")
     if not isinstance(products, list) or not products:
-        problems.append({"code": "empty_roster", "path": "products",
-                         "message": "products[] must list at least one root product."})
+        if deferred is not None and isinstance(products, list):
+            deferred.append({"code": "empty_roster", "path": "products",
+                             "message": "products[] must list at least one root product."})
+        else:
+            problems.append({"code": "empty_roster", "path": "products",
+                             "message": "products[] must list at least one root product."})
         products = []
 
     roster_ids = set()
@@ -967,7 +997,7 @@ def validate_design(design: dict, rows_by_id: dict) -> list:
         roster_ids.add(pid)
 
     problems.extend(validate_action_entries(
-        design.get("action"), rows_by_id, roster_ids))
+        design.get("action"), rows_by_id, roster_ids, deferred=deferred))
     return problems
 
 

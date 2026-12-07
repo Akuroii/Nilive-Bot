@@ -1,0 +1,1051 @@
+diff --git a/dashboard/static/css/shop-designer.css b/dashboard/static/css/shop-designer.css
+index 096a809..e2cce96 100644
+--- a/dashboard/static/css/shop-designer.css
++++ b/dashboard/static/css/shop-designer.css
+@@ -49,6 +49,8 @@
+ .sd-action { display: grid; gap: 12px; }
+ .sd-action h2 { margin: 0; font-size: 17px; }
+ .sd-action-add-row, .sd-action-footer { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
++/* M3: non-forced workflow continuation affordance. */
++.sd-workflow-continue { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 8px 0 12px; }
+ .sd-action-add-row select { min-width: 220px; max-width: 360px; }
+ .sd-action-select-settings { display: grid; gap: 10px; }
+ .sd-action-menu-toolbar { justify-content: flex-start; }
+@@ -76,6 +78,15 @@
+ .sd-preview-details { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 14px; }
+ .sd-preview-detail { min-width: 0; border: 1px solid var(--border); border-radius: 8px; padding: 12px; background: var(--bg2); }
+ .sd-preview-detail h3 { margin-bottom: 10px; }
++/* M2 (D5): unified Design Check panel — one place for check state. */
++.sd-design-check { border: 1px solid var(--border); border-radius: 8px; padding: 12px; background: var(--bg2); margin-bottom: 12px; }
++.sd-design-check h3 { font-size: 11px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--text2); margin-bottom: 8px; }
++.sd-check-line { margin: 0 0 6px; font-size: 13px; font-weight: 600; min-height: 20px; }
++.sd-check-line.sd-check-checking { color: var(--text2); }
++.sd-check-line.sd-check-valid { color: var(--success, #3fb950); }
++.sd-check-line.sd-check-warnings { color: var(--warning, #d29922); }
++.sd-check-line.sd-check-problems { color: var(--danger, #f85149); }
++.sd-check-line.sd-check-error { color: var(--danger, #f85149); }
+ .sd-presentation { display: grid; gap: 14px; min-width: 0; }
+ .sd-presentation h2 { margin: 0; font-size: 16px; }
+ .sd-template-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+diff --git a/dashboard/static/js/shop-designer.js b/dashboard/static/js/shop-designer.js
+index 8ae839f..9c755bb 100644
+--- a/dashboard/static/js/shop-designer.js
++++ b/dashboard/static/js/shop-designer.js
+@@ -53,6 +53,7 @@ window.NERO = window.NERO || {};
+             var rosterList = root.querySelector('#sd-roster');
+             var rosterEmpty = root.querySelector('#sd-roster-empty');
+             var rosterCount = root.querySelector('#sd-roster-count');
++            var continuePresentation = root.querySelector('#sd-continue-presentation');
+             var emojiPrepareSelected = root.querySelector('#sd-emoji-prepare-selected');
+             var emojiPrepareAll = root.querySelector('#sd-emoji-prepare-all');
+             var emojiReconcile = root.querySelector('#sd-emoji-reconcile');
+@@ -67,6 +68,11 @@ window.NERO = window.NERO || {};
+             var inspectorMount = root.querySelector('#sd-embed-inspector');
+             var validationLine = root.querySelector('#sd-validation');
+             var actionKindSelect = root.querySelector('#sd-action-kind');
++            var actionSourceSelect = root.querySelector('#sd-action-source');
++            var actionSourceLabel = root.querySelector('#sd-action-source-label');
++            var actionSourceHint = root.querySelector('#sd-action-source-hint');
++            var modeHint = root.querySelector('#sd-mode-hint');
++            var designCheckStatus = root.querySelector('#sd-design-check-status');
+             var actionProductSelect = root.querySelector('#sd-action-product');
+             var actionEntryLabel = root.querySelector('#sd-action-entry-label');
+             var actionAddButton = root.querySelector('#sd-action-add');
+@@ -163,6 +169,7 @@ window.NERO = window.NERO || {};
+ 
+             try { limits = JSON.parse(root.getAttribute('data-limits') || '{}'); } catch (_e) { limits = {}; }
+             if (modeSelect && !modeSelect.value) modeSelect.value = 'per_product';
++            updateModeHint();
+ 
+             var model = NERO.embed && NERO.embed.model;
+             var storeModule = NERO.embed && NERO.embed.store;
+@@ -188,6 +195,23 @@ window.NERO = window.NERO || {};
+                 designStatus.className = isError ? 'sd-design-status sd-error' : 'sd-design-status';
+             }
+ 
++            // M2 (D5): the unified Design Check panel state. Five states only —
++            // checking / valid / warnings / problems / error — surfaced in ONE
++            // place; the detail lines below it carry the specific diagnostics.
++            var DESIGN_CHECK_TEXT = {
++                checking: 'Checking the design automatically…',
++                valid: 'Design is valid.',
++                warnings: 'Design is valid — preview warnings need review.',
++                problems: 'Problems block preview or publish.',
++                error: 'Request failed or the connection is unavailable.',
++            };
++            function setDesignCheck(state) {
++                if (!designCheckStatus) return;
++                designCheckStatus.textContent = DESIGN_CHECK_TEXT[state] || '';
++                designCheckStatus.className = 'sd-check-line sd-check-' + state;
++                designCheckStatus.setAttribute('data-check-state', state);
++            }
++
+             function cloneJson(value) {
+                 return value == null ? value : JSON.parse(JSON.stringify(value));
+             }
+@@ -269,9 +293,10 @@ window.NERO = window.NERO || {};
+             }
+ 
+             // ── Phase A (Message First): live preview + auto-save ────────────
+-            // Debounced timers drive both features. Where no timer API exists
+-            // (some minimal embedders/tests), both degrade to the previous
+-            // manual-only behavior instead of breaking the editor.
++            // Debounced timers drive both features. There is NO manual
++            // Validate/Refresh fallback anywhere: environments without a timer
++            // API cannot auto-check (test harnesses must provide timers or
++            // exercise the scheduler directly); browsers always have timers.
+             var hasTimers = typeof setTimeout === 'function' && typeof clearTimeout === 'function';
+             function setAutosaveStatus(text, kind) {
+                 if (!autosaveStatus) return;
+@@ -466,7 +491,7 @@ window.NERO = window.NERO || {};
+                 renderEmojiResults(results);
+                 if (changed) {
+                     renderCatalog();
+-                    invalidatePreview('Prepared emoji data changed. Validate action to refresh the read-only preview.');
++                    invalidatePreview('Prepared emoji data changed — refreshing the preview automatically.');
+                 }
+             }
+ 
+@@ -655,7 +680,8 @@ window.NERO = window.NERO || {};
+             function invalidatePreview(message) {
+                 actionValidationSequence += 1;
+                 clearPreviewOutput();
+-                if (previewStatus) previewStatus.textContent = message || 'Draft changed. Validate action to refresh the complete-design preview.';
++                setDesignCheck('checking');
++                if (previewStatus) previewStatus.textContent = message || 'Draft changed — rechecking the design automatically.';
+                 if (!suppressDirty) {
+                     editRevision += 1;
+                     refreshDirtyState();
+@@ -810,7 +836,7 @@ window.NERO = window.NERO || {};
+                 var entry = draft.action.entries[index];
+                 if (!entry) return;
+                 selectedInspectorContext = { type: 'action', index: index, id: entry.product_id };
+-                var lines = ['Action kind: ' + draft.action.kind, 'Product ID: ' + entry.product_id];
++                var lines = ['Action kind: ' + actionKindDisplay(draft.action.kind), 'Product ID: ' + entry.product_id];
+                 if (draft.action.kind === 'option_select') lines.push('Root product ID: ' + (optionRootId == null ? 'not selected' : optionRootId));
+                 if (hasMenuLayout()) lines.push('Select Menu: ' + (actionMenuIndex(entry) + 1));
+                 lines.push('Entry position: ' + (index + 1));
+@@ -840,7 +866,7 @@ window.NERO = window.NERO || {};
+                     var key = String(category.id); var option = make(doc, 'option', '', categoryName(category) + ' (' + (counts[key] || 0) + ')');
+                     option.value = key; categorySelect.appendChild(option);
+                 });
+-                var none = make(doc, 'option', '', 'Uncategorized (' + uncategorized + ')'); none.value = 'none'; categorySelect.appendChild(none);
++                var none = make(doc, 'option', '', 'No category (' + uncategorized + ')'); none.value = 'none'; categorySelect.appendChild(none);
+                 var exists = prior === '' || prior === 'none' || categories.some(function (category) { return String(category.id) === prior; });
+                 categoryFilter = exists ? prior : ''; categorySelect.value = categoryFilter;
+             }
+@@ -859,7 +885,7 @@ window.NERO = window.NERO || {};
+                     var metadata = make(doc, 'div', 'sd-product-meta');
+                     formatProductMeta(product).forEach(function (field) { metadata.appendChild(make(doc, 'span', 'sd-product-meta-item', field)); });
+                     var key = productCategoryKey(product); var category = key === 'none' ? null : categoryById(product.category_id);
+-                    metadata.appendChild(make(doc, 'span', 'sd-category', 'Category: ' + (category ? categoryName(category) : 'Uncategorized')));
++                    metadata.appendChild(make(doc, 'span', 'sd-category', category ? 'Category: ' + categoryName(category) : 'No category'));
+                     identity.appendChild(metadata); main.appendChild(identity);
+                     var actions = make(doc, 'div', 'sd-product-actions');
+                     var add = make(doc, 'button', 'btn btn-secondary', isRostered(product.id) ? 'Added' : 'Add');
+@@ -873,6 +899,9 @@ window.NERO = window.NERO || {};
+             function renderRoster() {
+                 clear(rosterList); rosterEmpty.hidden = draft.products.length > 0;
+                 rosterCount.textContent = draft.products.length + (draft.products.length === 1 ? ' product' : ' products');
++                // M3 workflow: offer the next step once products exist, but never
++                // force navigation — the button simply appears and stays optional.
++                if (continuePresentation) continuePresentation.hidden = draft.products.length === 0;
+                 draft.products.forEach(function (id, index) {
+                     var product = productById(id); var item = make(doc, 'li', 'sd-roster-item'); item.setAttribute('data-roster-id', id);
+                     var main = make(doc, 'div', 'sd-roster-main'); main.appendChild(make(doc, 'span', 'sd-roster-index', String(index + 1) + '.'));
+@@ -962,6 +991,19 @@ window.NERO = window.NERO || {};
+             function isProductSelect() { return draft.action.kind === 'product_select'; }
+             function isOptionSelect() { return draft.action.kind === 'option_select'; }
+             function isSelectAction() { return isProductSelect() || isOptionSelect(); }
++            // M1 (Select Menu merge): the UI exposes ONE "Select Menu" concept with a
++            // per-design choice source; the persisted kind strings stay the exact
++            // legacy values (product_select / option_select) so saved designs and the
++            // server contract remain byte-compatible.
++            function storedKindFromUi() {
++                if (!actionKindSelect || actionKindSelect.value !== 'select_menu') return 'buttons';
++                return (actionSourceSelect && actionSourceSelect.value === 'options') ? 'option_select' : 'product_select';
++            }
++            function actionKindDisplay(kind) {
++                kind = kind || draft.action.kind;
++                return kind === 'option_select' ? 'Select Menu — Options of one selected root product'
++                    : (kind === 'product_select' ? 'Select Menu — Products in this design' : 'Buttons');
++            }
+             function hasMenuLayout() {
+                 return isSelectAction() && Array.isArray(draft.action.menus) && draft.action.menus.length > 0;
+             }
+@@ -1193,20 +1235,26 @@ window.NERO = window.NERO || {};
+                 var menus = selectMenuConfigs();
+                 var menuCount = menus.length;
+                 var hasMultipleMenus = menuCount > 1;
+-                if (actionKindSelect) actionKindSelect.value = draft.action.kind;
+-                if (actionTitle) actionTitle.textContent = optionSelectMode ? 'Option Select' : (productSelectMode ? 'Product Select' : 'Purchase buttons');
++                if (actionKindSelect) actionKindSelect.value = draft.action.kind === 'buttons' ? 'buttons' : 'select_menu';
++                if (actionSourceSelect) {
++                    actionSourceSelect.value = optionSelectMode ? 'options' : 'products';
++                    actionSourceSelect.hidden = !isSelectAction();
++                }
++                if (actionSourceLabel) actionSourceLabel.hidden = !isSelectAction();
++                if (actionSourceHint) actionSourceHint.hidden = !isSelectAction();
++                if (actionTitle) actionTitle.textContent = isSelectAction() ? 'Select Menu' : 'Purchase buttons';
+                 if (actionHelp) actionHelp.textContent = optionSelectMode
+-                    ? 'Choose one rostered root, then configure its direct options. Each Select Menu routes its selected option through the existing Shop purchase flow.'
++                    ? 'Choose one root product in this design, then add its direct options as choices. Members will see only those options in the dropdown — the root itself is not a choice. The choice source applies to all Select Menus in this design, and every choice buys only its selected option through the existing Shop purchase flow.'
+                     : (productSelectMode
+-                        ? 'Let a member choose one rostered root product. Add, remove, reorder, and assign Select Menus as needed; each choice still buys only its selected product.'
+-                        : 'Map rostered products to green buttons. Button labels accept Unicode emoji or a Discord custom emoji token such as <:name:id> or <a:name:id>, with or without surrounding text. This only configures the action and never executes a purchase.');
++                        ? 'Members will see a dropdown listing the products in this design; choosing one buys that product. The choice source applies to all Select Menus in this design. Add, remove, reorder, and assign Select Menus as needed.'
++                        : 'Map products in this design to green buttons. Button labels accept Unicode emoji or a Discord custom emoji token such as <:name:id> or <a:name:id>, with or without surrounding text. This only configures the action and never executes a purchase.');
+                 if (actionAddButton) actionAddButton.textContent = optionSelectMode ? 'Add direct option' : (productSelectMode ? 'Add product choice' : 'Add button');
+-                if (actionEntryLabel) actionEntryLabel.textContent = optionSelectMode ? 'Direct option of selected root' : (productSelectMode ? 'Rostered root product' : 'Rostered product');
++                if (actionEntryLabel) actionEntryLabel.textContent = optionSelectMode ? 'Direct option of selected root' : 'Product in this design';
+                 if (actionOptionRootRow) actionOptionRootRow.hidden = !optionSelectMode;
+                 if (actionSelectSettings) actionSelectSettings.hidden = !isSelectAction();
+                 if (!skipMenuList) renderSelectMenuSettings();
+                 if (actionEntryList) actionEntryList.setAttribute('aria-label',
+-                    optionSelectMode ? 'Ordered direct-option Select entries' : (productSelectMode ? 'Ordered Product Select entries' : 'Ordered purchase button entries'));
++                    isSelectAction() ? 'Ordered Select Menu entries' : 'Ordered purchase button entries');
+                 return hasMultipleMenus;
+             }
+ 
+@@ -1224,9 +1272,9 @@ window.NERO = window.NERO || {};
+                 draft.action.menus.push({ placeholder: 'Select Menu ' + (draft.action.menus.length + 1) + '…' });
+                 actionMenuTargetIndex = draft.action.menus.length - 1;
+                 renderActionEntries();
+-                invalidatePreview('Select Menu added. Assign at least one choice to every menu before validating.');
++                invalidatePreview('Select Menu added. Assign at least one choice to every menu.');
+                 if (actionValidationLine) actionValidationLine.textContent =
+-                    'Select Menu added. Assign at least one choice to every menu before validating.';
++                    'Select Menu added. Assign at least one choice to every menu.';
+             }
+ 
+             function reorderSelectMenu(index, direction, button) {
+@@ -1500,7 +1548,8 @@ window.NERO = window.NERO || {};
+                 var minEntries = selectMode ? selectOptionsMinimum() : 1;
+                 if (optionSelectMode && (optionRootId === null || !isRostered(optionRootId))) {
+                     clearPreviewOutput();
+-                    var rootRequired = 'Choose a rostered root product for Option Select.';
++                    setDesignCheck('problems');
++                    var rootRequired = 'Choose a root product in this design for the Select Menu options source.';
+                     if (actionValidationLine) actionValidationLine.textContent = rootRequired;
+                     if (previewStatus) previewStatus.textContent = rootRequired;
+                     return;
+@@ -1516,6 +1565,7 @@ window.NERO = window.NERO || {};
+                     (draft.action.entries.length < 1 || draft.action.entries.length > 25);
+                 if (!draft.products.length || menuCountInvalid || buttonEntryInvalid) {
+                     clearPreviewOutput();
++                    setDesignCheck('problems');
+                     var menuDetails = counts.map(function (count, index) {
+                         return 'Menu ' + (index + 1) + ': ' + count;
+                     }).join('; ');
+@@ -1528,12 +1578,13 @@ window.NERO = window.NERO || {};
+                             : (optionSelectMode
+                                 ? 'Add at least ' + minEntries + ' direct option of the selected root before previewing.'
+                                 : (productSelectMode
+-                                    ? 'Add at least ' + minEntries + ' rostered root product as a Product Select choice before previewing.'
+-                                    : 'Add at least one rostered product as a button before previewing.')));
++                                    ? 'Add at least ' + minEntries + ' product in this design as a Select Menu choice before previewing.'
++                                    : 'Add at least one product in this design as a button before previewing.')));
+                     if (actionValidationLine) actionValidationLine.textContent = incomplete;
+                     if (previewStatus) previewStatus.textContent = incomplete;
+                     return;
+                 }
++                setDesignCheck('checking');
+                 if (actionValidationLine) actionValidationLine.textContent = 'Resolving complete design through the existing Shop pipeline…';
+                 if (previewStatus) previewStatus.textContent = 'Loading complete-design preview…';
+                 clearPreviewOutput();
+@@ -1576,6 +1627,7 @@ window.NERO = window.NERO || {};
+                         var message = data && data.error ? data.error : 'Complete-design preview failed.';
+                         if (data && data.problems && data.problems.length) message = data.problems[0].message || message;
+                         clearPreviewOutput();
++                        setDesignCheck('problems');
+                         if (actionValidationLine) actionValidationLine.textContent = message;
+                         if (previewStatus) previewStatus.textContent = message;
+                         return;
+@@ -1584,7 +1636,8 @@ window.NERO = window.NERO || {};
+                     var built = data.preview.action || {};
+                     var entries = built.entries || [];
+                     var warnings = data.preview.warnings || [];
+-                    var kindLabel = optionSelectMode ? 'Option Select choice' : (productSelectMode ? 'Product Select choice' : 'green button');
++                    var kindLabel = selectMode ? 'Select Menu choice' : 'green button';
++                    setDesignCheck(warnings.length ? 'warnings' : 'valid');
+                     if (actionValidationLine) {
+                         actionValidationLine.textContent = warnings.length
+                             ? 'Built ' + entries.length + ' ' + kindLabel + (entries.length === 1 ? '' : 's') + ' with ' + warnings.length + ' warning(s): ' + (warnings[0].message || 'review the Shop validation warnings.')
+@@ -1594,6 +1647,11 @@ window.NERO = window.NERO || {};
+                 }).catch(function (error) {
+                     if (destroyed || ctx.isDestroyed() || sequence !== actionValidationSequence) return;
+                     clearPreviewOutput();
++                    // A structured 4xx body is the server describing blocking
++                    // problems; transport failures, 5xx, and unreadable bodies
++                    // are request/connection errors.
++                    var structuredRejection = !!(error && error.data && error.status >= 400 && error.status < 500);
++                    setDesignCheck(structuredRejection ? 'problems' : 'error');
+                     var message = error && error.message ? error.message : 'Complete-design preview request failed.';
+                     if (actionValidationLine) actionValidationLine.textContent = message;
+                     if (previewStatus) previewStatus.textContent = message;
+@@ -1633,8 +1691,17 @@ window.NERO = window.NERO || {};
+                 showActionContext(draft.action.entries.length - 1);
+                 invalidatePreview();
+                 if (actionValidationLine) actionValidationLine.textContent = isSelectAction()
+-                    ? 'Choice added to Select Menu ' + (menuIndex + 1) + '. Each configured menu needs at least ' + selectOptionsMinimum() + ' choice before validating.'
+-                    : 'Button added. Validate when the mapping is ready.';
++                    ? 'Choice added to Select Menu ' + (menuIndex + 1) + '. Each configured menu needs at least ' + selectOptionsMinimum() + ' choice.'
++                    : 'Button added.';
++            }
++
++            // D4: the Mode selector carries a live description of what the member
++            // will actually receive in Discord for the selected presentation mode.
++            function updateModeHint() {
++                if (!modeHint) return;
++                modeHint.textContent = (modeSelect && modeSelect.value === 'frame')
++                    ? 'Shop banner (static): a shared static presentation without product-specific tokens. Products appear only in the purchase buttons or menus.'
++                    : 'Product cards (one Discord message): product-specific embeds are repeated within one Discord message. Product tokens resolve per product inside the embeds.';
+             }
+ 
+             function syncPresentation() {
+@@ -1679,7 +1746,7 @@ window.NERO = window.NERO || {};
+                     if (validationLine) validationLine.textContent = issues.length ? issues.length + ' validation issue(s); review the selected fields.' : 'Presentation is valid under the current Discord limits.';
+                 });
+                 applyDocument(initial);
+-                ctx.on(modeSelect, 'change', syncPresentation);
++                ctx.on(modeSelect, 'change', function () { updateModeHint(); syncPresentation(); });
+                 ctx.on(templateSelect, 'change', function () {
+                     var name = templateSelect.value; var seq = ++loadSequence;
+                     if (!name) {
+@@ -1772,10 +1839,9 @@ window.NERO = window.NERO || {};
+                 renderCatalog(); showProductContext(id); invalidatePreview(); setStatus('Product roster updated.');
+             });
+             renderActionEntries();
+-            ctx.on(actionKindSelect, 'change', function () {
++            function applyActionKindFromUi() {
+                 var previousKind = draft.action.kind;
+-                var nextKind = actionKindSelect.value === 'product_select' || actionKindSelect.value === 'option_select'
+-                    ? actionKindSelect.value : 'buttons';
++                var nextKind = storedKindFromUi();
+                 if (previousKind !== nextKind && (previousKind === 'option_select' || nextKind === 'option_select')) {
+                     draft.action.entries = [];
+                     actionMenuTargetIndex = 0;
+@@ -1786,12 +1852,16 @@ window.NERO = window.NERO || {};
+                 if (!isOptionSelect()) optionRootId = null;
+                 renderActionEntries();
+                 selectedInspectorContext = { type: 'action-kind', kind: nextKind };
+-                setContextInspector('Purchase action', ['Action kind: ' + nextKind, 'Edit entries in the center workspace.']);
++                setContextInspector('Purchase action', ['Action kind: ' + actionKindDisplay(nextKind), 'Edit entries in the center workspace.']);
+                 invalidatePreview();
+                 if (actionValidationLine) actionValidationLine.textContent = isOptionSelect()
+                     ? 'Choose a rostered root, then add at least one of its direct options to every Select Menu.'
+-                    : (isProductSelect() ? 'Product Select requires at least one rostered root choice in every Select Menu.' : 'Buttons require at least one rostered product.');
+-            });
++                    : (isProductSelect()
++                        ? 'Select Menu requires at least one choice in every Select Menu, drawn from the products in this design.'
++                        : 'Buttons require at least one product in this design.');
++            }
++            ctx.on(actionKindSelect, 'change', applyActionKindFromUi);
++            ctx.on(actionSourceSelect, 'change', applyActionKindFromUi);
+             ctx.on(actionOptionRootSelect, 'change', function () {
+                 var rawRootId = actionOptionRootSelect.value;
+                 var selectedRoot = rawRootId ? parseInt(rawRootId, 10) : NaN;
+@@ -1821,7 +1891,7 @@ window.NERO = window.NERO || {};
+                 } else return;
+                 invalidatePreview();
+                 if (actionValidationLine) actionValidationLine.textContent =
+-                    'Select Menu ' + (index + 1) + ' placeholder changed. Validate to refresh the preview.';
++                    'Select Menu ' + (index + 1) + ' placeholder changed.';
+             });
+             ctx.on(actionMenuSettingsList, 'click', function (event) {
+                 var button = event.target;
+@@ -1843,7 +1913,21 @@ window.NERO = window.NERO || {};
+                 renderActionEntries();
+             });
+             ctx.on(actionAddButton, 'click', addActionEntry);
+-            ctx.on(root.querySelector('#sd-action-validate'), 'click', validateActionDraft);
++            // M3 workflow (non-forced progression): Products → Presentation →
++            // Purchase Action → Preview → Publish. This is the only guided
++            // jump; every section stays freely reachable at any time and the
++            // draft is never touched by navigation.
++            if (continuePresentation) ctx.on(continuePresentation, 'click', function () {
++                var target = root.querySelector('#sd-presentation');
++                if (!target) return;
++                root.setAttribute('data-workflow-stage', 'presentation');
++                if (typeof target.scrollIntoView === 'function') {
++                    try { target.scrollIntoView({ behavior: 'smooth', block: 'start' }); } catch (_e) {
++                        try { target.scrollIntoView(); } catch (_e2) { /* non-browser embedders */ }
++                    }
++                }
++                if (statusLine) statusLine.textContent = 'Continue with Presentation — build the message members will see.';
++            });
+             ctx.on(actionEntryList, 'input', function (event) {
+                 var input = event.target;
+                 if (!input || !input.getAttribute) return;
+@@ -1858,10 +1942,10 @@ window.NERO = window.NERO || {};
+                 showActionContext(index);
+                 invalidatePreview();
+                 if (actionValidationLine) actionValidationLine.textContent = isOptionSelect()
+-                    ? 'Option Select configuration changed. Validate to check it with the existing Shop pipeline.'
++                    ? 'Select Menu configuration changed.'
+                     : (isProductSelect()
+-                        ? 'Product Select configuration changed. Validate to check it with the existing Shop pipeline.'
+-                        : 'Button configuration changed. Validate to check it with the existing Shop pipeline.');
++                        ? 'Select Menu configuration changed.'
++                        : 'Button configuration changed.');
+             });
+             ctx.on(actionEntryList, 'change', function (event) {
+                 var select = event.target;
+@@ -1882,7 +1966,7 @@ window.NERO = window.NERO || {};
+                 showActionContext(index);
+                 invalidatePreview();
+                 if (actionValidationLine) actionValidationLine.textContent =
+-                    'Choice moved to Select Menu ' + (menuIndex + 1) + '. Validate to refresh the preview.';
++                    'Choice moved to Select Menu ' + (menuIndex + 1) + '.';
+             });
+             ctx.on(actionEntryList, 'click', function (event) {
+                 var button = event.target;
+@@ -1906,8 +1990,8 @@ window.NERO = window.NERO || {};
+                     showActionContext(targetIndex);
+                     invalidatePreview();
+                     if (actionValidationLine) actionValidationLine.textContent = isSelectAction()
+-                        ? 'Select entry order changed. Validate when the mapping is ready.'
+-                        : 'Button order changed. Validate when the mapping is ready.';
++                        ? 'Select entry order changed.'
++                        : 'Button order changed.';
+                     restoreViewState(viewState, hadFocus ? preferredRowControl(entryNode, 'data-action-operation', operation) : null);
+                     return;
+                 }
+@@ -1916,11 +2000,11 @@ window.NERO = window.NERO || {};
+                 renderActionEntries();
+                 if (draft.action.entries[index]) showActionContext(index);
+                 else if (draft.action.entries.length) showActionContext(draft.action.entries.length - 1);
+-                else setContextInspector('Purchase action', ['Action kind: ' + draft.action.kind, 'No action entries configured.']);
++                else setContextInspector('Purchase action', ['Action kind: ' + actionKindDisplay(draft.action.kind), 'No action entries configured.']);
+                 invalidatePreview();
+                 if (actionValidationLine) actionValidationLine.textContent = isSelectAction()
+-                    ? 'Select entry order changed. Validate when the mapping is ready.'
+-                    : 'Button order changed. Validate when the mapping is ready.';
++                    ? 'Select entry order changed.'
++                    : 'Button order changed.';
+             });
+ 
+             function inferOptionRoot(action) {
+@@ -2002,10 +2086,10 @@ window.NERO = window.NERO || {};
+                 suppressDirty = false;
+                 refreshDirtyState();
+                 clearPreviewOutput();
+-                invalidatePreview('Loaded saved design. Validate the action to rebuild its preview.');
++                invalidatePreview('Loaded saved design.');
+                 if (optionRootId !== null) loadOptionFamily(optionRootId);
+                 else if (draft.action.kind === 'option_select' && draft.action.entries.length && actionValidationLine) {
+-                    actionValidationLine.textContent = 'Option Select entries are retained, but their root is not present in the live direct-option relationships.';
++                    actionValidationLine.textContent = 'Select Menu option entries are retained, but their root product is not present in the live direct-option relationships.';
+                 }
+                 if (draft.products.length) showProductContext(draft.products[0]);
+                 else if (draft.action.entries.length) showActionContext(0);
+diff --git a/dashboard/static/js/shop-publications.js b/dashboard/static/js/shop-publications.js
+index 1ff0a01..c0469ab 100644
+--- a/dashboard/static/js/shop-publications.js
++++ b/dashboard/static/js/shop-publications.js
+@@ -25,6 +25,9 @@
+         // as a page-wide flag that could warn for another Design.
+         var uncertainPublishContexts = Object.create(null);
+         var pendingChannels = Object.create(null);
++        // M3: loaded publication rows of the current design's list, kept for the
++        // duplicate-published-channel confirmation evaluated at publish time.
++        var loadedPublications = [];
+         var publicationListDesign = null;
+         var publicationListState = 'idle';
+         button.disabled = true;
+@@ -100,7 +103,7 @@
+                     : 'Pick a channel from the list (or type its 17–20 digit ID).',
+             });
+             var uncertain = !!uncertainPublishContexts[publishContextKey(select.value, channelValue())] ||
+-                !!pendingChannels[channelValue()] || !!pendingChannels[String(Number(channelValue()))];
++                pendingChannelLocked(channelValue());
+             items.push({
+                 state: uncertain ? 'warn' : 'ok',
+                 ok: !uncertain,
+@@ -201,6 +204,35 @@
+         function publishContextKey(designId, channelId) {
+             return String(designId) + ':' + String(channelId);
+         }
++        // M3: exact channel identity. Discord Snowflakes exceed 2^53, so a JSON
++        // number arrives already rounded in the browser; only channel_id_text
++        // (an exact decimal string produced in Python before serialization) may
++        // be used for channel matching. Channel IDs are NEVER compared as
++        // JavaScript Numbers anywhere in this module.
++        function publicationChannelKey(pubRow) {
++            if (!pubRow) return '';
++            if (pubRow.channel_id_text !== undefined && pubRow.channel_id_text !== null) {
++                return String(pubRow.channel_id_text);
++            }
++            return String(Number(pubRow.channel_id)); // legacy row: rounded numeric key (previous behavior)
++        }
++        // The duplicate-published confirmation may only trigger on an EXACT
++        // channel match (channel_id_text). A legacy row without the exact text
++        // can never prove exactness in the browser, so it never triggers the
++        // extra confirmation (the pending/uncertain safety guards still run).
++        function publicationChannelExactMatch(pubRow, channelRaw) {
++            if (!pubRow || !channelRaw) return false;
++            var text = pubRow.channel_id_text;
++            return text !== undefined && text !== null && String(text).trim() !== '' &&
++                String(text).trim() === String(channelRaw);
++        }
++        // Pending/uncertain SAFETY lock: exact key first; legacy rows are keyed
++        // by the rounded numeric form, so also probe that form of the input —
++        // identical to the pre-M3 behavior, never weaker.
++        function pendingChannelLocked(channelRaw) {
++            if (!channelRaw) return false;
++            return !!pendingChannels[channelRaw] || !!pendingChannels[String(Number(channelRaw))];
++        }
+         function isCurrentContext(designId, generation) {
+             return select.value === designId && publicationListDesign === designId &&
+                 generation === listGeneration;
+@@ -229,6 +261,7 @@
+             var generation = ++listGeneration;
+             list.textContent = '';
+             pendingChannels = Object.create(null);
++            loadedPublications = [];
+             publicationListDesign = designId || null;
+             publicationListState = designId ? 'loading' : 'idle';
+             syncPublishButton();
+@@ -241,10 +274,11 @@
+                 publicationListState = 'loaded';
+                 syncPublishButton();
+                 list.textContent = '';
++                loadedPublications = (data.publications || []).slice();
+                 (data.publications || []).forEach(function (p) {
+-                    if (p.status === 'pending') pendingChannels[String(p.channel_id)] = true;
++                    if (p.status === 'pending') pendingChannels[publicationChannelKey(p)] = true;
+                     var li = document.createElement('li');
+-                    li.textContent = 'Channel ' + p.channel_id + ' · ' + p.status + (p.message_id ? ' · message ' + p.message_id : '');
++                    li.textContent = 'Channel ' + publicationChannelKey(p) + ' · ' + p.status + (p.message_id ? ' · message ' + p.message_id : '');
+                     var hasMessageId = p.message_id !== null && p.message_id !== undefined && String(p.message_id).trim() !== '';
+                     // A definitively failed send never created a Discord message, so only
+                     // this exact state may be cleared; `pending` (uncertain) stays locked.
+@@ -401,11 +435,30 @@
+             if (!designId || !/^\d{17,20}$/.test(channelRaw)) { status.textContent = 'Select a saved Design and enter a valid channel ID.'; return; }
+             var requestGeneration = listGeneration;
+             var contextKey = publishContextKey(designId, channelRaw);
+-            // The list API serializes channel_id as a JSON number, which JS
+-            // rounds past 2^53, so match the exact string and that rounded
+-            // numeric form: the pending-duplication guard must still fire.
+-            var pendingKey = pendingChannels[channelRaw] ? channelRaw : String(Number(channelRaw));
+-            if ((uncertainPublishContexts[contextKey] || pendingChannels[pendingKey]) &&
++            // M3: duplicate-published confirmation — fires ONLY when this exact
++            // saved design already has a SUCCESSFUL publication in this exact
++            // channel (string-exact Snowflake match via channel_id_text). It is
++            // purely publication-row based: multiple embeds inside one
++            // publication never trigger it.
++            var duplicatePublished = null;
++            for (var pubIndex = 0; pubIndex < loadedPublications.length; pubIndex += 1) {
++                var pubRow = loadedPublications[pubIndex];
++                if (pubRow && pubRow.status === 'published' &&
++                        String(pubRow.design_id) === String(designId) &&
++                        publicationChannelExactMatch(pubRow, channelRaw)) {
++                    duplicatePublished = pubRow;
++                    break;
++                }
++            }
++            if (duplicatePublished && !window.confirm(
++                'This design already has a PUBLISHED message in this exact channel' +
++                (duplicatePublished.message_id ? ' (message ' + duplicatePublished.message_id + ')' : '') + '.\n\n' +
++                'Publishing again creates ANOTHER SEPARATE Discord message in that channel. ' +
++                'It does NOT edit, replace, or merge with the existing message — multiple embeds stay inside ONE message; only publishing again creates a new one.\n\n' +
++                'Create another separate Discord message anyway?')) return;
++            // Snowflake safety: channel IDs exceed 2^53, so ALL matching uses
++            // exact decimal strings (channel_id_text) — never JavaScript Number.
++            if ((uncertainPublishContexts[contextKey] || pendingChannelLocked(channelRaw)) &&
+                     !window.confirm('A Publication for this Design and channel is pending or has an uncertain outcome. Sending again can create another message. Deliberately create a separate Publication anyway?')) return;
+             publishInFlight = true;
+             syncPublishButton();
+diff --git a/dashboard/templates/manage/shopdesigner.html b/dashboard/templates/manage/shopdesigner.html
+index 291e519..3a972b7 100644
+--- a/dashboard/templates/manage/shopdesigner.html
++++ b/dashboard/templates/manage/shopdesigner.html
+@@ -58,15 +58,16 @@
+                             </div>
+                             <label class="sd-filter-label" for="sd-mode">Mode</label>
+                             <select id="sd-mode" class="form-input">
+-                                <option value="per_product">Per product</option>
+-                                <option value="frame">Frame</option>
++                                <option value="per_product">Product cards (one Discord message)</option>
++                                <option value="frame">Shop banner (static)</option>
+                             </select>
+                         </div>
++                        <p id="sd-mode-hint" class="sd-muted">Product cards (one Discord message): product-specific embeds are repeated within one Discord message.</p>
++                        <p class="sd-muted">Structure: Message → Embeds → Fields inside an Embed. Fields are not product categories, and adding another Embed does not create another Discord message.</p>
+                         <div class="sd-template-row">
+                             <label class="sd-filter-label" for="sd-template">Start from template</label>
+                             <select id="sd-template" class="form-input"><option value="">Blank presentation</option></select>
+                         </div>
+-                        <div id="sd-validation" class="sd-muted" role="status" aria-live="polite"></div>
+                         <div class="sd-editor-grid">
+                             <nav class="sd-embed-rail" aria-label="Embed structure">
+                                 <h3>Embeds</h3>
+@@ -86,10 +87,15 @@
+                             <label class="sd-filter-label" for="sd-action-kind">Action kind</label>
+                             <select id="sd-action-kind" class="form-input">
+                                 <option value="buttons">Buttons</option>
+-                                <option value="product_select">Product Select</option>
+-                                <option value="option_select">Option Select</option>
++                                <option value="select_menu">Select Menu</option>
++                            </select>
++                            <label id="sd-action-source-label" class="sd-filter-label" for="sd-action-source">Choice source</label>
++                            <select id="sd-action-source" class="form-input">
++                                <option value="products">Products in this design</option>
++                                <option value="options">Options of one selected root product</option>
+                             </select>
+-                            <label id="sd-action-entry-label" class="sd-filter-label" for="sd-action-product">Rostered product</label>
++                            <span id="sd-action-source-hint" class="sd-muted">Applies to all Select Menus in this design.</span>
++                            <label id="sd-action-entry-label" class="sd-filter-label" for="sd-action-product">Product in this design</label>
+                             <select id="sd-action-product" class="form-input"></select>
+                             <button id="sd-action-add" class="btn btn-secondary" type="button">Add button</button>
+                         </div>
+@@ -114,10 +120,8 @@
+                         </div>
+                         <ol id="sd-action-entries" class="sd-action-list" aria-label="Ordered purchase action entries"></ol>
+                         <div class="sd-action-footer">
+-                            <button id="sd-action-validate" class="btn btn-secondary" type="button">Validate action</button>
+-                            <span class="sd-muted">Uses the existing read-only Shop design pipeline; no publication. The preview beside this panel also refreshes automatically as you edit.</span>
++                            <span class="sd-muted">Uses the existing read-only Shop design pipeline; no publication. The Design Check panel refreshes automatically as you edit.</span>
+                         </div>
+-                        <div id="sd-action-validation" class="sd-muted" role="status" aria-live="polite">Add rostered products to configure an action.</div>
+                     </section>
+                 </section>
+ 
+@@ -127,8 +131,14 @@
+                             <h2 id="sd-preview-title">Live preview</h2>
+                             <p class="sd-muted">Resolved by the existing Shop preview pipeline and refreshed automatically as you edit. Read-only; no purchase is executed.</p>
+                         </div>
+-                        <span id="sd-preview-status" class="sd-muted" role="status" aria-live="polite">Configure products and a purchase action, then validate to preview.</span>
+                     </div>
++                    <section id="sd-design-check" class="sd-design-check" aria-labelledby="sd-design-check-title">
++                        <h3 id="sd-design-check-title">Design Check</h3>
++                        <p id="sd-design-check-status" class="sd-check-line" role="status" aria-live="polite" data-check-state="checking">Checking the design automatically…</p>
++                        <div id="sd-validation" class="sd-muted" role="status" aria-live="polite"></div>
++                        <div id="sd-action-validation" class="sd-muted" role="status" aria-live="polite">Add rostered products to configure an action.</div>
++                        <span id="sd-preview-status" class="sd-muted" role="status" aria-live="polite">Configure products and a purchase action to preview.</span>
++                    </section>
+                     <div class="sp-preview-frame">
+                         <div id="sd-preview-mount" class="sp-preview-mount eb-preview-box"></div>
+                         <div id="sd-preview-purchase" class="sp-purchase" hidden></div>
+@@ -173,6 +183,10 @@
+                         <p class="sd-muted">Products appear in this order in the draft. Reordering changes only the in-memory roster.</p>
+                         <ol id="sd-roster" class="sd-roster-list" aria-label="Ordered root product IDs"></ol>
+                         <div id="sd-roster-empty" class="sd-empty">Add products from the live catalog to begin.</div>
++                        <div class="sd-workflow-continue">
++                            <button id="sd-continue-presentation" class="btn btn-secondary" type="button" hidden>Continue to Presentation →</button>
++                            <span class="sd-muted">Workflow: Products → Presentation → Purchase Action → Preview → Publish. Move freely between the steps at any time; your draft is kept.</span>
++                        </div>
+                         <div class="sd-preview-detail" aria-labelledby="sd-emoji-title">
+                             <h3 id="sd-emoji-title">Product image emoji</h3>
+                             <p class="sd-muted">Preparation is explicit and owner-only. Preview and publication never create or delete emojis. Each server can account for up to 100 active or recovering assets; those old assets still count even after their aliases move. If an acknowledged retry finds changed source bytes, the alias moves to the newly prepared asset and the old uncertain attempt remains for reconciliation.</p>
+@@ -192,8 +206,9 @@
+                 </div>
+             </details>
+ 
+-            <section class="card sd-publications sd-publish-bar" aria-labelledby="sd-publications-title">
++            <section id="sd-publications" class="card sd-publications sd-publish-bar" aria-labelledby="sd-publications-title">
+                 <h3 id="sd-publications-title">Publish</h3>
++                <p class="sd-muted">Each publication sends ONE Discord message containing this design's content, embeds, and components — multiple embeds always live inside that same message. Publishing again creates ANOTHER SEPARATE Discord message; it never edits or merges with a previous message.</p>
+                 <div class="sd-publish-row">
+                     <label class="sd-filter-label" for="sd-publish-channel-picker">Discord channel</label>
+                     <select id="sd-publish-channel-picker" class="form-input sd-publish-channel-picker">
+diff --git a/scripts/test_shop_publications.py b/scripts/test_shop_publications.py
+index 7eae0fd..f1a90e2 100644
+--- a/scripts/test_shop_publications.py
++++ b/scripts/test_shop_publications.py
+@@ -233,6 +233,29 @@ def test_stale_replacement_completion_cannot_overwrite_new_state(db):
+     assert current['status'] == 'attention' and current['message_id'] == row['message_id']
+ 
+ 
++def test_channel_id_text_is_exact_for_large_snowflakes(db):
++    """M3: JS Number collapses these two IDs; the API must keep them distinct.
++
++    channel_id stays the exact integer (unchanged contract) and
++    channel_id_text is generated in Python from that integer before JSON
++    serialization, so the browser can match Discord channel IDs exactly.
++    """
++    big_a, big_b = 1234567890123456789, 1234567890123456788  # 19-digit Snowflakes
++    assert float(big_a) == float(big_b)  # premise: JavaScript Number collapses them
++    row_a = pub.create_pending(10, 1, big_a)
++    row_b = pub.create_pending(10, 1, big_b)
++    pub.set_publication(10, row_a['id'], status='published', message_id=11, update_message=True)
++    pub.set_publication(10, row_b['id'], status='published', message_id=22, update_message=True)
++    rows = {r['channel_id_text']: r for r in pub.list_publications(10, 1)}
++    assert set(rows) == {'1234567890123456789', '1234567890123456788'}
++    assert rows['1234567890123456789']['channel_id_text'] == '1234567890123456789'
++    assert rows['1234567890123456788']['channel_id_text'] == '1234567890123456788'
++    assert rows['1234567890123456789']['channel_id'] == big_a  # numeric field unchanged
++    assert rows['1234567890123456788']['channel_id'] == big_b
++    single = pub.get_publication(10, row_a['id'])
++    assert single['channel_id_text'] == '1234567890123456789' and single['channel_id'] == big_a
++
++
+ def test_stale_unpublish_cannot_remove_after_replacement_claim(db):
+     stale = _confirmed_record(db)
+     assert pub.claim_update(10, stale['id'], stale['message_id'])
+diff --git a/utils/shop_publication.py b/utils/shop_publication.py
+index 411fbae..ad802ac 100644
+--- a/utils/shop_publication.py
++++ b/utils/shop_publication.py
+@@ -221,7 +221,12 @@ class DiscordREST:
+ 
+ def _record(row):
+     return {"id": int(row[0]), "guild_id": int(row[1]), "design_id": int(row[2]),
+-            "channel_id": int(row[3]), "message_id": int(row[4]) if row[4] is not None else None,
++            "channel_id": int(row[3]),
++            # M3: exact decimal string for the browser. JSON numbers lose
++            # Discord Snowflakes above 2^53 in JavaScript; the frontend must
++            # match channel IDs against this string, never against Number.
++            "channel_id_text": str(int(row[3])),
++            "message_id": int(row[4]) if row[4] is not None else None,
+             "status": row[5], "last_error": row[6], "created_at": row[7],
+             "updated_at": row[8], "last_published_at": row[9]}
+ 
+diff --git a/scripts/test_shop_m3_workflow_publish.js b/scripts/test_shop_m3_workflow_publish.js
+new file mode 100644
+index 0000000..8d80260
+--- /dev/null
++++ b/scripts/test_shop_m3_workflow_publish.js
+@@ -0,0 +1,342 @@
++#!/usr/bin/env node
++'use strict';
++// M3 regression harness:
++//   A. Non-forced workflow: Products → Presentation → Purchase Action → Preview → Publish
++//   B. Duplicate-published confirmation (same design + EXACT channel + status 'published')
++//   C. Channel-ID precision: channel_id_text exact matching, never JavaScript Number
++//   D. Preserved pending/uncertain guards + double-submit protection
++// Real designer/publications modules + real template; only HTTP is faked.
++const fs = require('fs'), path = require('path'), vm = require('vm');
++const { createDom, parseTemplate, findById, materialize } = require('./support/dom_stub.js');
++let pass = 0, fail = 0;
++function assert(ok, label, detail) {
++    if (ok) { pass += 1; console.log('  PASS', label); }
++    else { fail += 1; console.log('  FAIL', label, detail || ''); }
++}
++const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
++const tick = () => sleep(0);
++
++const rootDir = path.join(__dirname, '..');
++const js = (...parts) => path.join(rootDir, 'dashboard', 'static', 'js', ...parts);
++const templatePath = path.join(rootDir, 'dashboard', 'templates', 'manage', 'shopdesigner.html');
++
++const PRODUCTS = [
++    { id: 5, name: 'Alpha', type: 'custom', price: 20, price_diamonds: null, enabled: 1, current_stock: null, max_stock: null, prestige_tier: null, featured: 0, category_id: null, option_of_id: null },
++    { id: 7, name: 'Zulu', type: 'title', price: 10, price_diamonds: null, enabled: 1, current_stock: null, max_stock: null, prestige_tier: null, featured: 0, category_id: null, option_of_id: null },
++];
++
++// ── Part A harness: the designer module ─────────────────────────────────────
++function bootDesigner() {
++    const dom = createDom();
++    const pages = {};
++    const window = { NERO: { definePage(name, module) { pages[name] = module; } }, __BOT_IDENTITY__: { name: 'Bot', avatar: null } };
++    const sandbox = { window, document: dom.document, console, setTimeout, clearTimeout, Promise, Object, Array, Math, Date, JSON, Number, String, RegExp, Error, TypeError, Set, Map, Symbol, isFinite, parseInt };
++    vm.createContext(sandbox);
++    ['embed/model.js', 'embed/assets.js', 'embed/store.js', 'embed/validate.js', 'embed/discord-markdown.js', 'embed/preview.js', 'embed/views/rail.js', 'embed/views/inspector.js', 'shop-publisher.js', 'shop-designer.js']
++        .forEach(file => vm.runInContext(fs.readFileSync(js(file), 'utf8'), sandbox, { filename: path.basename(file) }));
++    const tree = parseTemplate(fs.readFileSync(templatePath, 'utf8'));
++    const root = materialize(findById(tree, 'sd-root'), dom.document);
++    root.setAttribute('data-auto-preview-ms', '600000'); // parked: not under test here
++    root.setAttribute('data-autosave-ms', '600000');
++    dom.attach(root);
++    const calls = [];
++    const ctx = {
++        on(target, type, handler) { target.addEventListener(type, handler); },
++        fetchJSON(url, options) {
++            options = options || {};
++            const method = options.method || 'GET';
++            calls.push({ url, method });
++            if (url === '/api/shop-publisher/designs' && method === 'GET') return Promise.resolve({ success: true, designs: [] });
++            if (url === '/api/shop-publisher/catalog') return Promise.resolve({ products: PRODUCTS, templates: [] });
++            if (url === '/api/shop-publisher/categories') return Promise.resolve({ categories: [] });
++            return Promise.reject(new Error('unexpected request ' + method + ' ' + url));
++        },
++        isDestroyed() { return false; },
++    };
++    pages['shop-designer'].init(root, ctx);
++    return { root };
++}
++
++async function scenarioWorkflow() {
++    console.log('▶ A. Non-forced workflow: stages, continue action, draft integrity');
++    const a = bootDesigner();
++    await tick();
++
++    // The five workflow stages are all present and reachable on one page.
++    assert(a.root.querySelector('#sd-roster') !== null && a.root.querySelector('#sd-roster-card, [aria-labelledby="sd-roster-title"]') !== null,
++        'stage 1 Products (catalog + roster) is present');
++    assert(a.root.querySelector('#sd-presentation') !== null, 'stage 2 Presentation is present');
++    assert(a.root.querySelector('#sd-action') !== null, 'stage 3 Purchase Action is present');
++    assert(a.root.querySelector('#sd-preview') !== null, 'stage 4 Preview is present');
++    assert(a.root.querySelector('#sd-publications') !== null, 'stage 5 Publish is present');
++
++    // Continue action: hidden with no products, offered once products exist —
++    // and adding products NEVER forces navigation on its own.
++    const cont = a.root.querySelector('#sd-continue-presentation');
++    assert(cont !== null && cont.hidden === true, 'Continue to Presentation stays hidden with an empty roster');
++    const available = a.root.querySelector('#sd-available');
++    available.dispatch('click', { target: available.querySelectorAll('button').find(b => b.getAttribute('data-add-product') === '5') });
++    available.dispatch('click', { target: available.querySelectorAll('button').find(b => b.getAttribute('data-add-product') === '7') });
++    assert(cont.hidden === false, 'Continue to Presentation appears after products are added');
++    assert(a.root.getAttribute('data-workflow-stage') === null || a.root.getAttribute('data-workflow-stage') === '',
++        'adding products does NOT force navigation to another stage');
++
++    // Free navigation is opt-in: the button jumps to Presentation and reports it.
++    cont.dispatch('click');
++    assert(a.root.getAttribute('data-workflow-stage') === 'presentation', 'Continue navigates to the Presentation stage');
++    assert(a.root.querySelector('#sd-status').textContent.includes('Presentation'),
++        'the jump is explained in the status line');
++
++    // The draft survives navigation completely.
++    assert(a.root.querySelector('#sd-roster').children.map(n => n.getAttribute('data-roster-id')).join(',') === '5,7',
++        'moving between stages never touches the product roster');
++
++    // The Embeds-vs-Publications distinction is explicit in the Publish stage.
++    const templateHtml = fs.readFileSync(templatePath, 'utf8');
++    assert(templateHtml.includes('ANOTHER SEPARATE Discord message') && templateHtml.includes('inside that same message'),
++        'Publish stage explains: multiple embeds = ONE message; publishing again = another SEPARATE message');
++    assert(templateHtml.includes('Products → Presentation → Purchase Action → Preview → Publish'),
++        'the non-forced workflow order is stated to the user');
++}
++
++// ── Parts B–D harness: the publications module ──────────────────────────────
++function bootPublications() {
++    const dom = createDom();
++    const confirms = [];
++    let confirmResult = false;
++    const win = {
++        __CSRF_TOKEN__: 'csrf',
++        confirm: (message) => { confirms.push(String(message)); return confirmResult; },
++        fetch: null,
++    };
++    const calls = [];
++    const deferred = [];
++    win.fetch = (url, init) => {
++        calls.push({ url, init });
++        return new Promise((resolve, reject) => deferred.push({
++            url,
++            resolve: (body, ok = true, status = 200) => resolve({ ok, status, json: () => Promise.resolve(body) }),
++            reject,
++        }));
++    };
++    const tree = parseTemplate(fs.readFileSync(templatePath, 'utf8'));
++    const root = materialize(findById(tree, 'sd-root'), dom.document);
++    dom.attach(root);
++    const sandbox = { window: win, document: dom.document, fetch: win.fetch, Promise, Number, String, Object, Array, Error, TypeError, RegExp, Math, JSON, console, setTimeout, clearTimeout };
++    vm.createContext(sandbox);
++    vm.runInContext(fs.readFileSync(js('shop-publications.js'), 'utf8'), sandbox, { filename: 'shop-publications.js' });
++    return {
++        root, calls, deferred, confirms,
++        setConfirm(result) { confirmResult = result; },
++    };
++}
++
++async function settleList(a, rows) {
++    const req = a.deferred.shift();
++    req.resolve({ success: true, publications: rows });
++    await tick(); await tick();
++}
++
++async function selectDesign(a, id) {
++    const select = a.root.querySelector('#sd-design-select');
++    select.value = String(id);
++    select.dispatch('change');
++    await tick();
++}
++
++function setChannel(a, value) {
++    const channel = a.root.querySelector('#sd-publication-channel');
++    channel.value = value;
++    channel.dispatch('input');
++}
++
++function publishClicks(a, times) {
++    const button = a.root.querySelector('#sd-publication-publish');
++    for (let i = 0; i < (times || 1); i += 1) button.dispatch('click');
++}
++
++function publishPosts(a) {
++    return a.calls.filter(c => c.url === '/api/shop-publisher/publications/publish' && (c.init.method || 'GET') === 'POST');
++}
++
++// Distinct Discord Snowflakes (19 digits, above 2^53) that JavaScript
++// Number collapses into ONE value — the exact-match regression pair.
++const BIG_A = '1234567890123456789';
++const BIG_B = '1234567890123456788';
++
++function publishedRow(id, designId, bigChannel, messageId) {
++    return {
++        id, design_id: designId,
++        // The JSON number arrives rounded in a browser — reproduce that loss.
++        channel_id: Number(bigChannel),
++        // The exact decimal string generated in Python before serialization.
++        channel_id_text: bigChannel,
++        message_id: messageId, status: 'published', last_error: null,
++        created_at: 'now', updated_at: 'now', last_published_at: 'now',
++    };
++}
++
++async function scenarioRepublishGuard() {
++    console.log('▶ B. Duplicate-published confirmation (exact channel, exact design, published only)');
++    assert(String(Number(BIG_A)) === String(Number(BIG_B)),
++        'C-premise: JavaScript Number collapses these two 19-digit Snowflakes into one value');
++    const a = bootPublications();
++    await selectDesign(a, 3);
++    await settleList(a, [publishedRow(11, 3, BIG_A, 501), publishedRow(12, 3, BIG_B, 502)]);
++
++    // Exact match on the FIRST large ID: the confirmation names that message only.
++    a.setConfirm(false);
++    setChannel(a, BIG_A);
++    publishClicks(a);
++    await tick();
++    assert(a.confirms.length === 1, 'publishing on top of an existing successful publication asks for confirmation');
++    assert(a.confirms[0].includes('ANOTHER SEPARATE Discord message') && a.confirms[0].includes('does NOT edit, replace, or merge'),
++        'the confirmation explains it creates another separate Discord message');
++    assert(a.confirms[0].includes('501') && !a.confirms[0].includes('502'),
++        'the confirmation cites ONLY the exact-matching channel (precision-safe channel_id_text)');
++    assert(publishPosts(a).length === 0, 'cancelling the confirmation sends nothing');
++
++    // The second large ID is distinct despite identical rounded Numbers.
++    a.confirms.length = 0;
++    setChannel(a, BIG_B);
++    publishClicks(a);
++    await tick();
++    assert(a.confirms.length === 1 && a.confirms[0].includes('502') && !a.confirms[0].includes('501'),
++        'the neighbouring Snowflake matches ONLY its own publication (no cross-talk through rounded Numbers)');
++}
++
++async function scenarioOtherChannelAndEmbeds() {
++    console.log('▶ B2. Other channels are unaffected; embeds are never publication rows');
++    const a = bootPublications();
++    await selectDesign(a, 3);
++    await settleList(a, [publishedRow(11, 3, BIG_A, 501)]);
++    a.setConfirm(true);
++    // A different channel: existing successful publications elsewhere never block.
++    setChannel(a, '1088248319982006322');
++    publishClicks(a);
++    await tick();
++    assert(a.confirms.length === 0, 'a successful publication in ANOTHER channel triggers no confirmation');
++    const post = publishPosts(a)[0];
++    assert(post && JSON.parse(post.init.body).channel_id === '1088248319982006322',
++        'the exact channel string is sent to the API unchanged');
++    a.deferred.shift().resolve({ success: true, publication: { status: 'published', message_id: 900 } });
++    await tick(); await tick();
++    await settleList(a, [publishedRow(11, 3, BIG_A, 501)]);
++    // The guard reads ONLY publication rows: design content (any number of
++    // embeds) cannot trigger or suppress it — zero rows for this channel, so
++    // multiple embeds inside one publication stay one publication.
++    assert(a.confirms.length === 0, 'multiple embeds in the design never trigger the duplicate confirmation');
++}
++
++async function scenarioDoubleSubmit() {
++    console.log('▶ B3. Double-click Publish cannot submit twice');
++    const a = bootPublications();
++    await selectDesign(a, 3);
++    await settleList(a, []);
++    a.setConfirm(true);
++    setChannel(a, '1088248319982006322');
++    publishClicks(a, 2);
++    await tick();
++    assert(publishPosts(a).length === 1, 'a double-click sends exactly one publish request');
++    a.deferred.shift().resolve({ success: true, publication: { status: 'published', message_id: 901 } });
++    await tick(); await tick();
++    await settleList(a, []);
++}
++
++async function scenarioPreservedProtections() {
++    console.log('▶ D. Pending/uncertain protections are preserved exactly');
++    const a = bootPublications();
++    await selectDesign(a, 3);
++    // Pending row in the target channel: the ORIGINAL pending confirmation text.
++    await settleList(a, [{ id: 21, design_id: 3, channel_id: 1088248319982006555, channel_id_text: '1088248319982006555', message_id: null, status: 'pending', last_error: null, created_at: 'now', updated_at: 'now', last_published_at: null }]);
++    a.setConfirm(false);
++    setChannel(a, '1088248319982006555');
++    publishClicks(a);
++    await tick();
++    assert(a.confirms.length === 1 && (a.confirms[0] || '').includes('pending or has an uncertain outcome'),
++        'the existing pending/uncertain confirmation still fires with its original wording');
++    assert(!(a.confirms[0] || '').includes('ANOTHER SEPARATE'),
++        'a pending row never triggers the duplicate-published confirmation');
++
++    // A published row AND a pending row for the same channel: confirming the
++    // duplicate warning proceeds into the EXISTING pending confirmation.
++    a.confirms.length = 0;
++    a.setConfirm(true);
++    await selectDesign(a, 3);
++    await settleList(a, [
++        publishedRow(22, 3, '1088248319982006555', 777),
++        { id: 23, design_id: 3, channel_id: 1088248319982006555, channel_id_text: '1088248319982006555', message_id: null, status: 'pending', last_error: null, created_at: 'now', updated_at: 'now', last_published_at: null },
++    ]);
++    setChannel(a, '1088248319982006555');
++    publishClicks(a);
++    await tick();
++    assert(a.confirms.length === 2 && (a.confirms[0] || '').includes('ANOTHER SEPARATE') && (a.confirms[1] || '').includes('pending or has an uncertain outcome'),
++        'both confirmations appear together; the existing pending guard is untouched');
++    a.deferred.shift().resolve({ success: true, publication: { status: 'published', message_id: 778 } });
++    await tick(); await tick();
++    await settleList(a, []);
++
++    // Uncertain outcome keeps its recovery protection.
++    a.confirms.length = 0;
++    await selectDesign(a, 3);
++    await settleList(a, []);
++    a.setConfirm(true);
++    setChannel(a, '1088248319982006322');
++    publishClicks(a);
++    await tick();
++    a.deferred.shift().reject(new Error('network down'));
++    await tick(); await tick();
++    assert(a.root.querySelector('#sd-publication-status').textContent.includes('UNCERTAIN'),
++        'an unknown transport outcome stays visibly UNCERTAIN');
++    a.confirms.length = 0;
++    publishClicks(a);
++    await tick();
++    assert(a.confirms.length === 1 && (a.confirms[0] || '').includes('pending or has an uncertain outcome'),
++        'retrying after an uncertain outcome still demands the deliberate-duplication confirmation');
++}
++
++async function scenarioLegacyRows() {
++    console.log('▶ D2. Legacy rows (no channel_id_text): safety guards stay, confirm stays exact-only');
++    const SNOWFLAKE = '1088248319982006322';
++    const a = bootPublications();
++    await selectDesign(a, 3);
++    // Legacy pending row: its numeric channel_id arrives rounded in JSON.
++    await settleList(a, [{ id: 31, design_id: 3, channel_id: Number(SNOWFLAKE), message_id: null, status: 'pending', last_error: null, created_at: 'now', updated_at: 'now', last_published_at: null }]);
++    a.setConfirm(false);
++    setChannel(a, SNOWFLAKE);
++    publishClicks(a);
++    await tick();
++    assert(a.confirms.length === 1 && (a.confirms[0] || '').includes('pending or has an uncertain outcome'),
++        'the pending/uncertain safety guard still fires for a legacy row (rounded-key fallback)');
++    // Legacy published row: exactness is unknowable client-side, so the extra
++    // duplicate confirmation stays silent (it may only fire on exact match).
++    a.confirms.length = 0;
++    await selectDesign(a, 3);
++    await settleList(a, [{ id: 32, design_id: 3, channel_id: Number(SNOWFLAKE), message_id: 777, status: 'published', last_error: null, created_at: 'now', updated_at: 'now', last_published_at: 'now' }]);
++    setChannel(a, SNOWFLAKE);
++    publishClicks(a);
++    await tick();
++    assert(a.confirms.length === 0,
++        'a legacy published row never triggers the duplicate confirmation (exact match required)');
++    assert(publishPosts(a).length === 1, 'publishing proceeds without the un-provable extra prompt');
++    a.deferred.shift().resolve({ success: true, publication: { status: 'published', message_id: 778 } });
++    await tick(); await tick();
++    await settleList(a, []);
++}
++
++(async function () {
++    try {
++        await scenarioWorkflow();
++        await scenarioRepublishGuard();
++        await scenarioOtherChannelAndEmbeds();
++        await scenarioDoubleSubmit();
++        await scenarioPreservedProtections();
++        await scenarioLegacyRows();
++    } catch (error) {
++        fail += 1;
++        console.log('  FAIL EXCEPTION', error && error.message);
++    }
++    console.log('\n' + pass + '/' + (pass + fail) + ' checks passed.');
++    // Explicit exit: the parked autosave timer would otherwise keep node alive.
++    process.exit(fail ? 1 : 0);
++})();

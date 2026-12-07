@@ -1,0 +1,742 @@
+diff --git a/tmp/m3state.BdrN/dashboard/templates/manage/shopdesigner.html b/dashboard/templates/manage/shopdesigner.html
+index 3a972b7..31b415a 100644
+--- a/tmp/m3state.BdrN/dashboard/templates/manage/shopdesigner.html
++++ b/dashboard/templates/manage/shopdesigner.html
+@@ -173,6 +173,27 @@
+                         </div>
+                         <div id="sd-catalog-status" class="sd-muted" role="status" aria-live="polite">Loading live catalog…</div>
+                         <ul id="sd-available" class="sd-product-list" aria-label="Available products"></ul>
++                        <details id="sd-category-mgmt" class="sd-category-mgmt">
++                            <summary>Manage categories</summary>
++                            <p class="sd-muted">Categories organize this catalog only. Assign products with the Category box on each row. Deleting a category returns its products to “No category”; nothing else about those products changes.</p>
++                            <div class="sd-category-form">
++                                <div class="sd-category-form-row">
++                                    <label class="sd-filter-label" for="sd-category-name">Category name</label>
++                                    <input id="sd-category-name" class="form-input" type="text" maxlength="100" placeholder="e.g. Colors">
++                                    <label class="sd-filter-label" for="sd-category-emoji">Emoji (optional)</label>
++                                    <input id="sd-category-emoji" class="form-input" type="text" maxlength="100" placeholder="🎫">
++                                    <label class="sd-category-enabled" for="sd-category-enabled">
++                                        <input id="sd-category-enabled" type="checkbox" checked> Enabled
++                                    </label>
++                                </div>
++                                <div class="sd-roster-actions">
++                                    <button id="sd-category-save" class="btn btn-secondary" type="button">Create category</button>
++                                    <button id="sd-category-cancel" class="btn btn-secondary" type="button" hidden>Cancel</button>
++                                </div>
++                            </div>
++                            <div id="sd-category-status" class="sd-muted" role="status" aria-live="polite"></div>
++                            <ul id="sd-category-list" class="sd-category-list" aria-label="Categories"></ul>
++                        </details>
+                     </section>
+ 
+                     <section class="card sd-roster-card" aria-labelledby="sd-roster-title">
+diff --git a/tmp/m3state.BdrN/dashboard/static/js/shop-designer.js b/dashboard/static/js/shop-designer.js
+index 9c755bb..3f7f51a 100644
+--- a/tmp/m3state.BdrN/dashboard/static/js/shop-designer.js
++++ b/dashboard/static/js/shop-designer.js
+@@ -49,6 +49,14 @@ window.NERO = window.NERO || {};
+         init: function (root, ctx) {
+             var doc = root.ownerDocument || document;
+             var categorySelect = root.querySelector('#sd-category');
++            // M4: compact category management inside the Product Catalog area.
++            var categoryNameInput = root.querySelector('#sd-category-name');
++            var categoryEmojiInput = root.querySelector('#sd-category-emoji');
++            var categoryEnabledInput = root.querySelector('#sd-category-enabled');
++            var categorySaveButton = root.querySelector('#sd-category-save');
++            var categoryCancelButton = root.querySelector('#sd-category-cancel');
++            var categoryStatusEl = root.querySelector('#sd-category-status');
++            var categoryList = root.querySelector('#sd-category-list');
+             var available = root.querySelector('#sd-available');
+             var rosterList = root.querySelector('#sd-roster');
+             var rosterEmpty = root.querySelector('#sd-roster-empty');
+@@ -117,6 +125,9 @@ window.NERO = window.NERO || {};
+             var catalogProducts = [];
+             var categories = [];
+             var categoryFilter = '';
++            // M4: edit mode (null = create) + per-target stale-response guards.
++            var editingCategoryId = null;
++            var categoryMutationSeq = Object.create(null);
+             var destroyed = false;
+             var editorStore = null;
+             var rail = null;
+@@ -871,6 +882,194 @@ window.NERO = window.NERO || {};
+                 categoryFilter = exists ? prior : ''; categorySelect.value = categoryFilter;
+             }
+ 
++            // ── M4: category management (existing API only; compact UI) ──
++            function beginCategoryMutation(key) {
++                var seq = (categoryMutationSeq[key] || 0) + 1;
++                categoryMutationSeq[key] = seq;
++                return seq;
++            }
++            function isCurrentCategoryMutation(key, seq) {
++                return categoryMutationSeq[key] === seq;
++            }
++            function setCategoryStatus(message, isError) {
++                if (!categoryStatusEl) return;
++                categoryStatusEl.textContent = message || '';
++                categoryStatusEl.className = isError ? 'sd-status sd-error' : 'sd-muted';
++            }
++            function categoryFormValues() {
++                return {
++                    name: String(categoryNameInput && categoryNameInput.value || '').trim(),
++                    emoji: String(categoryEmojiInput && categoryEmojiInput.value || '').trim(),
++                    enabled: categoryEnabledInput && categoryEnabledInput.checked ? 1 : 0,
++                };
++            }
++            function fillCategoryForm(category) {
++                if (categoryNameInput) categoryNameInput.value = category ? (category.name || '') : '';
++                if (categoryEmojiInput) categoryEmojiInput.value = category ? (category.emoji || '') : '';
++                if (categoryEnabledInput) categoryEnabledInput.checked = !category || String(category.enabled) !== '0';
++            }
++            function resetCategoryForm() {
++                editingCategoryId = null;
++                fillCategoryForm(null);
++                if (categorySaveButton) categorySaveButton.textContent = 'Create category';
++                if (categoryCancelButton) categoryCancelButton.hidden = true;
++                renderCategoryManager();
++            }
++            function renderCategoryManager() {
++                if (!categoryList) return;
++                clear(categoryList);
++                if (!categories.length) {
++                    categoryList.appendChild(make(doc, 'li', 'sd-empty', 'No categories yet.'));
++                    return;
++                }
++                categories.forEach(function (category) {
++                    var item = make(doc, 'li', 'sd-category-item');
++                    item.setAttribute('data-category-id', category.id);
++                    item.appendChild(make(doc, 'span', 'sd-category-name', categoryName(category)));
++                    item.appendChild(make(doc, 'span', 'sd-category-count', String(category.product_count || 0) + ' product(s)'));
++                    if (editingCategoryId !== null && String(editingCategoryId) === String(category.id)) {
++                        item.appendChild(make(doc, 'span', 'sd-category-editing', 'editing'));
++                    }
++                    var rowActions = make(doc, 'div', 'sd-category-actions');
++                    var edit = make(doc, 'button', 'btn btn-secondary', 'Edit');
++                    edit.type = 'button'; edit.setAttribute('data-category-edit', category.id);
++                    if (editingCategoryId !== null && String(editingCategoryId) === String(category.id)) edit.disabled = true;
++                    var remove = make(doc, 'button', 'btn btn-secondary', 'Delete');
++                    remove.type = 'button'; remove.setAttribute('data-category-delete', category.id);
++                    rowActions.appendChild(edit); rowActions.appendChild(remove);
++                    item.appendChild(rowActions);
++                    categoryList.appendChild(item);
++                });
++            }
++            function saveCategory() {
++                if (!categoryNameInput) return;
++                var values = categoryFormValues();
++                if (!values.name) {
++                    setCategoryStatus('Category name must be a non-empty string.', true);
++                    return;
++                }
++                var editing = editingCategoryId !== null;
++                var key = editing ? 'cat:' + editingCategoryId : 'cat:new';
++                var seq = beginCategoryMutation(key);
++                var body = { name: values.name, emoji: values.emoji, enabled: values.enabled };
++                if (editing) body.id = editingCategoryId;
++                if (categorySaveButton) categorySaveButton.disabled = true;
++                setCategoryStatus(editing ? 'Saving category…' : 'Creating category…', false);
++                requestJSON(CATEGORIES_URL, {
++                    method: 'POST',
++                    headers: { 'Content-Type': 'application/json' },
++                    body: JSON.stringify(body),
++                }).then(function (data) {
++                    if (destroyed || ctx.isDestroyed() || !isCurrentCategoryMutation(key, seq)) return;
++                    var category = data && data.category;
++                    if (!data || !data.success || !category) {
++                        throw new Error((data && (data.error || data.message)) || 'Category could not be saved.');
++                    }
++                    if (editing) {
++                        for (var i = 0; i < categories.length; i += 1) {
++                            if (String(categories[i].id) === String(category.id)) {
++                                category.product_count = categories[i].product_count;
++                                categories[i] = category;
++                                break;
++                            }
++                        }
++                        setCategoryStatus('Category updated.', false);
++                    } else {
++                        category.product_count = 0;
++                        categories.push(category);
++                        setCategoryStatus('Category created.', false);
++                    }
++                    resetCategoryForm();
++                    renderCategoryFilter(); renderCategoryManager(); renderAvailable();
++                }).catch(function (error) {
++                    if (destroyed || ctx.isDestroyed() || !isCurrentCategoryMutation(key, seq)) return;
++                    setCategoryStatus((error && error.message) || 'Request failed. Nothing was changed.', true);
++                }).then(function () {
++                    if (isCurrentCategoryMutation(key, seq) && categorySaveButton) categorySaveButton.disabled = false;
++                });
++            }
++            function deleteCategory(id) {
++                var category = categoryById(id);
++                if (!category) return;
++                var proceed = window.confirm(
++                    'Delete the category "' + categoryName(category) + '"?\n\n' +
++                    'Products assigned to it will become "No category" (unassigned). ' +
++                    'Nothing else about those products changes. This cannot be undone.');
++                if (!proceed) return;
++                var key = 'cat:' + id;
++                var seq = beginCategoryMutation(key);
++                setCategoryStatus('Deleting category…', false);
++                requestJSON(CATEGORIES_URL + '/' + encodeURIComponent(id), {
++                    method: 'DELETE',
++                    headers: { 'Content-Type': 'application/json' },
++                }).then(function (data) {
++                    if (destroyed || ctx.isDestroyed() || !isCurrentCategoryMutation(key, seq)) return;
++                    if (!data || !data.success) {
++                        throw new Error((data && (data.error || data.message)) || 'Category could not be deleted.');
++                    }
++                    categories = categories.filter(function (entry) { return String(entry.id) !== String(id); });
++                    // The server NULLs the links; mirror that locally at once.
++                    catalogProducts.forEach(function (product) {
++                        if (product.category_id !== null && product.category_id !== undefined &&
++                                String(product.category_id) === String(id)) product.category_id = null;
++                    });
++                    if (editingCategoryId !== null && String(editingCategoryId) === String(id)) {
++                        editingCategoryId = null;
++                        fillCategoryForm(null);
++                        if (categorySaveButton) categorySaveButton.textContent = 'Create category';
++                        if (categoryCancelButton) categoryCancelButton.hidden = true;
++                    }
++                    setCategoryStatus('Category deleted. Its products are now "No category".', false);
++                    renderCategoryFilter(); renderCategoryManager(); renderAvailable();
++                }).catch(function (error) {
++                    if (destroyed || ctx.isDestroyed() || !isCurrentCategoryMutation(key, seq)) return;
++                    setCategoryStatus((error && error.message) || 'Request failed. The category was not deleted.', true);
++                });
++            }
++            function assignProductCategory(productId, categoryId) {
++                var product = productById(productId);
++                if (!product) return;
++                var key = 'prod:' + productId;
++                var seq = beginCategoryMutation(key);
++                var previous = (product.category_id === undefined) ? null : product.category_id;
++                setCategoryStatus('Updating product category…', false);
++                requestJSON('/api/shop-publisher/products/category', {
++                    method: 'POST',
++                    headers: { 'Content-Type': 'application/json' },
++                    body: JSON.stringify({ product_id: productId, category_id: categoryId }),
++                }).then(function (data) {
++                    if (destroyed || ctx.isDestroyed() || !isCurrentCategoryMutation(key, seq)) return;
++                    if (!data || !data.success) {
++                        throw new Error((data && (data.error || data.message)) || 'Category could not be assigned.');
++                    }
++                    product.category_id = categoryId;
++                    if (previous !== null && previous !== undefined) {
++                        var oldCategory = categoryById(previous);
++                        if (oldCategory && oldCategory.product_count) oldCategory.product_count -= 1;
++                    }
++                    if (categoryId !== null) {
++                        var newCategory = categoryById(categoryId);
++                        if (newCategory) newCategory.product_count = (newCategory.product_count || 0) + 1;
++                    }
++                    setCategoryStatus('Product category updated.', false);
++                    renderCategoryFilter(); renderCategoryManager(); renderAvailable();
++                }).catch(function (error) {
++                    if (destroyed || ctx.isDestroyed() || !isCurrentCategoryMutation(key, seq)) return;
++                    setCategoryStatus((error && error.message) || 'Request failed. The category was not changed.', true);
++                    renderAvailable(); // the row's select falls back to the stored value
++                });
++            }
++            function editCategory(id) {
++                var category = categoryById(id);
++                if (!category) return;
++                editingCategoryId = id;
++                fillCategoryForm(category);
++                if (categorySaveButton) categorySaveButton.textContent = 'Save changes';
++                if (categoryCancelButton) categoryCancelButton.hidden = false;
++                renderCategoryManager();
++                setCategoryStatus('Editing "' + categoryName(category) + '".', false);
++            }
++
+             function renderAvailable() {
+                 clear(available);
+                 var visible = catalogProducts.filter(function (product) {
+@@ -888,6 +1087,20 @@ window.NERO = window.NERO || {};
+                     metadata.appendChild(make(doc, 'span', 'sd-category', category ? 'Category: ' + categoryName(category) : 'No category'));
+                     identity.appendChild(metadata); main.appendChild(identity);
+                     var actions = make(doc, 'div', 'sd-product-actions');
++                    // M4: assign/unassign this product's category in place.
++                    var productCategory = make(doc, 'select', 'form-input sd-product-category');
++                    productCategory.setAttribute('data-product-category', product.id);
++                    productCategory.setAttribute('aria-label', 'Category for ' + (product.name || ('product ' + product.id)));
++                    var noCategory = make(doc, 'option', '', 'No category'); noCategory.value = '';
++                    productCategory.appendChild(noCategory);
++                    categories.forEach(function (category) {
++                        var option = make(doc, 'option', '', categoryName(category));
++                        option.value = String(category.id);
++                        productCategory.appendChild(option);
++                    });
++                    productCategory.value = (product.category_id === null || product.category_id === undefined)
++                        ? '' : String(product.category_id);
++                    actions.appendChild(productCategory);
+                     var add = make(doc, 'button', 'btn btn-secondary', isRostered(product.id) ? 'Added' : 'Add');
+                     add.type = 'button'; add.disabled = isRostered(product.id); add.setAttribute('data-add-product', product.id);
+                     add.setAttribute('aria-label', (isRostered(product.id) ? 'Already added ' : 'Add ') + (product.name || ('product ' + product.id)));
+@@ -1777,6 +1990,37 @@ window.NERO = window.NERO || {};
+             }
+ 
+             ctx.on(categorySelect, 'change', function () { categoryFilter = categorySelect.value || ''; renderAvailable(); });
++            // M4: category management controls (create/update/delete + per-product assignment).
++            resetCategoryForm(); // deterministic create-mode defaults in every DOM
++            if (categorySaveButton) ctx.on(categorySaveButton, 'click', function () { saveCategory(); });
++            if (categoryCancelButton) ctx.on(categoryCancelButton, 'click', function () {
++                resetCategoryForm();
++                setCategoryStatus('Edit cancelled.', false);
++            });
++            if (categoryList) ctx.on(categoryList, 'click', function (event) {
++                var button = event.target;
++                if (!button || !button.getAttribute) return;
++                var editId = button.getAttribute('data-category-edit');
++                if (editId !== null && editId !== undefined && !button.disabled) {
++                    editCategory(parseInt(editId, 10));
++                    return;
++                }
++                var deleteId = button.getAttribute('data-category-delete');
++                if (deleteId !== null && deleteId !== undefined && !button.disabled) {
++                    deleteCategory(parseInt(deleteId, 10));
++                }
++            });
++            ctx.on(available, 'change', function (event) {
++                var select = event.target;
++                if (!select || !select.getAttribute || select.getAttribute('data-product-category') === null) return;
++                var productId = parseInt(select.getAttribute('data-product-category'), 10);
++                if (!isFinite(productId)) return;
++                var raw = select.value;
++                if (raw === '') { assignProductCategory(productId, null); return; }
++                var categoryId = parseInt(raw, 10);
++                if (!isFinite(categoryId)) return;
++                assignProductCategory(productId, categoryId);
++            });
+             ctx.on(available, 'click', function (event) {
+                 var button = event.target; if (!button || !button.getAttribute) return;
+                 var rawId = button.getAttribute('data-add-product');
+@@ -2325,7 +2569,7 @@ window.NERO = window.NERO || {};
+                 categories = Array.isArray(categoryData.categories) ? categoryData.categories : [];
+                 tokenCatalog = Array.isArray(catalog.tokens) ? catalog.tokens.filter(function (t) { return t && typeof t.token === 'string'; }) : [];
+                 renderTokenCatalog();
+-                renderCategoryFilter(); renderCatalog();
++                renderCategoryFilter(); renderCategoryManager(); renderCatalog();
+                 catalogLoaded = true;
+                 updateDesignControls();
+                 var rootProductCount = catalogProducts.filter(isRootProduct).length;
+@@ -2335,7 +2579,7 @@ window.NERO = window.NERO || {};
+                 setStatus('Catalog loaded. Product details are live and read-only.');
+             }).catch(function () {
+                 if (ctx.isDestroyed()) return;
+-                catalogProducts = []; categories = []; renderCategoryFilter(); renderCatalog();
++                catalogProducts = []; categories = []; renderCategoryFilter(); renderCategoryManager(); renderCatalog();
+                 tokenCatalog = []; renderTokenCatalog();
+                 catalogLoaded = true;
+                 updateDesignControls();
+diff --git a/tmp/m3state.BdrN/dashboard/static/css/shop-designer.css b/dashboard/static/css/shop-designer.css
+index e2cce96..4ee432a 100644
+--- a/tmp/m3state.BdrN/dashboard/static/css/shop-designer.css
++++ b/dashboard/static/css/shop-designer.css
+@@ -51,6 +51,20 @@
+ .sd-action-add-row, .sd-action-footer { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+ /* M3: non-forced workflow continuation affordance. */
+ .sd-workflow-continue { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 8px 0 12px; }
++/* M4: compact category management inside the Product Catalog card. */
++.sd-category-mgmt { margin-top: 12px; }
++.sd-category-mgmt summary { cursor: pointer; font-weight: 600; }
++.sd-category-form { display: grid; gap: 8px; margin-top: 8px; }
++.sd-category-form-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
++.sd-category-form-row .form-input { max-width: 220px; }
++.sd-category-enabled { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; }
++.sd-category-list { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 6px; }
++.sd-category-item { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 4px 0; }
++.sd-category-item .sd-category-count { opacity: 0.75; font-size: 12px; }
++.sd-category-item .sd-category-name { font-weight: 600; }
++.sd-category-item .sd-category-editing { font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; opacity: 0.8; }
++.sd-category-actions { display: inline-flex; gap: 6px; }
++.sd-product-category { max-width: 180px; font-size: 12px; }
+ .sd-action-add-row select { min-width: 220px; max-width: 360px; }
+ .sd-action-select-settings { display: grid; gap: 10px; }
+ .sd-action-menu-toolbar { justify-content: flex-start; }
+diff --git a/scripts/test_shop_designer_categories.js b/scripts/test_shop_designer_categories.js
+new file mode 100644
+index 0000000..a1575a0
+--- /dev/null
++++ b/scripts/test_shop_designer_categories.js
+@@ -0,0 +1,378 @@
++#!/usr/bin/env node
++'use strict';
++// M4 regression harness: Category Management inside the Product Catalog area.
++//   1. create  2. edit (load values + save + reflect)  3. delete with confirmation
++//   4. products become "No category" after deletion  5. assign / unassign products
++//   6. immediate filter + catalog updates  7. empty category list / empty catalog
++//   8. invalid input + server-side errors  9. failed requests + retry
++//  10. category filter never touches the roster  11. design + unsaved edits preserved
++//  12. stale async responses never overwrite newer UI state
++// Real designer module + real template; only HTTP is faked. Existing API contracts only.
++const fs = require('fs'), path = require('path'), vm = require('vm');
++const { createDom, parseTemplate, findById, materialize } = require('./support/dom_stub.js');
++let pass = 0, fail = 0;
++function assert(ok, label, detail) {
++    if (ok) { pass += 1; console.log('  PASS', label); }
++    else { fail += 1; console.log('  FAIL', label, detail || ''); }
++}
++const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
++const tick = () => sleep(0);
++
++const rootDir = path.join(__dirname, '..');
++const js = (...parts) => path.join(rootDir, 'dashboard', 'static', 'js', ...parts);
++const templatePath = path.join(rootDir, 'dashboard', 'templates', 'manage', 'shopdesigner.html');
++
++function product(id, name, categoryId) {
++    return {
++        id, name, type: 'custom', price: 20, price_diamonds: null, enabled: 1,
++        current_stock: null, max_stock: null, prestige_tier: null, featured: 0,
++        category_id: categoryId, option_of_id: null,
++    };
++}
++
++function bootDesigner(options) {
++    options = options || {};
++    const confirms = [];
++    let confirmResult = true;
++    const dom = createDom();
++    const pages = {};
++    const window = {
++        NERO: { definePage(name, module) { pages[name] = module; } },
++        __BOT_IDENTITY__: { name: 'Bot', avatar: null },
++        confirm: (message) => { confirms.push(String(message)); return confirmResult; },
++    };
++    const sandbox = {
++        window, document: dom.document, console, setTimeout, clearTimeout,
++        Promise, Object, Array, Math, Date, JSON, Number, String, RegExp, Error,
++        TypeError, Set, Map, Symbol, isFinite, parseInt,
++    };
++    vm.createContext(sandbox);
++    ['embed/model.js', 'embed/assets.js', 'embed/store.js', 'embed/validate.js', 'embed/discord-markdown.js', 'embed/preview.js', 'embed/views/rail.js', 'embed/views/inspector.js', 'shop-publisher.js', 'shop-designer.js']
++        .forEach(file => vm.runInContext(fs.readFileSync(js(file), 'utf8'), sandbox, { filename: path.basename(file) }));
++    const tree = parseTemplate(fs.readFileSync(templatePath, 'utf8'));
++    const root = materialize(findById(tree, 'sd-root'), dom.document);
++    root.setAttribute('data-auto-preview-ms', '600000'); // parked: not under test here
++    root.setAttribute('data-autosave-ms', '600000');
++    dom.attach(root);
++
++    // Mutable API state — the UI must reflect it without any page reload.
++    const state = {
++        products: options.products ? options.products.slice() : [
++            product(5, 'Alpha', 1),
++            product(7, 'Zulu', null),
++        ],
++        categories: options.categories ? options.categories.slice() : [
++            { id: 1, name: 'Colors', emoji: '🎨', enabled: 1, sort_order: 0, product_count: 1 },
++            { id: 2, name: 'Titles', emoji: '🏷️', enabled: 1, sort_order: 1, product_count: 0 },
++        ],
++    };
++    const getCalls = [];
++    const mutations = [];   // every POST/DELETE reaching the API layer
++    const deferred = [];    // mutation resolvers, in request order
++    const ctx = {
++        on(target, type, handler) { target.addEventListener(type, handler); },
++        fetchJSON(url) {
++            getCalls.push(url);
++            if (url === '/api/shop-publisher/designs') return Promise.resolve({ success: true, designs: [] });
++            if (url === '/api/shop-publisher/catalog') {
++                return Promise.resolve({ products: state.products, templates: [] });
++            }
++            if (url === '/api/shop-publisher/categories') {
++                return Promise.resolve({ success: true, categories: state.categories, uncategorized: 0 });
++            }
++            return Promise.reject(new Error('unexpected GET ' + url));
++        },
++        // Mutations go through the real requestJSON envelope handling.
++        fetch(url, init) {
++            const method = (init && init.method) || 'GET';
++            const body = init && init.body ? JSON.parse(init.body) : null;
++            mutations.push({ url, method, body });
++            return new Promise((resolve, reject) => {
++                deferred.push({
++                    url, method, body,
++                    ok(payload) { resolve({ ok: true, status: 200, json: () => Promise.resolve(payload) }); },
++                    fail(payload, status) { resolve({ ok: false, status: status || 400, json: () => Promise.resolve(payload) }); },
++                    reject,
++                });
++            });
++        },
++        isDestroyed() { return false; },
++    };
++    pages['shop-designer'].init(root, ctx);
++    return {
++        root, ctx, state, getCalls, mutations, deferred, confirms,
++        setConfirm(result) { confirmResult = result; },
++    };
++}
++
++async function boot(options) {
++    const a = bootDesigner(options);
++    await tick(); await tick(); await tick();
++    return a;
++}
++
++function form(a) {
++    return {
++        name: a.root.querySelector('#sd-category-name'),
++        emoji: a.root.querySelector('#sd-category-emoji'),
++        enabled: a.root.querySelector('#sd-category-enabled'),
++        save: a.root.querySelector('#sd-category-save'),
++        cancel: a.root.querySelector('#sd-category-cancel'),
++        status: a.root.querySelector('#sd-category-status'),
++        list: a.root.querySelector('#sd-category-list'),
++        filter: a.root.querySelector('#sd-category'),
++    };
++}
++
++function click(node) { node.dispatch('click'); }
++// Delegated listeners live on the list containers; dispatch there with the
++// real target (the DOM stub does not implement event bubbling).
++function clickDelegated(container, target) { container.dispatch('click', { target }); }
++function changeOn(list, select, value) {
++    select.value = value;
++    list.dispatch('change', { target: select });
++}
++
++function categoryRows(a) {
++    return a.root.querySelector('#sd-category-list').children
++        .map(n => n.getAttribute('data-category-id'))
++        .filter(id => id !== null)
++        .join(',');
++}
++
++function filterValues(a) {
++    return form(a).filter.children.map(o => o.value).join(',');
++}
++
++function productSelect(a, id) {
++    return a.root.querySelector('#sd-available').querySelectorAll('select')
++        .find(s => s.getAttribute('data-product-category') === String(id));
++}
++
++function productMeta(a, id) {
++    const row = a.root.querySelector('#sd-available').querySelectorAll('li')
++        .find(li => li.getAttribute('data-available-id') === String(id));
++    const span = row.querySelectorAll('span').find(s => (s.className || '').indexOf('sd-category') !== -1);
++    return span ? span.textContent : '';
++}
++
++function change(select, value) {
++    select.value = value;
++    select.dispatch('change', { target: select });
++}
++
++async function scenarioCreate() {
++    console.log('▶ 1 + 6. Create a category; filter and list update immediately');
++    const a = await boot();
++    const f = form(a);
++    f.name.value = 'Seasonal';
++    f.emoji.value = '❄️';
++    click(f.save);
++    assert(a.mutations.length === 1 && a.mutations[0].method === 'POST' && a.mutations[0].url === '/api/shop-publisher/categories',
++        'create sends POST to the existing categories endpoint');
++    assert(JSON.stringify(a.mutations[0].body) === JSON.stringify({ name: 'Seasonal', emoji: '❄️', enabled: 1 }),
++        'create sends exactly the supported fields (name, emoji, enabled) — no invented fields',
++        JSON.stringify(a.mutations[0].body));
++    a.deferred.shift().ok({ success: true, category: { id: 3, name: 'Seasonal', emoji: '❄️', enabled: 1, sort_order: 0 } });
++    await tick(); await tick();
++    assert(f.status.textContent === 'Category created.', 'success is reported only after the server confirms');
++    assert(categoryRows(a) === '1,2,3', 'the new category appears in the management list immediately');
++    assert(filterValues(a).includes('3') && f.filter.children.map(o => o.textContent).join('|').includes('❄️ Seasonal (0)'),
++        'the category filter gains the new category with its count');
++    assert(f.name.value === '' && f.save.textContent === 'Create category', 'the form resets to create mode');
++}
++
++async function scenarioEdit() {
++    console.log('▶ 2. Edit a category: values load, save updates, result reflects');
++    const a = await boot();
++    const f = form(a);
++    const editButton = f.list.querySelectorAll('button').find(b => b.getAttribute('data-category-edit') === '1');
++    clickDelegated(f.list, editButton);
++    assert(f.name.value === 'Colors' && f.emoji.value === '🎨' && f.enabled.checked === true,
++        'Edit loads the current values into the form');
++    assert(f.save.textContent === 'Save changes' && f.cancel.hidden === false,
++        'the form switches to edit mode with Cancel available');
++    f.name.value = 'Colorful';
++    click(f.save);
++    assert(a.mutations.length === 1 && a.mutations[0].body.id === 1 && a.mutations[0].body.name === 'Colorful',
++        'save updates through the existing create-or-update endpoint with the id');
++    a.deferred.shift().ok({ success: true, category: { id: 1, name: 'Colorful', emoji: '🎨', enabled: 1, sort_order: 0 } });
++    await tick(); await tick();
++    assert(f.status.textContent === 'Category updated.', 'update success is reported');
++    assert(f.filter.children.map(o => o.textContent).join('|').includes('🎨 Colorful'),
++        'the edited name is reflected immediately in the category filter');
++    assert(f.save.textContent === 'Create category' && f.cancel.hidden === true, 'the form returns to create mode');
++}
++
++async function scenarioDelete() {
++    console.log('▶ 3 + 4. Delete with confirmation; products become “No category”');
++    const a = await boot();
++    const f = form(a);
++    // Cancel path: nothing is sent.
++    a.setConfirm(false);
++    const deleteButton = id => f.list.querySelectorAll('button').find(b => b.getAttribute('data-category-delete') === String(id));
++    clickDelegated(f.list, deleteButton(1));
++    assert(a.confirms.length === 1 && a.confirms[0].includes('No category') && a.confirms[0].includes('Colors'),
++        'the confirmation explains that products become “No category” and names the category');
++    assert(a.mutations.length === 0, 'cancelling sends nothing');
++    // Confirm path.
++    a.setConfirm(true);
++    a.confirms.length = 0;
++    clickDelegated(f.list, deleteButton(1));
++    assert(a.mutations.length === 1 && a.mutations[0].method === 'DELETE' && a.mutations[0].url === '/api/shop-publisher/categories/1',
++        'confirming sends DELETE to the existing endpoint');
++    a.deferred.shift().ok({ success: true, unlinked_products: 1 });
++    await tick(); await tick();
++    assert(categoryRows(a) === '2', 'the category disappears from the list immediately');
++    assert(!filterValues(a).split(',').includes('1'), 'the category filter is updated (stale selection is dropped)');
++    assert(productMeta(a, 5) === 'No category', 'the affected product row shows “No category” at once');
++    assert(productSelect(a, 5).value === '', 'the product assignment control resets to “No category”');
++    assert(f.status.textContent.includes('No category'), 'the outcome is confirmed to the user');
++}
++
++async function scenarioAssign() {
++    console.log('▶ 5 + 6. Assign / unassign products; counts update immediately');
++    const a = await boot();
++    const f = form(a);
++    changeOn(a.root.querySelector('#sd-available'), productSelect(a, 7), '1');
++    assert(a.mutations.length === 1 && a.mutations[0].url === '/api/shop-publisher/products/category' &&
++        JSON.stringify(a.mutations[0].body) === JSON.stringify({ product_id: 7, category_id: 1 }),
++        'assign posts to the existing assignment endpoint with the exact body');
++    a.deferred.shift().ok({ success: true });
++    await tick(); await tick();
++    assert(productMeta(a, 7).includes('Category: 🎨'), 'the row reflects the assignment without a reload');
++    assert(f.filter.children.map(o => o.textContent).join('|').includes('🎨 Colors (2)'), 'filter counts update immediately');
++    // Unassign → category_id: null (the documented unassign contract).
++    changeOn(a.root.querySelector('#sd-available'), productSelect(a, 7), '');
++    assert(JSON.stringify(a.mutations[1].body) === JSON.stringify({ product_id: 7, category_id: null }),
++        'unassign sends category_id null');
++    a.deferred.shift().ok({ success: true });
++    await tick(); await tick();
++    assert(productMeta(a, 7) === 'No category', 'the row shows “No category” after unassign');
++    assert(f.filter.children.map(o => o.textContent).join('|').includes('🎨 Colors (1)'), 'counts fall back immediately');
++}
++
++async function scenarioFilterAndRoster() {
++    console.log('▶ 10 + 11. Category filter and category ops never touch the roster/design');
++    const a = await boot();
++    const f = form(a);
++    // Roster one product and mark an unsaved edit on the design name.
++    const add = a.root.querySelector('#sd-available').querySelectorAll('button')
++        .find(b => b.getAttribute('data-add-product') === '5');
++    click(add);
++    const designName = a.root.querySelector('#sd-design-name');
++    designName.value = 'My unsaved design';
++    const rosterBefore = a.root.querySelector('#sd-roster').children.map(n => n.getAttribute('data-roster-id')).join(',');
++    // Filter switching.
++    change(f.filter, '1');
++    change(f.filter, 'none');
++    change(f.filter, '');
++    assert(a.root.querySelector('#sd-roster').children.map(n => n.getAttribute('data-roster-id')).join(',') === rosterBefore,
++        'switching category filters never changes the product roster');
++    // A full category create cycle must leave roster + unsaved design untouched.
++    f.name.value = 'Temp';
++    click(f.save);
++    a.deferred.shift().ok({ success: true, category: { id: 9, name: 'Temp', emoji: '🎫', enabled: 1, sort_order: 0 } });
++    await tick(); await tick();
++    assert(a.root.querySelector('#sd-roster').children.map(n => n.getAttribute('data-roster-id')).join(',') === rosterBefore,
++        'creating a category preserves the current roster');
++    assert(designName.value === 'My unsaved design', 'unsaved design edits are preserved during category management');
++    assert(!a.mutations.some(m => /designs/.test(m.url)), 'category management never writes designs');
++    assert(!a.getCalls.some(u => /designs\/.+\/publish/.test(u)), 'category management never touches publications');
++}
++
++async function scenarioErrors() {
++    console.log('▶ 8 + 9. Invalid input, server errors, failed requests, retry');
++    const a = await boot();
++    const f = form(a);
++    // Client-side: empty name never reaches the API.
++    f.name.value = '   ';
++    click(f.save);
++    assert(a.mutations.length === 0 && f.status.textContent.includes('non-empty'),
++        'an empty name is refused locally with a clear message');
++    // Server-side validation error envelope.
++    f.name.value = 'x'.repeat(101);
++    click(f.save);
++    a.deferred.shift().fail({ success: false, error: 'name must be at most 100 characters.', problems: [{ code: 'invalid_name', path: 'name', message: 'name must be at most 100 characters.' }] }, 400);
++    await tick(); await tick();
++    assert(f.status.textContent.includes('at most 100 characters'), 'server validation problems are shown clearly', f.status.textContent);
++    assert(f.save.textContent === 'Create category' && f.save.disabled === false, 'no false success; the form stays usable for retry');
++    // Network failure: no false success; retry works.
++    f.name.value = 'Retry me';
++    click(f.save);
++    a.deferred.shift().reject(new Error('network down'));
++    await tick(); await tick();
++    assert(f.status.textContent.includes('network down'), 'a failed request reports the failure');
++    assert(categoryRows(a) === '1,2', 'a failed request never creates anything');
++    click(f.save);
++    a.deferred.shift().ok({ success: true, category: { id: 4, name: 'Retry me', emoji: '🎫', enabled: 1, sort_order: 0 } });
++    await tick(); await tick();
++    assert(categoryRows(a) === '1,2,4' && f.status.textContent === 'Category created.', 'retry after a failure works and reports real success');
++}
++
++async function scenarioEmptyStates() {
++    console.log('▶ 7. Empty category list and empty product catalog render safely');
++    const a = await boot({ products: [], categories: [] });
++    const f = form(a);
++    assert(f.list.children.map(n => n.textContent).join(' ').includes('No categories yet.'),
++        'an empty category list shows its empty state');
++    assert(filterValues(a) === ',none', 'the filter keeps only All + “No category” without crashing');
++    assert(a.root.querySelector('#sd-available').children.map(n => n.textContent).join(' ').includes('No root products'),
++        'an empty catalog shows its empty state');
++    f.name.value = 'First';
++    click(f.save);
++    a.deferred.shift().ok({ success: true, category: { id: 1, name: 'First', emoji: '🎫', enabled: 1, sort_order: 0 } });
++    await tick(); await tick();
++    assert(categoryRows(a) === '1', 'management works normally from the empty state');
++}
++
++async function scenarioStaleResponses() {
++    console.log('▶ 12. Stale async responses never overwrite newer UI state');
++    // (a) A superseded product assignment must not land.
++    const a = await boot();
++    const availableList = a.root.querySelector('#sd-available');
++    changeOn(availableList, productSelect(a, 7), '2');   // request 1 for product 7
++    changeOn(availableList, productSelect(a, 7), '1');   // request 2 supersedes it
++    assert(a.mutations.length === 2, 'two rapid changes produce two requests');
++    a.deferred[0].ok({ success: true }); // OLD response arrives first
++    await tick(); await tick();
++    assert(productMeta(a, 7) === 'No category', 'the stale assignment response is discarded');
++    a.deferred[1].ok({ success: true }); // the newest response applies
++    await tick(); await tick();
++    assert(productMeta(a, 7).includes('Category: 🎨'), 'the newest assignment wins');
++    // (b) A delete in flight supersedes an in-flight edit of the same category.
++    const f = form(a);
++    clickDelegated(f.list, f.list.querySelectorAll('button').find(b => b.getAttribute('data-category-edit') === '1'));
++    f.name.value = 'Renamed';
++    click(f.save);                       // save request (cat:1) in flight
++    a.setConfirm(true);
++    clickDelegated(f.list, f.list.querySelectorAll('button').find(b => b.getAttribute('data-category-delete') === '1')); // delete bumps cat:1
++    const saveReq = a.deferred.find(d => d.method === 'POST');
++    const deleteReq = a.deferred.find(d => d.method === 'DELETE');
++    saveReq.ok({ success: true, category: { id: 1, name: 'Renamed', emoji: '🎨', enabled: 1, sort_order: 0 } }); // stale
++    await tick(); await tick();
++    assert(!categoryRows(a).includes('Renamed') && f.status.textContent.indexOf('updated') === -1,
++        'the stale save response cannot overwrite the newer delete state');
++    deleteReq.ok({ success: true, unlinked_products: 0 });
++    await tick(); await tick();
++    assert(!categoryRows(a).split(',').includes('1'), 'the newest mutation (delete) is the visible truth');
++}
++
++(async function () {
++    try {
++        await scenarioCreate();
++        await scenarioEdit();
++        await scenarioDelete();
++        await scenarioAssign();
++        await scenarioFilterAndRoster();
++        await scenarioErrors();
++        await scenarioEmptyStates();
++        await scenarioStaleResponses();
++    } catch (error) {
++        fail += 1;
++        console.log('  FAIL EXCEPTION', error && error.message);
++    }
++    console.log('\n' + pass + '/' + (pass + fail) + ' checks passed.');
++    // Explicit exit: the parked autosave timer would otherwise keep node alive.
++    process.exit(fail ? 1 : 0);
++})();

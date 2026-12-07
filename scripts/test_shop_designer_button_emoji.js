@@ -20,6 +20,8 @@ function deepText(node) {
 }
 async function tick() { await new Promise(resolve => setTimeout(resolve, 0)); }
 async function settle() { for (let i = 0; i < 5; i += 1) await tick(); }
+// M2 (D5): validation is automatic only — wait past the 400ms debounce.
+async function autoCheck() { await new Promise(resolve => setTimeout(resolve, 480)); await tick(); await tick(); }
 
 const rootDir = path.join(__dirname, '..');
 const js = (...parts) => path.join(rootDir, 'dashboard', 'static', 'js', ...parts);
@@ -165,8 +167,7 @@ async function main() {
         setButtonLabel(PRODUCTS[index].id, LABELS[index]);
     }
 
-    root.querySelector('#sd-action-validate').dispatch('click');
-    await settle();
+    await autoCheck();
     const previewCall = calls.filter(call => call.url === '/api/shop-publisher/preview').slice(-1)[0];
     assert(previewCall && previewCall.body.action.kind === 'buttons' &&
         previewCall.body.action.entries.map(entry => entry.label).join('|') === LABELS.join('|'),
@@ -220,8 +221,7 @@ async function main() {
     });
     assert(restored.join('|') === LABELS.join('|'),
         'a fresh Designer load restores the exact original custom-emoji label syntax');
-    nextRoot.querySelector('#sd-action-validate').dispatch('click');
-    await settle();
+    await autoCheck();
     const restoredPreview = nextRoot.querySelector('#sd-preview-purchase');
     assert(restoredPreview.querySelectorAll('.sp-buy-button')[0].querySelectorAll('img').length === 1 &&
         restoredPreview.querySelectorAll('.sp-buy-button')[1].querySelectorAll('img').length === 1,
@@ -233,8 +233,7 @@ async function main() {
         input.getAttribute('data-action-field') === 'label');
     prestigeLabel.value = 'Prestige ' + PRESTIGE_VI;
     nextRoot.querySelector('#sd-action-entries').dispatch('input', { target: prestigeLabel });
-    nextRoot.querySelector('#sd-action-validate').dispatch('click');
-    await settle();
+    await autoCheck();
     const prestigePreviewButton = nextRoot.querySelector('#sd-preview-purchase')
         .querySelectorAll('.sp-buy-button')[0];
     const prestigePreviewEmoji = prestigePreviewButton.querySelectorAll('img')[0];

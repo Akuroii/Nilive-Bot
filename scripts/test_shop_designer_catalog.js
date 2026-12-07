@@ -86,6 +86,9 @@ async function main() {
         },
         isDestroyed: function () { return false; },
     };
+    // M2 (D5): this file tests catalog isolation, not the check pipeline —
+    // park the auto-check debounce so no preview request can race its asserts.
+    root.setAttribute('data-auto-preview-ms', '600000');
     pageModule.init(root, ctx);
     await new Promise(resolve => setTimeout(resolve, 0));
 
@@ -106,8 +109,9 @@ async function main() {
     assert(text(available).includes('Coins: 1500') && text(available).includes('Stock: 12/20') &&
         text(available).includes('Disabled') && text(available).includes('Type: role'),
         'metadata is displayed live and read-only');
-    assert(filter.children.map(option => option.value).join(',') === ',11,12,none',
-        'filter has All, each existing category, and Uncategorized');
+    assert(filter.children.map(option => option.value).join(',') === ',11,12,none' &&
+        filter.children.map(option => option.textContent).join('|').includes('No category'),
+        'filter has All, each existing category, and No category');
 
     filter.value = '11';
     filter.dispatch('change');
@@ -170,7 +174,7 @@ async function main() {
         root.querySelector('#sd-preview-status').textContent === previewStatusBefore,
         'row selection never changes the roster, dirty state, or preview status');
     const actionKindForSelection = root.querySelector('#sd-action-kind');
-    actionKindForSelection.value = 'product_select'; actionKindForSelection.dispatch('change');
+    actionKindForSelection.value = 'select_menu'; actionKindForSelection.dispatch('change');
     assert(selectedCount(available) === 0 && selectedCount(roster) === 0, 'a non-product inspector context clears the row highlight');
     actionKindForSelection.value = 'buttons'; actionKindForSelection.dispatch('change');
 
@@ -178,9 +182,10 @@ async function main() {
         call.method !== 'GET' || call.url === '/api/shop-publisher/preview' || /products\/category/.test(call.url));
     assert(forbiddenRequests.length === 0,
         'Region A makes no persistence writes, preview requests, or category mutations');
-    assert(root.querySelector('#sd-action') !== null && root.querySelector('#sd-action-validate') !== null &&
+    assert(root.querySelector('#sd-action') !== null && root.querySelector('#sd-action-validate') === null &&
+        root.querySelector('#sd-design-check-status') !== null &&
         root.querySelector('#sd-preview') !== null,
-        'Region C action controls remain separate from the existing complete-design preview renderer');
+        'Region C action controls stay automatic-only (no manual Validate) and remain separate from the complete-design preview renderer');
     assert(root.querySelector('#sd-presentation') !== null && root.querySelector('#sd-mode') !== null,
         'Region B presentation controls are separate from the Region A roster');
 

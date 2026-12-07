@@ -221,7 +221,12 @@ class DiscordREST:
 
 def _record(row):
     return {"id": int(row[0]), "guild_id": int(row[1]), "design_id": int(row[2]),
-            "channel_id": int(row[3]), "message_id": int(row[4]) if row[4] is not None else None,
+            "channel_id": int(row[3]),
+            # M3: exact decimal string for the browser. JSON numbers lose
+            # Discord Snowflakes above 2^53 in JavaScript; the frontend must
+            # match channel IDs against this string, never against Number.
+            "channel_id_text": str(int(row[3])),
+            "message_id": int(row[4]) if row[4] is not None else None,
             "status": row[5], "last_error": row[6], "created_at": row[7],
             "updated_at": row[8], "last_published_at": row[9]}
 

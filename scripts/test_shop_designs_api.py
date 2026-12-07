@@ -15,8 +15,11 @@ What this locks down
   5.  Stale product references surface the EXISTING validate_design() codes
       (unknown_product, ...) at preview time; `unknown_design` is only for the
       design id in this CRUD. No new product-reference error code exists.
-  6.  Validation at save reuses the Step 0 design contract (empty_roster,
-      invalid_product_ref, unknown_product, entry_not_in_roster, ...).
+  6.  Validation at save reuses the Step 0 design contract in DRAFT mode:
+      integrity gaps (invalid_product_ref, unknown_product,
+      entry_not_in_roster, ...) are 400 as before; completeness gaps
+      (empty_roster, min-side entry/menu counts) save as drafts and are
+      returned in `draft_problems` (REVIEW/DRAFT_SAVE_DESIGN.md).
   7.  LEVEL_OWNER + session-guild isolation (body guild_id ignored) + the
       shared blueprint CSRF enforcement on POST/DELETE.
   8.  The routes write ONLY shop_designs — no audit rows, no other table.
@@ -266,7 +269,10 @@ class ShopDesignsApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
         codes = {problem["code"] for problem in response.get_json()["problems"]}
         self.assertIn("invalid_menu_index", codes)
-        self.assertIn("action_menu_entry_count", codes)
+        # The empty-menu completeness problem is draft-tolerated (it moved to
+        # draft_problems semantics), but the structural invalid_menu_index
+        # still blocks the save — nothing is persisted either way.
+        self.assertNotIn("action_menu_entry_count", codes)
         self.assertEqual(rows("SELECT COUNT(*) FROM shop_designs"), [(0,)])
 
     def test_select_menu_counts_follow_discord_limits_not_a_design_template(self):
@@ -301,9 +307,11 @@ class ShopDesignsApiTests(unittest.TestCase):
         empty_menu = json.loads(json.dumps(one_per_menu))
         empty_menu["action"]["entries"].pop()
         response = self.post({"name": "Empty menu", "design": empty_menu})
-        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        # DRAFT SAVE contract: an unfinished menu (0 choices) persists as a
+        # draft and stays a hard blocker at Preview/Publish.
         self.assertIn("action_menu_entry_count",
-                      [problem["code"] for problem in response.get_json()["problems"]])
+                      [problem["code"] for problem in response.get_json()["draft_problems"]])
 
         six_menus = draft_for(color_ids[0], products=color_ids[:6])
         six_menus["action"] = {
@@ -316,8 +324,8 @@ class ShopDesignsApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertIn("action_menu_count",
                       [problem["code"] for problem in response.get_json()["problems"]])
-        self.assertEqual(rows("SELECT COUNT(*) FROM shop_designs"), [(2,)],
-                         "only the two valid menu designs are persisted")
+        self.assertEqual(rows("SELECT COUNT(*) FROM shop_designs"), [(3,)],
+                         "the two complete menu designs and the one draft are persisted")
 
     def test_option_select_action_round_trips_direct_options_only(self):
         root = seed_product("Health Potion", "potion", 100)
@@ -469,7 +477,7 @@ class ShopDesignsApiTests(unittest.TestCase):
         self.assertEqual([d["name"] for d in designs], ["Alpha", "Beta"])
         self.assertEqual(set(designs[0]),
                          {"id", "name", "source_template_name", "design",
-                          "created_at", "updated_at"})
+                          "created_at", "updated_at", "draft_problems"})
         self.assertEqual(designs[0]["design"]["presentation"]["content"],
                          "Buy {{product.name}}!")
 
@@ -492,7 +500,6 @@ class ShopDesignsApiTests(unittest.TestCase):
     def test_save_reuses_the_design_problem_codes(self):
         item_id = seed_product()
         cases = (
-            (draft_for(item_id, products=[]), "empty_roster"),
             (draft_for(item_id, products=["101"]), "invalid_product_ref"),
             (draft_for(item_id, products=[item_id, 999]), "unknown_product"),
             (draft_for(item_id, products=[seed_product("Other", "role", 5)],
@@ -508,6 +515,20 @@ class ShopDesignsApiTests(unittest.TestCase):
                 self.assertIn(expected, codes)
                 self.assertNotIn("unknown_design", codes,
                                  "unknown_design is only for the design id")
+
+    def test_empty_roster_saves_as_draft(self):
+        # DRAFT SAVE contract (D-A, REVIEW/DRAFT_SAVE_DESIGN.md): a
+        # presentation-first sketch without products or entries persists as a
+        # draft, visibly not publish-ready; Preview/Publish still refuse it.
+        item_id = seed_product()
+        response = self.post({"name": "Presentation first", "design": draft_for(
+            item_id, products=[], action={"kind": "buttons", "entries": []})})
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        codes = [p["code"] for p in response.get_json()["draft_problems"]]
+        self.assertIn("empty_roster", codes)
+        self.assertIn("action_entry_count", codes)
+        self.assertEqual(rows("SELECT COUNT(*) FROM shop_designs"), [(1,)],
+                         "the incomplete draft is persisted")
 
     def test_cross_guild_products_are_unknown_products(self):
         execute("INSERT INTO shop_items (guild_id, name, type, price) "

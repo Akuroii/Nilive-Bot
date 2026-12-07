@@ -233,6 +233,29 @@ def test_stale_replacement_completion_cannot_overwrite_new_state(db):
     assert current['status'] == 'attention' and current['message_id'] == row['message_id']
 
 
+def test_channel_id_text_is_exact_for_large_snowflakes(db):
+    """M3: JS Number collapses these two IDs; the API must keep them distinct.
+
+    channel_id stays the exact integer (unchanged contract) and
+    channel_id_text is generated in Python from that integer before JSON
+    serialization, so the browser can match Discord channel IDs exactly.
+    """
+    big_a, big_b = 1234567890123456789, 1234567890123456788  # 19-digit Snowflakes
+    assert float(big_a) == float(big_b)  # premise: JavaScript Number collapses them
+    row_a = pub.create_pending(10, 1, big_a)
+    row_b = pub.create_pending(10, 1, big_b)
+    pub.set_publication(10, row_a['id'], status='published', message_id=11, update_message=True)
+    pub.set_publication(10, row_b['id'], status='published', message_id=22, update_message=True)
+    rows = {r['channel_id_text']: r for r in pub.list_publications(10, 1)}
+    assert set(rows) == {'1234567890123456789', '1234567890123456788'}
+    assert rows['1234567890123456789']['channel_id_text'] == '1234567890123456789'
+    assert rows['1234567890123456788']['channel_id_text'] == '1234567890123456788'
+    assert rows['1234567890123456789']['channel_id'] == big_a  # numeric field unchanged
+    assert rows['1234567890123456788']['channel_id'] == big_b
+    single = pub.get_publication(10, row_a['id'])
+    assert single['channel_id_text'] == '1234567890123456789' and single['channel_id'] == big_a
+
+
 def test_stale_unpublish_cannot_remove_after_replacement_claim(db):
     stale = _confirmed_record(db)
     assert pub.claim_update(10, stale['id'], stale['message_id'])

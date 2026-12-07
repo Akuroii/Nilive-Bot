@@ -42,6 +42,9 @@ function selectActionProduct(root, id) {
     root.querySelector('#sd-action-add').dispatch('click');
 }
 async function tick() { await new Promise(resolve => setTimeout(resolve, 0)); }
+// M2 (D5): validation is automatic only — no manual button. Tests provide
+// timers and wait past the 400ms debounce for the scheduler to fire once.
+async function autoCheck() { await new Promise(resolve => setTimeout(resolve, 480)); await tick(); await tick(); }
 function selectPlaceholder(root, index) {
     return root.querySelector('#sd-action-menus').querySelectorAll('input').find(function (input) {
         return input.getAttribute('data-menu-index') === String(index || 0);
@@ -100,8 +103,12 @@ async function main() {
     await tick();
 
     assert(root.querySelector('#sd-action') !== null, 'Buttons action editor is mounted');
-    assert(root.querySelector('#sd-action-product') !== null && root.querySelector('#sd-action-validate') !== null, 'editor exposes roster mapping and explicit existing-pipeline validation');
-    assert(root.querySelector('#sd-action-kind') !== null && root.querySelector('#sd-action-kind').children.map(option => option.getAttribute('value')).join(',') === 'buttons,product_select,option_select', 'Buttons, Product Select, and separate Option Select kinds are exposed', root.querySelector('#sd-action-kind').children.map(option => option.getAttribute('value')).join(','));
+    assert(root.querySelector('#sd-action-product') !== null, 'editor exposes roster mapping');
+    assert(root.querySelector('#sd-action-validate') === null && root.querySelector('#sd-design-check-status') !== null
+        && root.querySelector('#sd-design-check') !== null,
+        'no manual Validate button exists; the unified Design Check panel drives automatic validation');
+    assert(root.querySelector('#sd-action-kind') !== null && root.querySelector('#sd-action-kind').children.map(option => option.getAttribute('value')).join(',') === 'buttons,select_menu', 'Buttons and the merged Select Menu kind are exposed', root.querySelector('#sd-action-kind').children.map(option => option.getAttribute('value')).join(','));
+    assert(root.querySelector('#sd-action-source') !== null && root.querySelector('#sd-action-source').children.map(option => option.getAttribute('value')).join(',') === 'products,options', 'Select Menu exposes the two per-design choice sources', root.querySelector('#sd-action-source').children.map(option => option.getAttribute('value')).join(','));
     assert(root.querySelector('#sd-action-style') === null, 'button style remains fixed green');
 
     addRosterProduct(root, 7);
@@ -130,8 +137,7 @@ async function main() {
     assert(entries.map(entry => Number(entry.getAttribute('data-action-product-id'))).join(',') === '2,7', 'action entries reorder independently of products[]');
     assert(rosterIds(root).join(',') === rosterBefore, 'reordering action entries leaves Region A products[] unchanged');
 
-    root.querySelector('#sd-action-validate').dispatch('click');
-    await tick();
+    await autoCheck();
     const validationCall = calls.find(call => call.url === '/api/shop-publisher/preview');
     assert(validationCall && validationCall.method === 'POST', 'validation calls only the existing complete-design preview endpoint');
     assert(validationCall && JSON.stringify(validationCall.body.products) === JSON.stringify([7, 2]), 'validation and preview receive the unchanged root-only Region A roster');
@@ -165,11 +171,12 @@ async function main() {
 
     // Product Select uses only explicit root choices from the existing roster.
     const kindSelect = root.querySelector('#sd-action-kind');
-    kindSelect.value = 'product_select'; kindSelect.dispatch('change');
+    const sourceSelect = root.querySelector('#sd-action-source');
+    kindSelect.value = 'select_menu'; kindSelect.dispatch('change');
+    sourceSelect.value = 'products'; sourceSelect.dispatch('change');
     assert(root.querySelector('#sd-action-product').children.map(option => option.value).join(',') === ',2', 'Product Select choices exclude option rows and remain limited to rostered roots');
     const previewCountBeforeMinimum = calls.filter(call => call.url === '/api/shop-publisher/preview').length;
-    root.querySelector('#sd-action-validate').dispatch('click');
-    await tick();
+    await autoCheck();
     const oneChoiceCall = calls.filter(call => call.url === '/api/shop-publisher/preview').slice(-1)[0];
     assert(calls.filter(call => call.url === '/api/shop-publisher/preview').length === previewCountBeforeMinimum + 1 &&
         oneChoiceCall.body.action.entries.length === 1,
@@ -186,18 +193,17 @@ async function main() {
     emoji.value = '🗡️'; productSelectEntries.dispatch('input', { target: emoji });
     const placeholder = selectPlaceholder(root, 0);
     placeholder.value = 'Pick one'; root.querySelector('#sd-action-menus').dispatch('input', { target: placeholder });
-    root.querySelector('#sd-action-validate').dispatch('click');
-    await tick();
+    await autoCheck();
     const selectCall = calls.filter(call => call.url === '/api/shop-publisher/preview').slice(-1)[0];
     assert(selectCall.body.action.kind === 'product_select' && selectCall.body.action.entries.length === 2, 'Product Select preview request carries the selected action kind and entries');
     assert(selectCall.body.action.entries.map(entry => entry.product_id).join(',') === '7,2', 'Product Select entry ordering follows action.entries');
     assert(selectCall.body.action.entries[1].label === 'Choose {{product.name}}' && selectCall.body.action.entries[1].description === 'Select the {{product.name}}' && selectCall.body.action.entries[1].emoji === '🗡️', 'label, description, and emoji are wired into the preview request');
     assert(selectCall.body.action.placeholder === 'Pick one', 'placeholder is wired into the preview request');
-    assert(root.querySelector('#sd-action-validation').textContent.includes('Product Select choice'), 'Product Select validation status uses select wording');
+    assert(root.querySelector('#sd-action-validation').textContent.includes('Select Menu choice'), 'Select Menu validation status uses select wording');
 
     // Options are selected only through the configured root's direct family;
     // they never enter products[].
-    kindSelect.value = 'option_select'; kindSelect.dispatch('change');
+    sourceSelect.value = 'options'; sourceSelect.dispatch('change');
     const rootPicker = root.querySelector('#sd-action-option-root');
     assert(rootPicker.children.map(option => option.value).join(',') === ',7,2', 'Option Select anchor choices are only roots already in products[]');
     rootPicker.value = '7'; rootPicker.dispatch('change');
@@ -206,7 +212,7 @@ async function main() {
     assert(familyCall && familyCall.method === 'GET', 'the selected roster root loads its direct family through the existing read endpoint');
     assert(root.querySelector('#sd-action-product').children.map(option => option.value).join(',') === ',8,10', 'only direct options of the selected family are offered; root, other-family option, and chained option are excluded');
     const noOptionPreviewCount = calls.filter(call => call.url === '/api/shop-publisher/preview').length;
-    root.querySelector('#sd-action-validate').dispatch('click');
+    await autoCheck();
     assert(calls.filter(call => call.url === '/api/shop-publisher/preview').length === noOptionPreviewCount &&
         root.querySelector('#sd-action-validation').textContent.includes('Menu 1: 0'),
         'Option Select requires at least one choice in each configured menu');
@@ -224,8 +230,7 @@ async function main() {
     optionEmoji.value = '📅'; optionEntries.dispatch('input', { target: optionEmoji });
     const optionPlaceholder = selectPlaceholder(root, 0);
     optionPlaceholder.value = 'Choose duration'; root.querySelector('#sd-action-menus').dispatch('input', { target: optionPlaceholder });
-    root.querySelector('#sd-action-validate').dispatch('click');
-    await tick();
+    await autoCheck();
     const optionCall = calls.filter(call => call.url === '/api/shop-publisher/preview').slice(-1)[0];
     assert(optionCall.body.action.kind === 'option_select' && optionCall.body.products.join(',') === '7,2', 'Option Select Preview uses option entries under the selected roster root without adding a root entry');
     assert(optionCall.body.action.entries.map(entry => entry.product_id).join(',') === '8,10', 'Option Select Preview preserves entry ordering');
