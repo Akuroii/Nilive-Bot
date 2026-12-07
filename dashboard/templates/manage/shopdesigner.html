@@ -58,15 +58,16 @@
                             </div>
                             <label class="sd-filter-label" for="sd-mode">Mode</label>
                             <select id="sd-mode" class="form-input">
-                                <option value="per_product">Per product</option>
-                                <option value="frame">Frame</option>
+                                <option value="per_product">Product cards (one Discord message)</option>
+                                <option value="frame">Shop banner (static)</option>
                             </select>
                         </div>
+                        <p id="sd-mode-hint" class="sd-muted">Product cards (one Discord message): product-specific embeds are repeated within one Discord message.</p>
+                        <p class="sd-muted">Structure: Message → Embeds → Fields inside an Embed. Fields are not product categories, and adding another Embed does not create another Discord message.</p>
                         <div class="sd-template-row">
                             <label class="sd-filter-label" for="sd-template">Start from template</label>
                             <select id="sd-template" class="form-input"><option value="">Blank presentation</option></select>
                         </div>
-                        <div id="sd-validation" class="sd-muted" role="status" aria-live="polite"></div>
                         <div class="sd-editor-grid">
                             <nav class="sd-embed-rail" aria-label="Embed structure">
                                 <h3>Embeds</h3>
@@ -86,10 +87,15 @@
                             <label class="sd-filter-label" for="sd-action-kind">Action kind</label>
                             <select id="sd-action-kind" class="form-input">
                                 <option value="buttons">Buttons</option>
-                                <option value="product_select">Product Select</option>
-                                <option value="option_select">Option Select</option>
+                                <option value="select_menu">Select Menu</option>
                             </select>
-                            <label id="sd-action-entry-label" class="sd-filter-label" for="sd-action-product">Rostered product</label>
+                            <label id="sd-action-source-label" class="sd-filter-label" for="sd-action-source">Choice source</label>
+                            <select id="sd-action-source" class="form-input">
+                                <option value="products">Products in this design</option>
+                                <option value="options">Options of one selected root product</option>
+                            </select>
+                            <span id="sd-action-source-hint" class="sd-muted">Applies to all Select Menus in this design.</span>
+                            <label id="sd-action-entry-label" class="sd-filter-label" for="sd-action-product">Product in this design</label>
                             <select id="sd-action-product" class="form-input"></select>
                             <button id="sd-action-add" class="btn btn-secondary" type="button">Add button</button>
                         </div>
@@ -114,10 +120,8 @@
                         </div>
                         <ol id="sd-action-entries" class="sd-action-list" aria-label="Ordered purchase action entries"></ol>
                         <div class="sd-action-footer">
-                            <button id="sd-action-validate" class="btn btn-secondary" type="button">Validate action</button>
-                            <span class="sd-muted">Uses the existing read-only Shop design pipeline; no publication. The preview beside this panel also refreshes automatically as you edit.</span>
+                            <span class="sd-muted">Uses the existing read-only Shop design pipeline; no publication. The Design Check panel refreshes automatically as you edit.</span>
                         </div>
-                        <div id="sd-action-validation" class="sd-muted" role="status" aria-live="polite">Add rostered products to configure an action.</div>
                     </section>
                 </section>
 
@@ -127,8 +131,14 @@
                             <h2 id="sd-preview-title">Live preview</h2>
                             <p class="sd-muted">Resolved by the existing Shop preview pipeline and refreshed automatically as you edit. Read-only; no purchase is executed.</p>
                         </div>
-                        <span id="sd-preview-status" class="sd-muted" role="status" aria-live="polite">Configure products and a purchase action, then validate to preview.</span>
                     </div>
+                    <section id="sd-design-check" class="sd-design-check" aria-labelledby="sd-design-check-title">
+                        <h3 id="sd-design-check-title">Design Check</h3>
+                        <p id="sd-design-check-status" class="sd-check-line" role="status" aria-live="polite" data-check-state="checking">Checking the design automatically…</p>
+                        <div id="sd-validation" class="sd-muted" role="status" aria-live="polite"></div>
+                        <div id="sd-action-validation" class="sd-muted" role="status" aria-live="polite">Add rostered products to configure an action.</div>
+                        <span id="sd-preview-status" class="sd-muted" role="status" aria-live="polite">Configure products and a purchase action to preview.</span>
+                    </section>
                     <div class="sp-preview-frame">
                         <div id="sd-preview-mount" class="sp-preview-mount eb-preview-box"></div>
                         <div id="sd-preview-purchase" class="sp-purchase" hidden></div>
@@ -163,6 +173,27 @@
                         </div>
                         <div id="sd-catalog-status" class="sd-muted" role="status" aria-live="polite">Loading live catalog…</div>
                         <ul id="sd-available" class="sd-product-list" aria-label="Available products"></ul>
+                        <details id="sd-category-mgmt" class="sd-category-mgmt">
+                            <summary>Manage categories</summary>
+                            <p class="sd-muted">Categories organize this catalog only. Assign products with the Category box on each row. Deleting a category returns its products to “No category”; nothing else about those products changes.</p>
+                            <div class="sd-category-form">
+                                <div class="sd-category-form-row">
+                                    <label class="sd-filter-label" for="sd-category-name">Category name</label>
+                                    <input id="sd-category-name" class="form-input" type="text" maxlength="100" placeholder="e.g. Colors">
+                                    <label class="sd-filter-label" for="sd-category-emoji">Emoji (optional)</label>
+                                    <input id="sd-category-emoji" class="form-input" type="text" maxlength="100" placeholder="🎫">
+                                    <label class="sd-category-enabled" for="sd-category-enabled">
+                                        <input id="sd-category-enabled" type="checkbox" checked> Enabled
+                                    </label>
+                                </div>
+                                <div class="sd-roster-actions">
+                                    <button id="sd-category-save" class="btn btn-secondary" type="button">Create category</button>
+                                    <button id="sd-category-cancel" class="btn btn-secondary" type="button" hidden>Cancel</button>
+                                </div>
+                            </div>
+                            <div id="sd-category-status" class="sd-muted" role="status" aria-live="polite"></div>
+                            <ul id="sd-category-list" class="sd-category-list" aria-label="Categories"></ul>
+                        </details>
                     </section>
 
                     <section class="card sd-roster-card" aria-labelledby="sd-roster-title">
@@ -173,6 +204,10 @@
                         <p class="sd-muted">Products appear in this order in the draft. Reordering changes only the in-memory roster.</p>
                         <ol id="sd-roster" class="sd-roster-list" aria-label="Ordered root product IDs"></ol>
                         <div id="sd-roster-empty" class="sd-empty">Add products from the live catalog to begin.</div>
+                        <div class="sd-workflow-continue">
+                            <button id="sd-continue-presentation" class="btn btn-secondary" type="button" hidden>Continue to Presentation →</button>
+                            <span class="sd-muted">Workflow: Products → Presentation → Purchase Action → Preview → Publish. Move freely between the steps at any time; your draft is kept.</span>
+                        </div>
                         <div class="sd-preview-detail" aria-labelledby="sd-emoji-title">
                             <h3 id="sd-emoji-title">Product image emoji</h3>
                             <p class="sd-muted">Preparation is explicit and owner-only. Preview and publication never create or delete emojis. Each server can account for up to 100 active or recovering assets; those old assets still count even after their aliases move. If an acknowledged retry finds changed source bytes, the alias moves to the newly prepared asset and the old uncertain attempt remains for reconciliation.</p>
@@ -192,8 +227,9 @@
                 </div>
             </details>
 
-            <section class="card sd-publications sd-publish-bar" aria-labelledby="sd-publications-title">
+            <section id="sd-publications" class="card sd-publications sd-publish-bar" aria-labelledby="sd-publications-title">
                 <h3 id="sd-publications-title">Publish</h3>
+                <p class="sd-muted">Each publication sends ONE Discord message containing this design's content, embeds, and components — multiple embeds always live inside that same message. Publishing again creates ANOTHER SEPARATE Discord message; it never edits or merges with a previous message.</p>
                 <div class="sd-publish-row">
                     <label class="sd-filter-label" for="sd-publish-channel-picker">Discord channel</label>
                     <select id="sd-publish-channel-picker" class="form-input sd-publish-channel-picker">

@@ -25,6 +25,9 @@
         // as a page-wide flag that could warn for another Design.
         var uncertainPublishContexts = Object.create(null);
         var pendingChannels = Object.create(null);
+        // M3: loaded publication rows of the current design's list, kept for the
+        // duplicate-published-channel confirmation evaluated at publish time.
+        var loadedPublications = [];
         var publicationListDesign = null;
         var publicationListState = 'idle';
         button.disabled = true;
@@ -100,7 +103,7 @@
                     : 'Pick a channel from the list (or type its 17–20 digit ID).',
             });
             var uncertain = !!uncertainPublishContexts[publishContextKey(select.value, channelValue())] ||
-                !!pendingChannels[channelValue()] || !!pendingChannels[String(Number(channelValue()))];
+                pendingChannelLocked(channelValue());
             items.push({
                 state: uncertain ? 'warn' : 'ok',
                 ok: !uncertain,
@@ -201,6 +204,35 @@
         function publishContextKey(designId, channelId) {
             return String(designId) + ':' + String(channelId);
         }
+        // M3: exact channel identity. Discord Snowflakes exceed 2^53, so a JSON
+        // number arrives already rounded in the browser; only channel_id_text
+        // (an exact decimal string produced in Python before serialization) may
+        // be used for channel matching. Channel IDs are NEVER compared as
+        // JavaScript Numbers anywhere in this module.
+        function publicationChannelKey(pubRow) {
+            if (!pubRow) return '';
+            if (pubRow.channel_id_text !== undefined && pubRow.channel_id_text !== null) {
+                return String(pubRow.channel_id_text);
+            }
+            return String(Number(pubRow.channel_id)); // legacy row: rounded numeric key (previous behavior)
+        }
+        // The duplicate-published confirmation may only trigger on an EXACT
+        // channel match (channel_id_text). A legacy row without the exact text
+        // can never prove exactness in the browser, so it never triggers the
+        // extra confirmation (the pending/uncertain safety guards still run).
+        function publicationChannelExactMatch(pubRow, channelRaw) {
+            if (!pubRow || !channelRaw) return false;
+            var text = pubRow.channel_id_text;
+            return text !== undefined && text !== null && String(text).trim() !== '' &&
+                String(text).trim() === String(channelRaw);
+        }
+        // Pending/uncertain SAFETY lock: exact key first; legacy rows are keyed
+        // by the rounded numeric form, so also probe that form of the input —
+        // identical to the pre-M3 behavior, never weaker.
+        function pendingChannelLocked(channelRaw) {
+            if (!channelRaw) return false;
+            return !!pendingChannels[channelRaw] || !!pendingChannels[String(Number(channelRaw))];
+        }
         function isCurrentContext(designId, generation) {
             return select.value === designId && publicationListDesign === designId &&
                 generation === listGeneration;
@@ -229,6 +261,7 @@
             var generation = ++listGeneration;
             list.textContent = '';
             pendingChannels = Object.create(null);
+            loadedPublications = [];
             publicationListDesign = designId || null;
             publicationListState = designId ? 'loading' : 'idle';
             syncPublishButton();
@@ -241,10 +274,11 @@
                 publicationListState = 'loaded';
                 syncPublishButton();
                 list.textContent = '';
+                loadedPublications = (data.publications || []).slice();
                 (data.publications || []).forEach(function (p) {
-                    if (p.status === 'pending') pendingChannels[String(p.channel_id)] = true;
+                    if (p.status === 'pending') pendingChannels[publicationChannelKey(p)] = true;
                     var li = document.createElement('li');
-                    li.textContent = 'Channel ' + p.channel_id + ' · ' + p.status + (p.message_id ? ' · message ' + p.message_id : '');
+                    li.textContent = 'Channel ' + publicationChannelKey(p) + ' · ' + p.status + (p.message_id ? ' · message ' + p.message_id : '');
                     var hasMessageId = p.message_id !== null && p.message_id !== undefined && String(p.message_id).trim() !== '';
                     // A definitively failed send never created a Discord message, so only
                     // this exact state may be cleared; `pending` (uncertain) stays locked.
@@ -401,11 +435,30 @@
             if (!designId || !/^\d{17,20}$/.test(channelRaw)) { status.textContent = 'Select a saved Design and enter a valid channel ID.'; return; }
             var requestGeneration = listGeneration;
             var contextKey = publishContextKey(designId, channelRaw);
-            // The list API serializes channel_id as a JSON number, which JS
-            // rounds past 2^53, so match the exact string and that rounded
-            // numeric form: the pending-duplication guard must still fire.
-            var pendingKey = pendingChannels[channelRaw] ? channelRaw : String(Number(channelRaw));
-            if ((uncertainPublishContexts[contextKey] || pendingChannels[pendingKey]) &&
+            // M3: duplicate-published confirmation — fires ONLY when this exact
+            // saved design already has a SUCCESSFUL publication in this exact
+            // channel (string-exact Snowflake match via channel_id_text). It is
+            // purely publication-row based: multiple embeds inside one
+            // publication never trigger it.
+            var duplicatePublished = null;
+            for (var pubIndex = 0; pubIndex < loadedPublications.length; pubIndex += 1) {
+                var pubRow = loadedPublications[pubIndex];
+                if (pubRow && pubRow.status === 'published' &&
+                        String(pubRow.design_id) === String(designId) &&
+                        publicationChannelExactMatch(pubRow, channelRaw)) {
+                    duplicatePublished = pubRow;
+                    break;
+                }
+            }
+            if (duplicatePublished && !window.confirm(
+                'This design already has a PUBLISHED message in this exact channel' +
+                (duplicatePublished.message_id ? ' (message ' + duplicatePublished.message_id + ')' : '') + '.\n\n' +
+                'Publishing again creates ANOTHER SEPARATE Discord message in that channel. ' +
+                'It does NOT edit, replace, or merge with the existing message — multiple embeds stay inside ONE message; only publishing again creates a new one.\n\n' +
+                'Create another separate Discord message anyway?')) return;
+            // Snowflake safety: channel IDs exceed 2^53, so ALL matching uses
+            // exact decimal strings (channel_id_text) — never JavaScript Number.
+            if ((uncertainPublishContexts[contextKey] || pendingChannelLocked(channelRaw)) &&
                     !window.confirm('A Publication for this Design and channel is pending or has an uncertain outcome. Sending again can create another message. Deliberately create a separate Publication anyway?')) return;
             publishInFlight = true;
             syncPublishButton();

@@ -20,6 +20,8 @@ function deepText(node) {
 }
 async function tick() { await new Promise(resolve => setTimeout(resolve, 0)); }
 async function settle() { for (let i = 0; i < 5; i += 1) await tick(); }
+// M2 (D5): validation is automatic only — wait past the 400ms debounce.
+async function autoCheck() { await new Promise(resolve => setTimeout(resolve, 480)); await tick(); await tick(); }
 
 const rootDir = path.join(__dirname, '..');
 const js = (...parts) => path.join(rootDir, 'dashboard', 'static', 'js', ...parts);
@@ -229,7 +231,7 @@ async function main() {
         'menu editing starts from the saved root roster and does not synthesize product data');
 
     const kindSelect = root.querySelector('#sd-action-kind');
-    kindSelect.value = 'product_select';
+    kindSelect.value = 'select_menu';
     kindSelect.dispatch('change');
     const addMenu = root.querySelector('#sd-action-add-menu');
     assert(!addMenu.hidden && addMenu.textContent === 'Add Select Menu',
@@ -263,8 +265,7 @@ async function main() {
         menuInput(2).value === 'Secondary colors' && menuCounts().join(',') === '6,7,7',
         'menus can be reordered without losing placeholders, assignments, or choices');
 
-    root.querySelector('#sd-action-validate').dispatch('click');
-    await settle();
+    await autoCheck();
     const previewCall = calls.filter(call => call.url === '/api/shop-publisher/preview').slice(-1)[0];
     assert(previewCall && previewCall.body.action.menus.length === 3 &&
         previewCall.body.action.menus.map(menu => menu.placeholder).join('|') ===
@@ -373,8 +374,7 @@ async function main() {
         menuCounts().join(',') === '25,25,25,25,25' &&
         root.querySelector('#sd-action-add').disabled,
         'the Designer supports five independently full menus (125 choices total) and rejects a 26th choice per menu');
-    root.querySelector('#sd-action-validate').dispatch('click');
-    await settle();
+    await autoCheck();
     const fullPreviewCall = calls.filter(call => call.url === '/api/shop-publisher/preview').slice(-1)[0];
     assert(fullPreviewCall && fullPreviewCall.body.action.menus.length === 5 &&
         fullPreviewCall.body.action.entries.length === 125 &&

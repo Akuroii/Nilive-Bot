@@ -49,6 +49,22 @@
 .sd-action { display: grid; gap: 12px; }
 .sd-action h2 { margin: 0; font-size: 17px; }
 .sd-action-add-row, .sd-action-footer { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+/* M3: non-forced workflow continuation affordance. */
+.sd-workflow-continue { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 8px 0 12px; }
+/* M4: compact category management inside the Product Catalog card. */
+.sd-category-mgmt { margin-top: 12px; }
+.sd-category-mgmt summary { cursor: pointer; font-weight: 600; }
+.sd-category-form { display: grid; gap: 8px; margin-top: 8px; }
+.sd-category-form-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.sd-category-form-row .form-input { max-width: 220px; }
+.sd-category-enabled { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; }
+.sd-category-list { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 6px; }
+.sd-category-item { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 4px 0; }
+.sd-category-item .sd-category-count { opacity: 0.75; font-size: 12px; }
+.sd-category-item .sd-category-name { font-weight: 600; }
+.sd-category-item .sd-category-editing { font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; opacity: 0.8; }
+.sd-category-actions { display: inline-flex; gap: 6px; }
+.sd-product-category { max-width: 180px; font-size: 12px; }
 .sd-action-add-row select { min-width: 220px; max-width: 360px; }
 .sd-action-select-settings { display: grid; gap: 10px; }
 .sd-action-menu-toolbar { justify-content: flex-start; }
@@ -76,6 +92,15 @@
 .sd-preview-details { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 14px; }
 .sd-preview-detail { min-width: 0; border: 1px solid var(--border); border-radius: 8px; padding: 12px; background: var(--bg2); }
 .sd-preview-detail h3 { margin-bottom: 10px; }
+/* M2 (D5): unified Design Check panel — one place for check state. */
+.sd-design-check { border: 1px solid var(--border); border-radius: 8px; padding: 12px; background: var(--bg2); margin-bottom: 12px; }
+.sd-design-check h3 { font-size: 11px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--text2); margin-bottom: 8px; }
+.sd-check-line { margin: 0 0 6px; font-size: 13px; font-weight: 600; min-height: 20px; }
+.sd-check-line.sd-check-checking { color: var(--text2); }
+.sd-check-line.sd-check-valid { color: var(--success, #3fb950); }
+.sd-check-line.sd-check-warnings { color: var(--warning, #d29922); }
+.sd-check-line.sd-check-problems { color: var(--danger, #f85149); }
+.sd-check-line.sd-check-error { color: var(--danger, #f85149); }
 .sd-presentation { display: grid; gap: 14px; min-width: 0; }
 .sd-presentation h2 { margin: 0; font-size: 16px; }
 .sd-template-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }

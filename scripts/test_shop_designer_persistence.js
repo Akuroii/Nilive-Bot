@@ -142,6 +142,9 @@ async function setup(options) {
         },
         isDestroyed() { return false; },
     };
+    // M2 (D5): persistence flows only — park the auto-check debounce; the
+    // check pipeline itself is covered by live_ux/actions/preview suites.
+    root.setAttribute('data-auto-preview-ms', '600000');
     page.init(root, ctx);
     const initialDesignStatus = root.querySelector('#sd-design-status').textContent;
     return { dom, window, root, page, sandbox, calls, records, ctx, initialDesignStatus,
@@ -177,9 +180,16 @@ function setActionField(app, entryIndex, field, value) {
     entries.dispatch('input', { target: input });
 }
 function switchAction(app, kind) {
+    // M1: the UI exposes Buttons | Select Menu plus a per-design choice source;
+    // the persisted kind strings (product_select/option_select) are unchanged.
     const select = app.root.querySelector('#sd-action-kind');
-    select.value = kind;
+    const source = app.root.querySelector('#sd-action-source');
+    select.value = kind === 'buttons' ? 'buttons' : 'select_menu';
     select.dispatch('change');
+    if (kind !== 'buttons') {
+        source.value = kind === 'option_select' ? 'options' : 'products';
+        source.dispatch('change');
+    }
 }
 async function save(app) { clickButton(app, '#sd-design-save'); await tick(); await tick(); }
 // Response.json() reads its body asynchronously; settle past several macrotasks.
@@ -428,6 +438,7 @@ async function main() {
         ],
     }), 'Product Select full-overwrite persists placeholder and ordered entry presentation fields');
     assert(app.root.querySelector('#sd-dirty').hidden === true, 'successful full overwrite returns to clean state');
+    assert(app.root.querySelector('#sd-action-kind').value === 'select_menu' && app.root.querySelector('#sd-action-source').value === 'products', 'UI maps the stored product_select kind to Select Menu + Products in this design');
 
     // Option Select saves only direct option IDs; root context is restored from
     // shop_items.option_of_id in catalog data and is never inferred by name.
@@ -445,6 +456,7 @@ async function main() {
     await save(app);
     const optionCall = lastCall(app, 'POST', '/api/shop-publisher/designs');
     assert(equal(optionCall.body.design.products, [7, 2]) && optionCall.body.design.action.kind === 'option_select', 'Option Select keeps root products separate from its action choices');
+    assert(app.root.querySelector('#sd-action-kind').value === 'select_menu' && app.root.querySelector('#sd-action-source').value === 'options', 'UI maps the stored option_select kind to Select Menu + Options of one root');
     assert(equal(optionCall.body.design.action.entries.map(entry => entry.product_id), [8, 10]), 'Option Select persists only the ordered direct-option IDs');
     assert(optionCall.body.design.action.placeholder === 'Choose a term' && optionCall.body.design.action.entries[0].description === 'Short term', 'Option Select preserves its placeholder, descriptions, labels, and emoji');
     app.root.querySelector('#sd-design-load').click();

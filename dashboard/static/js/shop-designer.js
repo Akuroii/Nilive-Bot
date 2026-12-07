@@ -49,10 +49,19 @@ window.NERO = window.NERO || {};
         init: function (root, ctx) {
             var doc = root.ownerDocument || document;
             var categorySelect = root.querySelector('#sd-category');
+            // M4: compact category management inside the Product Catalog area.
+            var categoryNameInput = root.querySelector('#sd-category-name');
+            var categoryEmojiInput = root.querySelector('#sd-category-emoji');
+            var categoryEnabledInput = root.querySelector('#sd-category-enabled');
+            var categorySaveButton = root.querySelector('#sd-category-save');
+            var categoryCancelButton = root.querySelector('#sd-category-cancel');
+            var categoryStatusEl = root.querySelector('#sd-category-status');
+            var categoryList = root.querySelector('#sd-category-list');
             var available = root.querySelector('#sd-available');
             var rosterList = root.querySelector('#sd-roster');
             var rosterEmpty = root.querySelector('#sd-roster-empty');
             var rosterCount = root.querySelector('#sd-roster-count');
+            var continuePresentation = root.querySelector('#sd-continue-presentation');
             var emojiPrepareSelected = root.querySelector('#sd-emoji-prepare-selected');
             var emojiPrepareAll = root.querySelector('#sd-emoji-prepare-all');
             var emojiReconcile = root.querySelector('#sd-emoji-reconcile');
@@ -67,6 +76,11 @@ window.NERO = window.NERO || {};
             var inspectorMount = root.querySelector('#sd-embed-inspector');
             var validationLine = root.querySelector('#sd-validation');
             var actionKindSelect = root.querySelector('#sd-action-kind');
+            var actionSourceSelect = root.querySelector('#sd-action-source');
+            var actionSourceLabel = root.querySelector('#sd-action-source-label');
+            var actionSourceHint = root.querySelector('#sd-action-source-hint');
+            var modeHint = root.querySelector('#sd-mode-hint');
+            var designCheckStatus = root.querySelector('#sd-design-check-status');
             var actionProductSelect = root.querySelector('#sd-action-product');
             var actionEntryLabel = root.querySelector('#sd-action-entry-label');
             var actionAddButton = root.querySelector('#sd-action-add');
@@ -111,6 +125,9 @@ window.NERO = window.NERO || {};
             var catalogProducts = [];
             var categories = [];
             var categoryFilter = '';
+            // M4: edit mode (null = create) + per-target stale-response guards.
+            var editingCategoryId = null;
+            var categoryMutationSeq = Object.create(null);
             var destroyed = false;
             var editorStore = null;
             var rail = null;
@@ -163,6 +180,7 @@ window.NERO = window.NERO || {};
 
             try { limits = JSON.parse(root.getAttribute('data-limits') || '{}'); } catch (_e) { limits = {}; }
             if (modeSelect && !modeSelect.value) modeSelect.value = 'per_product';
+            updateModeHint();
 
             var model = NERO.embed && NERO.embed.model;
             var storeModule = NERO.embed && NERO.embed.store;
@@ -186,6 +204,23 @@ window.NERO = window.NERO || {};
                 if (!designStatus) return;
                 designStatus.textContent = message || '';
                 designStatus.className = isError ? 'sd-design-status sd-error' : 'sd-design-status';
+            }
+
+            // M2 (D5): the unified Design Check panel state. Five states only —
+            // checking / valid / warnings / problems / error — surfaced in ONE
+            // place; the detail lines below it carry the specific diagnostics.
+            var DESIGN_CHECK_TEXT = {
+                checking: 'Checking the design automatically…',
+                valid: 'Design is valid.',
+                warnings: 'Design is valid — preview warnings need review.',
+                problems: 'Problems block preview or publish.',
+                error: 'Request failed or the connection is unavailable.',
+            };
+            function setDesignCheck(state) {
+                if (!designCheckStatus) return;
+                designCheckStatus.textContent = DESIGN_CHECK_TEXT[state] || '';
+                designCheckStatus.className = 'sd-check-line sd-check-' + state;
+                designCheckStatus.setAttribute('data-check-state', state);
             }
 
             function cloneJson(value) {
@@ -269,9 +304,10 @@ window.NERO = window.NERO || {};
             }
 
             // ── Phase A (Message First): live preview + auto-save ────────────
-            // Debounced timers drive both features. Where no timer API exists
-            // (some minimal embedders/tests), both degrade to the previous
-            // manual-only behavior instead of breaking the editor.
+            // Debounced timers drive both features. There is NO manual
+            // Validate/Refresh fallback anywhere: environments without a timer
+            // API cannot auto-check (test harnesses must provide timers or
+            // exercise the scheduler directly); browsers always have timers.
             var hasTimers = typeof setTimeout === 'function' && typeof clearTimeout === 'function';
             function setAutosaveStatus(text, kind) {
                 if (!autosaveStatus) return;
@@ -466,7 +502,7 @@ window.NERO = window.NERO || {};
                 renderEmojiResults(results);
                 if (changed) {
                     renderCatalog();
-                    invalidatePreview('Prepared emoji data changed. Validate action to refresh the read-only preview.');
+                    invalidatePreview('Prepared emoji data changed — refreshing the preview automatically.');
                 }
             }
 
@@ -655,7 +691,8 @@ window.NERO = window.NERO || {};
             function invalidatePreview(message) {
                 actionValidationSequence += 1;
                 clearPreviewOutput();
-                if (previewStatus) previewStatus.textContent = message || 'Draft changed. Validate action to refresh the complete-design preview.';
+                setDesignCheck('checking');
+                if (previewStatus) previewStatus.textContent = message || 'Draft changed — rechecking the design automatically.';
                 if (!suppressDirty) {
                     editRevision += 1;
                     refreshDirtyState();
@@ -810,7 +847,7 @@ window.NERO = window.NERO || {};
                 var entry = draft.action.entries[index];
                 if (!entry) return;
                 selectedInspectorContext = { type: 'action', index: index, id: entry.product_id };
-                var lines = ['Action kind: ' + draft.action.kind, 'Product ID: ' + entry.product_id];
+                var lines = ['Action kind: ' + actionKindDisplay(draft.action.kind), 'Product ID: ' + entry.product_id];
                 if (draft.action.kind === 'option_select') lines.push('Root product ID: ' + (optionRootId == null ? 'not selected' : optionRootId));
                 if (hasMenuLayout()) lines.push('Select Menu: ' + (actionMenuIndex(entry) + 1));
                 lines.push('Entry position: ' + (index + 1));
@@ -840,9 +877,197 @@ window.NERO = window.NERO || {};
                     var key = String(category.id); var option = make(doc, 'option', '', categoryName(category) + ' (' + (counts[key] || 0) + ')');
                     option.value = key; categorySelect.appendChild(option);
                 });
-                var none = make(doc, 'option', '', 'Uncategorized (' + uncategorized + ')'); none.value = 'none'; categorySelect.appendChild(none);
+                var none = make(doc, 'option', '', 'No category (' + uncategorized + ')'); none.value = 'none'; categorySelect.appendChild(none);
                 var exists = prior === '' || prior === 'none' || categories.some(function (category) { return String(category.id) === prior; });
                 categoryFilter = exists ? prior : ''; categorySelect.value = categoryFilter;
+            }
+
+            // ── M4: category management (existing API only; compact UI) ──
+            function beginCategoryMutation(key) {
+                var seq = (categoryMutationSeq[key] || 0) + 1;
+                categoryMutationSeq[key] = seq;
+                return seq;
+            }
+            function isCurrentCategoryMutation(key, seq) {
+                return categoryMutationSeq[key] === seq;
+            }
+            function setCategoryStatus(message, isError) {
+                if (!categoryStatusEl) return;
+                categoryStatusEl.textContent = message || '';
+                categoryStatusEl.className = isError ? 'sd-status sd-error' : 'sd-muted';
+            }
+            function categoryFormValues() {
+                return {
+                    name: String(categoryNameInput && categoryNameInput.value || '').trim(),
+                    emoji: String(categoryEmojiInput && categoryEmojiInput.value || '').trim(),
+                    enabled: categoryEnabledInput && categoryEnabledInput.checked ? 1 : 0,
+                };
+            }
+            function fillCategoryForm(category) {
+                if (categoryNameInput) categoryNameInput.value = category ? (category.name || '') : '';
+                if (categoryEmojiInput) categoryEmojiInput.value = category ? (category.emoji || '') : '';
+                if (categoryEnabledInput) categoryEnabledInput.checked = !category || String(category.enabled) !== '0';
+            }
+            function resetCategoryForm() {
+                editingCategoryId = null;
+                fillCategoryForm(null);
+                if (categorySaveButton) categorySaveButton.textContent = 'Create category';
+                if (categoryCancelButton) categoryCancelButton.hidden = true;
+                renderCategoryManager();
+            }
+            function renderCategoryManager() {
+                if (!categoryList) return;
+                clear(categoryList);
+                if (!categories.length) {
+                    categoryList.appendChild(make(doc, 'li', 'sd-empty', 'No categories yet.'));
+                    return;
+                }
+                categories.forEach(function (category) {
+                    var item = make(doc, 'li', 'sd-category-item');
+                    item.setAttribute('data-category-id', category.id);
+                    item.appendChild(make(doc, 'span', 'sd-category-name', categoryName(category)));
+                    item.appendChild(make(doc, 'span', 'sd-category-count', String(category.product_count || 0) + ' product(s)'));
+                    if (editingCategoryId !== null && String(editingCategoryId) === String(category.id)) {
+                        item.appendChild(make(doc, 'span', 'sd-category-editing', 'editing'));
+                    }
+                    var rowActions = make(doc, 'div', 'sd-category-actions');
+                    var edit = make(doc, 'button', 'btn btn-secondary', 'Edit');
+                    edit.type = 'button'; edit.setAttribute('data-category-edit', category.id);
+                    if (editingCategoryId !== null && String(editingCategoryId) === String(category.id)) edit.disabled = true;
+                    var remove = make(doc, 'button', 'btn btn-secondary', 'Delete');
+                    remove.type = 'button'; remove.setAttribute('data-category-delete', category.id);
+                    rowActions.appendChild(edit); rowActions.appendChild(remove);
+                    item.appendChild(rowActions);
+                    categoryList.appendChild(item);
+                });
+            }
+            function saveCategory() {
+                if (!categoryNameInput) return;
+                var values = categoryFormValues();
+                if (!values.name) {
+                    setCategoryStatus('Category name must be a non-empty string.', true);
+                    return;
+                }
+                var editing = editingCategoryId !== null;
+                var key = editing ? 'cat:' + editingCategoryId : 'cat:new';
+                var seq = beginCategoryMutation(key);
+                var body = { name: values.name, emoji: values.emoji, enabled: values.enabled };
+                if (editing) body.id = editingCategoryId;
+                if (categorySaveButton) categorySaveButton.disabled = true;
+                setCategoryStatus(editing ? 'Saving category…' : 'Creating category…', false);
+                requestJSON(CATEGORIES_URL, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(body),
+                }).then(function (data) {
+                    if (destroyed || ctx.isDestroyed() || !isCurrentCategoryMutation(key, seq)) return;
+                    var category = data && data.category;
+                    if (!data || !data.success || !category) {
+                        throw new Error((data && (data.error || data.message)) || 'Category could not be saved.');
+                    }
+                    if (editing) {
+                        for (var i = 0; i < categories.length; i += 1) {
+                            if (String(categories[i].id) === String(category.id)) {
+                                category.product_count = categories[i].product_count;
+                                categories[i] = category;
+                                break;
+                            }
+                        }
+                        setCategoryStatus('Category updated.', false);
+                    } else {
+                        category.product_count = 0;
+                        categories.push(category);
+                        setCategoryStatus('Category created.', false);
+                    }
+                    resetCategoryForm();
+                    renderCategoryFilter(); renderCategoryManager(); renderAvailable();
+                }).catch(function (error) {
+                    if (destroyed || ctx.isDestroyed() || !isCurrentCategoryMutation(key, seq)) return;
+                    setCategoryStatus((error && error.message) || 'Request failed. Nothing was changed.', true);
+                }).then(function () {
+                    if (isCurrentCategoryMutation(key, seq) && categorySaveButton) categorySaveButton.disabled = false;
+                });
+            }
+            function deleteCategory(id) {
+                var category = categoryById(id);
+                if (!category) return;
+                var proceed = window.confirm(
+                    'Delete the category "' + categoryName(category) + '"?\n\n' +
+                    'Products assigned to it will become "No category" (unassigned). ' +
+                    'Nothing else about those products changes. This cannot be undone.');
+                if (!proceed) return;
+                var key = 'cat:' + id;
+                var seq = beginCategoryMutation(key);
+                setCategoryStatus('Deleting category…', false);
+                requestJSON(CATEGORIES_URL + '/' + encodeURIComponent(id), {
+                    method: 'DELETE',
+                    headers: { 'Content-Type': 'application/json' },
+                }).then(function (data) {
+                    if (destroyed || ctx.isDestroyed() || !isCurrentCategoryMutation(key, seq)) return;
+                    if (!data || !data.success) {
+                        throw new Error((data && (data.error || data.message)) || 'Category could not be deleted.');
+                    }
+                    categories = categories.filter(function (entry) { return String(entry.id) !== String(id); });
+                    // The server NULLs the links; mirror that locally at once.
+                    catalogProducts.forEach(function (product) {
+                        if (product.category_id !== null && product.category_id !== undefined &&
+                                String(product.category_id) === String(id)) product.category_id = null;
+                    });
+                    if (editingCategoryId !== null && String(editingCategoryId) === String(id)) {
+                        editingCategoryId = null;
+                        fillCategoryForm(null);
+                        if (categorySaveButton) categorySaveButton.textContent = 'Create category';
+                        if (categoryCancelButton) categoryCancelButton.hidden = true;
+                    }
+                    setCategoryStatus('Category deleted. Its products are now "No category".', false);
+                    renderCategoryFilter(); renderCategoryManager(); renderAvailable();
+                }).catch(function (error) {
+                    if (destroyed || ctx.isDestroyed() || !isCurrentCategoryMutation(key, seq)) return;
+                    setCategoryStatus((error && error.message) || 'Request failed. The category was not deleted.', true);
+                });
+            }
+            function assignProductCategory(productId, categoryId) {
+                var product = productById(productId);
+                if (!product) return;
+                var key = 'prod:' + productId;
+                var seq = beginCategoryMutation(key);
+                var previous = (product.category_id === undefined) ? null : product.category_id;
+                setCategoryStatus('Updating product category…', false);
+                requestJSON('/api/shop-publisher/products/category', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ product_id: productId, category_id: categoryId }),
+                }).then(function (data) {
+                    if (destroyed || ctx.isDestroyed() || !isCurrentCategoryMutation(key, seq)) return;
+                    if (!data || !data.success) {
+                        throw new Error((data && (data.error || data.message)) || 'Category could not be assigned.');
+                    }
+                    product.category_id = categoryId;
+                    if (previous !== null && previous !== undefined) {
+                        var oldCategory = categoryById(previous);
+                        if (oldCategory && oldCategory.product_count) oldCategory.product_count -= 1;
+                    }
+                    if (categoryId !== null) {
+                        var newCategory = categoryById(categoryId);
+                        if (newCategory) newCategory.product_count = (newCategory.product_count || 0) + 1;
+                    }
+                    setCategoryStatus('Product category updated.', false);
+                    renderCategoryFilter(); renderCategoryManager(); renderAvailable();
+                }).catch(function (error) {
+                    if (destroyed || ctx.isDestroyed() || !isCurrentCategoryMutation(key, seq)) return;
+                    setCategoryStatus((error && error.message) || 'Request failed. The category was not changed.', true);
+                    renderAvailable(); // the row's select falls back to the stored value
+                });
+            }
+            function editCategory(id) {
+                var category = categoryById(id);
+                if (!category) return;
+                editingCategoryId = id;
+                fillCategoryForm(category);
+                if (categorySaveButton) categorySaveButton.textContent = 'Save changes';
+                if (categoryCancelButton) categoryCancelButton.hidden = false;
+                renderCategoryManager();
+                setCategoryStatus('Editing "' + categoryName(category) + '".', false);
             }
 
             function renderAvailable() {
@@ -859,9 +1084,23 @@ window.NERO = window.NERO || {};
                     var metadata = make(doc, 'div', 'sd-product-meta');
                     formatProductMeta(product).forEach(function (field) { metadata.appendChild(make(doc, 'span', 'sd-product-meta-item', field)); });
                     var key = productCategoryKey(product); var category = key === 'none' ? null : categoryById(product.category_id);
-                    metadata.appendChild(make(doc, 'span', 'sd-category', 'Category: ' + (category ? categoryName(category) : 'Uncategorized')));
+                    metadata.appendChild(make(doc, 'span', 'sd-category', category ? 'Category: ' + categoryName(category) : 'No category'));
                     identity.appendChild(metadata); main.appendChild(identity);
                     var actions = make(doc, 'div', 'sd-product-actions');
+                    // M4: assign/unassign this product's category in place.
+                    var productCategory = make(doc, 'select', 'form-input sd-product-category');
+                    productCategory.setAttribute('data-product-category', product.id);
+                    productCategory.setAttribute('aria-label', 'Category for ' + (product.name || ('product ' + product.id)));
+                    var noCategory = make(doc, 'option', '', 'No category'); noCategory.value = '';
+                    productCategory.appendChild(noCategory);
+                    categories.forEach(function (category) {
+                        var option = make(doc, 'option', '', categoryName(category));
+                        option.value = String(category.id);
+                        productCategory.appendChild(option);
+                    });
+                    productCategory.value = (product.category_id === null || product.category_id === undefined)
+                        ? '' : String(product.category_id);
+                    actions.appendChild(productCategory);
                     var add = make(doc, 'button', 'btn btn-secondary', isRostered(product.id) ? 'Added' : 'Add');
                     add.type = 'button'; add.disabled = isRostered(product.id); add.setAttribute('data-add-product', product.id);
                     add.setAttribute('aria-label', (isRostered(product.id) ? 'Already added ' : 'Add ') + (product.name || ('product ' + product.id)));
@@ -873,6 +1112,9 @@ window.NERO = window.NERO || {};
             function renderRoster() {
                 clear(rosterList); rosterEmpty.hidden = draft.products.length > 0;
                 rosterCount.textContent = draft.products.length + (draft.products.length === 1 ? ' product' : ' products');
+                // M3 workflow: offer the next step once products exist, but never
+                // force navigation — the button simply appears and stays optional.
+                if (continuePresentation) continuePresentation.hidden = draft.products.length === 0;
                 draft.products.forEach(function (id, index) {
                     var product = productById(id); var item = make(doc, 'li', 'sd-roster-item'); item.setAttribute('data-roster-id', id);
                     var main = make(doc, 'div', 'sd-roster-main'); main.appendChild(make(doc, 'span', 'sd-roster-index', String(index + 1) + '.'));
@@ -962,6 +1204,19 @@ window.NERO = window.NERO || {};
             function isProductSelect() { return draft.action.kind === 'product_select'; }
             function isOptionSelect() { return draft.action.kind === 'option_select'; }
             function isSelectAction() { return isProductSelect() || isOptionSelect(); }
+            // M1 (Select Menu merge): the UI exposes ONE "Select Menu" concept with a
+            // per-design choice source; the persisted kind strings stay the exact
+            // legacy values (product_select / option_select) so saved designs and the
+            // server contract remain byte-compatible.
+            function storedKindFromUi() {
+                if (!actionKindSelect || actionKindSelect.value !== 'select_menu') return 'buttons';
+                return (actionSourceSelect && actionSourceSelect.value === 'options') ? 'option_select' : 'product_select';
+            }
+            function actionKindDisplay(kind) {
+                kind = kind || draft.action.kind;
+                return kind === 'option_select' ? 'Select Menu — Options of one selected root product'
+                    : (kind === 'product_select' ? 'Select Menu — Products in this design' : 'Buttons');
+            }
             function hasMenuLayout() {
                 return isSelectAction() && Array.isArray(draft.action.menus) && draft.action.menus.length > 0;
             }
@@ -1193,20 +1448,26 @@ window.NERO = window.NERO || {};
                 var menus = selectMenuConfigs();
                 var menuCount = menus.length;
                 var hasMultipleMenus = menuCount > 1;
-                if (actionKindSelect) actionKindSelect.value = draft.action.kind;
-                if (actionTitle) actionTitle.textContent = optionSelectMode ? 'Option Select' : (productSelectMode ? 'Product Select' : 'Purchase buttons');
+                if (actionKindSelect) actionKindSelect.value = draft.action.kind === 'buttons' ? 'buttons' : 'select_menu';
+                if (actionSourceSelect) {
+                    actionSourceSelect.value = optionSelectMode ? 'options' : 'products';
+                    actionSourceSelect.hidden = !isSelectAction();
+                }
+                if (actionSourceLabel) actionSourceLabel.hidden = !isSelectAction();
+                if (actionSourceHint) actionSourceHint.hidden = !isSelectAction();
+                if (actionTitle) actionTitle.textContent = isSelectAction() ? 'Select Menu' : 'Purchase buttons';
                 if (actionHelp) actionHelp.textContent = optionSelectMode
-                    ? 'Choose one rostered root, then configure its direct options. Each Select Menu routes its selected option through the existing Shop purchase flow.'
+                    ? 'Choose one root product in this design, then add its direct options as choices. Members will see only those options in the dropdown — the root itself is not a choice. The choice source applies to all Select Menus in this design, and every choice buys only its selected option through the existing Shop purchase flow.'
                     : (productSelectMode
-                        ? 'Let a member choose one rostered root product. Add, remove, reorder, and assign Select Menus as needed; each choice still buys only its selected product.'
-                        : 'Map rostered products to green buttons. Button labels accept Unicode emoji or a Discord custom emoji token such as <:name:id> or <a:name:id>, with or without surrounding text. This only configures the action and never executes a purchase.');
+                        ? 'Members will see a dropdown listing the products in this design; choosing one buys that product. The choice source applies to all Select Menus in this design. Add, remove, reorder, and assign Select Menus as needed.'
+                        : 'Map products in this design to green buttons. Button labels accept Unicode emoji or a Discord custom emoji token such as <:name:id> or <a:name:id>, with or without surrounding text. This only configures the action and never executes a purchase.');
                 if (actionAddButton) actionAddButton.textContent = optionSelectMode ? 'Add direct option' : (productSelectMode ? 'Add product choice' : 'Add button');
-                if (actionEntryLabel) actionEntryLabel.textContent = optionSelectMode ? 'Direct option of selected root' : (productSelectMode ? 'Rostered root product' : 'Rostered product');
+                if (actionEntryLabel) actionEntryLabel.textContent = optionSelectMode ? 'Direct option of selected root' : 'Product in this design';
                 if (actionOptionRootRow) actionOptionRootRow.hidden = !optionSelectMode;
                 if (actionSelectSettings) actionSelectSettings.hidden = !isSelectAction();
                 if (!skipMenuList) renderSelectMenuSettings();
                 if (actionEntryList) actionEntryList.setAttribute('aria-label',
-                    optionSelectMode ? 'Ordered direct-option Select entries' : (productSelectMode ? 'Ordered Product Select entries' : 'Ordered purchase button entries'));
+                    isSelectAction() ? 'Ordered Select Menu entries' : 'Ordered purchase button entries');
                 return hasMultipleMenus;
             }
 
@@ -1224,9 +1485,9 @@ window.NERO = window.NERO || {};
                 draft.action.menus.push({ placeholder: 'Select Menu ' + (draft.action.menus.length + 1) + '…' });
                 actionMenuTargetIndex = draft.action.menus.length - 1;
                 renderActionEntries();
-                invalidatePreview('Select Menu added. Assign at least one choice to every menu before validating.');
+                invalidatePreview('Select Menu added. Assign at least one choice to every menu.');
                 if (actionValidationLine) actionValidationLine.textContent =
-                    'Select Menu added. Assign at least one choice to every menu before validating.';
+                    'Select Menu added. Assign at least one choice to every menu.';
             }
 
             function reorderSelectMenu(index, direction, button) {
@@ -1500,7 +1761,8 @@ window.NERO = window.NERO || {};
                 var minEntries = selectMode ? selectOptionsMinimum() : 1;
                 if (optionSelectMode && (optionRootId === null || !isRostered(optionRootId))) {
                     clearPreviewOutput();
-                    var rootRequired = 'Choose a rostered root product for Option Select.';
+                    setDesignCheck('problems');
+                    var rootRequired = 'Choose a root product in this design for the Select Menu options source.';
                     if (actionValidationLine) actionValidationLine.textContent = rootRequired;
                     if (previewStatus) previewStatus.textContent = rootRequired;
                     return;
@@ -1516,6 +1778,7 @@ window.NERO = window.NERO || {};
                     (draft.action.entries.length < 1 || draft.action.entries.length > 25);
                 if (!draft.products.length || menuCountInvalid || buttonEntryInvalid) {
                     clearPreviewOutput();
+                    setDesignCheck('problems');
                     var menuDetails = counts.map(function (count, index) {
                         return 'Menu ' + (index + 1) + ': ' + count;
                     }).join('; ');
@@ -1528,12 +1791,13 @@ window.NERO = window.NERO || {};
                             : (optionSelectMode
                                 ? 'Add at least ' + minEntries + ' direct option of the selected root before previewing.'
                                 : (productSelectMode
-                                    ? 'Add at least ' + minEntries + ' rostered root product as a Product Select choice before previewing.'
-                                    : 'Add at least one rostered product as a button before previewing.')));
+                                    ? 'Add at least ' + minEntries + ' product in this design as a Select Menu choice before previewing.'
+                                    : 'Add at least one product in this design as a button before previewing.')));
                     if (actionValidationLine) actionValidationLine.textContent = incomplete;
                     if (previewStatus) previewStatus.textContent = incomplete;
                     return;
                 }
+                setDesignCheck('checking');
                 if (actionValidationLine) actionValidationLine.textContent = 'Resolving complete design through the existing Shop pipeline…';
                 if (previewStatus) previewStatus.textContent = 'Loading complete-design preview…';
                 clearPreviewOutput();
@@ -1576,6 +1840,7 @@ window.NERO = window.NERO || {};
                         var message = data && data.error ? data.error : 'Complete-design preview failed.';
                         if (data && data.problems && data.problems.length) message = data.problems[0].message || message;
                         clearPreviewOutput();
+                        setDesignCheck('problems');
                         if (actionValidationLine) actionValidationLine.textContent = message;
                         if (previewStatus) previewStatus.textContent = message;
                         return;
@@ -1584,7 +1849,8 @@ window.NERO = window.NERO || {};
                     var built = data.preview.action || {};
                     var entries = built.entries || [];
                     var warnings = data.preview.warnings || [];
-                    var kindLabel = optionSelectMode ? 'Option Select choice' : (productSelectMode ? 'Product Select choice' : 'green button');
+                    var kindLabel = selectMode ? 'Select Menu choice' : 'green button';
+                    setDesignCheck(warnings.length ? 'warnings' : 'valid');
                     if (actionValidationLine) {
                         actionValidationLine.textContent = warnings.length
                             ? 'Built ' + entries.length + ' ' + kindLabel + (entries.length === 1 ? '' : 's') + ' with ' + warnings.length + ' warning(s): ' + (warnings[0].message || 'review the Shop validation warnings.')
@@ -1594,6 +1860,11 @@ window.NERO = window.NERO || {};
                 }).catch(function (error) {
                     if (destroyed || ctx.isDestroyed() || sequence !== actionValidationSequence) return;
                     clearPreviewOutput();
+                    // A structured 4xx body is the server describing blocking
+                    // problems; transport failures, 5xx, and unreadable bodies
+                    // are request/connection errors.
+                    var structuredRejection = !!(error && error.data && error.status >= 400 && error.status < 500);
+                    setDesignCheck(structuredRejection ? 'problems' : 'error');
                     var message = error && error.message ? error.message : 'Complete-design preview request failed.';
                     if (actionValidationLine) actionValidationLine.textContent = message;
                     if (previewStatus) previewStatus.textContent = message;
@@ -1633,8 +1904,17 @@ window.NERO = window.NERO || {};
                 showActionContext(draft.action.entries.length - 1);
                 invalidatePreview();
                 if (actionValidationLine) actionValidationLine.textContent = isSelectAction()
-                    ? 'Choice added to Select Menu ' + (menuIndex + 1) + '. Each configured menu needs at least ' + selectOptionsMinimum() + ' choice before validating.'
-                    : 'Button added. Validate when the mapping is ready.';
+                    ? 'Choice added to Select Menu ' + (menuIndex + 1) + '. Each configured menu needs at least ' + selectOptionsMinimum() + ' choice.'
+                    : 'Button added.';
+            }
+
+            // D4: the Mode selector carries a live description of what the member
+            // will actually receive in Discord for the selected presentation mode.
+            function updateModeHint() {
+                if (!modeHint) return;
+                modeHint.textContent = (modeSelect && modeSelect.value === 'frame')
+                    ? 'Shop banner (static): a shared static presentation without product-specific tokens. Products appear only in the purchase buttons or menus.'
+                    : 'Product cards (one Discord message): product-specific embeds are repeated within one Discord message. Product tokens resolve per product inside the embeds.';
             }
 
             function syncPresentation() {
@@ -1679,7 +1959,7 @@ window.NERO = window.NERO || {};
                     if (validationLine) validationLine.textContent = issues.length ? issues.length + ' validation issue(s); review the selected fields.' : 'Presentation is valid under the current Discord limits.';
                 });
                 applyDocument(initial);
-                ctx.on(modeSelect, 'change', syncPresentation);
+                ctx.on(modeSelect, 'change', function () { updateModeHint(); syncPresentation(); });
                 ctx.on(templateSelect, 'change', function () {
                     var name = templateSelect.value; var seq = ++loadSequence;
                     if (!name) {
@@ -1710,6 +1990,37 @@ window.NERO = window.NERO || {};
             }
 
             ctx.on(categorySelect, 'change', function () { categoryFilter = categorySelect.value || ''; renderAvailable(); });
+            // M4: category management controls (create/update/delete + per-product assignment).
+            resetCategoryForm(); // deterministic create-mode defaults in every DOM
+            if (categorySaveButton) ctx.on(categorySaveButton, 'click', function () { saveCategory(); });
+            if (categoryCancelButton) ctx.on(categoryCancelButton, 'click', function () {
+                resetCategoryForm();
+                setCategoryStatus('Edit cancelled.', false);
+            });
+            if (categoryList) ctx.on(categoryList, 'click', function (event) {
+                var button = event.target;
+                if (!button || !button.getAttribute) return;
+                var editId = button.getAttribute('data-category-edit');
+                if (editId !== null && editId !== undefined && !button.disabled) {
+                    editCategory(parseInt(editId, 10));
+                    return;
+                }
+                var deleteId = button.getAttribute('data-category-delete');
+                if (deleteId !== null && deleteId !== undefined && !button.disabled) {
+                    deleteCategory(parseInt(deleteId, 10));
+                }
+            });
+            ctx.on(available, 'change', function (event) {
+                var select = event.target;
+                if (!select || !select.getAttribute || select.getAttribute('data-product-category') === null) return;
+                var productId = parseInt(select.getAttribute('data-product-category'), 10);
+                if (!isFinite(productId)) return;
+                var raw = select.value;
+                if (raw === '') { assignProductCategory(productId, null); return; }
+                var categoryId = parseInt(raw, 10);
+                if (!isFinite(categoryId)) return;
+                assignProductCategory(productId, categoryId);
+            });
             ctx.on(available, 'click', function (event) {
                 var button = event.target; if (!button || !button.getAttribute) return;
                 var rawId = button.getAttribute('data-add-product');
@@ -1772,10 +2083,9 @@ window.NERO = window.NERO || {};
                 renderCatalog(); showProductContext(id); invalidatePreview(); setStatus('Product roster updated.');
             });
             renderActionEntries();
-            ctx.on(actionKindSelect, 'change', function () {
+            function applyActionKindFromUi() {
                 var previousKind = draft.action.kind;
-                var nextKind = actionKindSelect.value === 'product_select' || actionKindSelect.value === 'option_select'
-                    ? actionKindSelect.value : 'buttons';
+                var nextKind = storedKindFromUi();
                 if (previousKind !== nextKind && (previousKind === 'option_select' || nextKind === 'option_select')) {
                     draft.action.entries = [];
                     actionMenuTargetIndex = 0;
@@ -1786,12 +2096,16 @@ window.NERO = window.NERO || {};
                 if (!isOptionSelect()) optionRootId = null;
                 renderActionEntries();
                 selectedInspectorContext = { type: 'action-kind', kind: nextKind };
-                setContextInspector('Purchase action', ['Action kind: ' + nextKind, 'Edit entries in the center workspace.']);
+                setContextInspector('Purchase action', ['Action kind: ' + actionKindDisplay(nextKind), 'Edit entries in the center workspace.']);
                 invalidatePreview();
                 if (actionValidationLine) actionValidationLine.textContent = isOptionSelect()
                     ? 'Choose a rostered root, then add at least one of its direct options to every Select Menu.'
-                    : (isProductSelect() ? 'Product Select requires at least one rostered root choice in every Select Menu.' : 'Buttons require at least one rostered product.');
-            });
+                    : (isProductSelect()
+                        ? 'Select Menu requires at least one choice in every Select Menu, drawn from the products in this design.'
+                        : 'Buttons require at least one product in this design.');
+            }
+            ctx.on(actionKindSelect, 'change', applyActionKindFromUi);
+            ctx.on(actionSourceSelect, 'change', applyActionKindFromUi);
             ctx.on(actionOptionRootSelect, 'change', function () {
                 var rawRootId = actionOptionRootSelect.value;
                 var selectedRoot = rawRootId ? parseInt(rawRootId, 10) : NaN;
@@ -1821,7 +2135,7 @@ window.NERO = window.NERO || {};
                 } else return;
                 invalidatePreview();
                 if (actionValidationLine) actionValidationLine.textContent =
-                    'Select Menu ' + (index + 1) + ' placeholder changed. Validate to refresh the preview.';
+                    'Select Menu ' + (index + 1) + ' placeholder changed.';
             });
             ctx.on(actionMenuSettingsList, 'click', function (event) {
                 var button = event.target;
@@ -1843,7 +2157,21 @@ window.NERO = window.NERO || {};
                 renderActionEntries();
             });
             ctx.on(actionAddButton, 'click', addActionEntry);
-            ctx.on(root.querySelector('#sd-action-validate'), 'click', validateActionDraft);
+            // M3 workflow (non-forced progression): Products → Presentation →
+            // Purchase Action → Preview → Publish. This is the only guided
+            // jump; every section stays freely reachable at any time and the
+            // draft is never touched by navigation.
+            if (continuePresentation) ctx.on(continuePresentation, 'click', function () {
+                var target = root.querySelector('#sd-presentation');
+                if (!target) return;
+                root.setAttribute('data-workflow-stage', 'presentation');
+                if (typeof target.scrollIntoView === 'function') {
+                    try { target.scrollIntoView({ behavior: 'smooth', block: 'start' }); } catch (_e) {
+                        try { target.scrollIntoView(); } catch (_e2) { /* non-browser embedders */ }
+                    }
+                }
+                if (statusLine) statusLine.textContent = 'Continue with Presentation — build the message members will see.';
+            });
             ctx.on(actionEntryList, 'input', function (event) {
                 var input = event.target;
                 if (!input || !input.getAttribute) return;
@@ -1858,10 +2186,10 @@ window.NERO = window.NERO || {};
                 showActionContext(index);
                 invalidatePreview();
                 if (actionValidationLine) actionValidationLine.textContent = isOptionSelect()
-                    ? 'Option Select configuration changed. Validate to check it with the existing Shop pipeline.'
+                    ? 'Select Menu configuration changed.'
                     : (isProductSelect()
-                        ? 'Product Select configuration changed. Validate to check it with the existing Shop pipeline.'
-                        : 'Button configuration changed. Validate to check it with the existing Shop pipeline.');
+                        ? 'Select Menu configuration changed.'
+                        : 'Button configuration changed.');
             });
             ctx.on(actionEntryList, 'change', function (event) {
                 var select = event.target;
@@ -1882,7 +2210,7 @@ window.NERO = window.NERO || {};
                 showActionContext(index);
                 invalidatePreview();
                 if (actionValidationLine) actionValidationLine.textContent =
-                    'Choice moved to Select Menu ' + (menuIndex + 1) + '. Validate to refresh the preview.';
+                    'Choice moved to Select Menu ' + (menuIndex + 1) + '.';
             });
             ctx.on(actionEntryList, 'click', function (event) {
                 var button = event.target;
@@ -1906,8 +2234,8 @@ window.NERO = window.NERO || {};
                     showActionContext(targetIndex);
                     invalidatePreview();
                     if (actionValidationLine) actionValidationLine.textContent = isSelectAction()
-                        ? 'Select entry order changed. Validate when the mapping is ready.'
-                        : 'Button order changed. Validate when the mapping is ready.';
+                        ? 'Select entry order changed.'
+                        : 'Button order changed.';
                     restoreViewState(viewState, hadFocus ? preferredRowControl(entryNode, 'data-action-operation', operation) : null);
                     return;
                 }
@@ -1916,11 +2244,11 @@ window.NERO = window.NERO || {};
                 renderActionEntries();
                 if (draft.action.entries[index]) showActionContext(index);
                 else if (draft.action.entries.length) showActionContext(draft.action.entries.length - 1);
-                else setContextInspector('Purchase action', ['Action kind: ' + draft.action.kind, 'No action entries configured.']);
+                else setContextInspector('Purchase action', ['Action kind: ' + actionKindDisplay(draft.action.kind), 'No action entries configured.']);
                 invalidatePreview();
                 if (actionValidationLine) actionValidationLine.textContent = isSelectAction()
-                    ? 'Select entry order changed. Validate when the mapping is ready.'
-                    : 'Button order changed. Validate when the mapping is ready.';
+                    ? 'Select entry order changed.'
+                    : 'Button order changed.';
             });
 
             function inferOptionRoot(action) {
@@ -2002,10 +2330,10 @@ window.NERO = window.NERO || {};
                 suppressDirty = false;
                 refreshDirtyState();
                 clearPreviewOutput();
-                invalidatePreview('Loaded saved design. Validate the action to rebuild its preview.');
+                invalidatePreview('Loaded saved design.');
                 if (optionRootId !== null) loadOptionFamily(optionRootId);
                 else if (draft.action.kind === 'option_select' && draft.action.entries.length && actionValidationLine) {
-                    actionValidationLine.textContent = 'Option Select entries are retained, but their root is not present in the live direct-option relationships.';
+                    actionValidationLine.textContent = 'Select Menu option entries are retained, but their root product is not present in the live direct-option relationships.';
                 }
                 if (draft.products.length) showProductContext(draft.products[0]);
                 else if (draft.action.entries.length) showActionContext(0);
@@ -2241,7 +2569,7 @@ window.NERO = window.NERO || {};
                 categories = Array.isArray(categoryData.categories) ? categoryData.categories : [];
                 tokenCatalog = Array.isArray(catalog.tokens) ? catalog.tokens.filter(function (t) { return t && typeof t.token === 'string'; }) : [];
                 renderTokenCatalog();
-                renderCategoryFilter(); renderCatalog();
+                renderCategoryFilter(); renderCategoryManager(); renderCatalog();
                 catalogLoaded = true;
                 updateDesignControls();
                 var rootProductCount = catalogProducts.filter(isRootProduct).length;
@@ -2251,7 +2579,7 @@ window.NERO = window.NERO || {};
                 setStatus('Catalog loaded. Product details are live and read-only.');
             }).catch(function () {
                 if (ctx.isDestroyed()) return;
-                catalogProducts = []; categories = []; renderCategoryFilter(); renderCatalog();
+                catalogProducts = []; categories = []; renderCategoryFilter(); renderCategoryManager(); renderCatalog();
                 tokenCatalog = []; renderTokenCatalog();
                 catalogLoaded = true;
                 updateDesignControls();

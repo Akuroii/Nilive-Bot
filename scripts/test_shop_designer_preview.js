@@ -18,6 +18,8 @@ function deepText(node) {
     return (node._text || '') + ' ' + (node._html || '') + ' ' + (node.children || []).map(deepText).join(' ');
 }
 async function tick() { await new Promise(resolve => setTimeout(resolve, 0)); }
+// M2 (D5): validation is automatic only — wait past the 400ms debounce.
+async function autoCheck() { await new Promise(resolve => setTimeout(resolve, 480)); await tick(); await tick(); }
 function selectPlaceholder(root, index) {
     return root.querySelector('#sd-action-menus').querySelectorAll('input').find(function (input) {
         return input.getAttribute('data-menu-index') === String(index || 0);
@@ -173,8 +175,8 @@ async function main() {
     const mapping = root.querySelector('#sd-action-product'); mapping.value = '7';
     root.querySelector('#sd-action-add').dispatch('click');
 
-    root.querySelector('#sd-action-validate').dispatch('click');
-    assert(pendingPreviews.length === 1, 'explicit validation requests the existing complete-design preview once');
+    await autoCheck();
+    assert(pendingPreviews.length === 1, 'the automatic check requests the existing complete-design preview once');
     assert(root.querySelector('#sd-preview-status').textContent.includes('Loading'), 'preview loading state is visible');
     assert(pendingPreviews[0].body.products.join(',') === '7' && pendingPreviews[0].body.presentation.content === templateDoc.content && pendingPreviews[0].body.action.kind === 'buttons', 'request carries products[], presentation, and Buttons action from current in-memory state');
 
@@ -182,7 +184,7 @@ async function main() {
     labelInput.value = 'New button label';
     root.querySelector('#sd-action-entries').dispatch('input', { target: labelInput });
     assert(root.querySelector('#sd-preview-status').textContent.includes('Draft changed'), 'editing while a response is pending invalidates and clears that preview');
-    root.querySelector('#sd-action-validate').dispatch('click');
+    await autoCheck();
     assert(pendingPreviews.length === 2 && pendingPreviews[1].body.action.entries[0].label === 'New button label', 'a newer preview request reflects the newer action state');
 
     pendingPreviews[1].resolve(previewResponse('Resolved welcome Zulu', 'Resolved Card Zulu', 'New button label'));
@@ -213,7 +215,7 @@ async function main() {
     const alphaAdd = root.querySelector('#sd-available').querySelectorAll('button').find(button => button.getAttribute('data-add-product') === '5');
     root.querySelector('#sd-available').dispatch('click', { target: alphaAdd });
     const kindSelect = root.querySelector('#sd-action-kind');
-    kindSelect.value = 'product_select'; kindSelect.dispatch('change');
+    kindSelect.value = 'select_menu'; kindSelect.dispatch('change');
     assert(root.querySelector('#sd-action-product').children.map(option => option.value).join(',') === ',5', 'Product Select choices remain roots from the root-only roster');
     root.querySelector('#sd-action-product').value = '5';
     root.querySelector('#sd-action-add').dispatch('click');
@@ -229,8 +231,8 @@ async function main() {
     const productSelectPlaceholder = selectPlaceholder(root, 0);
     productSelectPlaceholder.value = 'Pick one';
     root.querySelector('#sd-action-menus').dispatch('input', { target: productSelectPlaceholder });
-    root.querySelector('#sd-action-validate').dispatch('click');
-    assert(pendingPreviews.length === 3, 'Product Select validation makes one request to the existing Preview endpoint');
+    await autoCheck();
+    assert(pendingPreviews.length === 3, 'the automatic Select Menu check makes one request to the existing Preview endpoint');
     const selectBody = pendingPreviews[2].body;
     assert(selectBody.action.kind === 'product_select' && selectBody.action.entries.map(entry => entry.product_id).join(',') === '7,5', 'Product Select Preview request carries ordered root IDs');
     assert(selectBody.action.placeholder === 'Pick one' && selectBody.action.entries[1].label === 'Alpha choice' && selectBody.action.entries[1].description === 'Choose Alpha' && selectBody.action.entries[1].emoji === '⚔️', 'Product Select Preview request carries placeholder and entry presentation overrides');
@@ -240,8 +242,8 @@ async function main() {
     assert(selectPreviewText.includes('Pick one') && selectPreviewText.includes('shop_buy_sel_42') && selectPreviewText.includes('shop_buy_7') && selectPreviewText.includes('shop_buy_5'), 'existing Preview renderer displays Product Select placeholder, component ID, and selected-root values', selectPreviewText);
     assert(selectPreviewText.includes('Zulu choice') && selectPreviewText.includes('Alpha choice') && selectPreviewText.includes('Choose Alpha') && selectPreviewText.includes('⚔️'), 'existing Preview renderer displays Product Select labels, descriptions, and emoji');
 
-    const optionKindSelect = root.querySelector('#sd-action-kind');
-    optionKindSelect.value = 'option_select'; optionKindSelect.dispatch('change');
+    const optionSourceSelect = root.querySelector('#sd-action-source');
+    optionSourceSelect.value = 'options'; optionSourceSelect.dispatch('change');
     const rootSelect = root.querySelector('#sd-action-option-root');
     assert(rootSelect.children.map(option => option.value).join(',') === ',7,5', 'Option Select roots are anchored only to root products in the roster');
     rootSelect.value = '7'; rootSelect.dispatch('change');
@@ -255,8 +257,8 @@ async function main() {
     const optionSelectPlaceholder = selectPlaceholder(root, 0);
     optionSelectPlaceholder.value = 'Choose duration';
     root.querySelector('#sd-action-menus').dispatch('input', { target: optionSelectPlaceholder });
-    root.querySelector('#sd-action-validate').dispatch('click');
-    assert(pendingPreviews.length === 4, 'Option Select validation uses the existing Preview endpoint');
+    await autoCheck();
+    assert(pendingPreviews.length === 4, 'the automatic Option Select check uses the existing Preview endpoint');
     const optionRequest = pendingPreviews[3].body;
     assert(optionRequest.action.kind === 'option_select' && optionRequest.products.join(',') === '7,5' && optionRequest.action.entries.map(entry => entry.product_id).join(',') === '8,10', 'Option Select Preview request keeps the root roster separate from direct-option entries');
     pendingPreviews[3].resolve(optionSelectResponse());

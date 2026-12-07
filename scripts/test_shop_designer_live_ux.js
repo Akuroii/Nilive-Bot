@@ -92,7 +92,7 @@ function bootDesigner() {
 }
 
 async function scenarioAutoPreview() {
-    console.log('▶ auto-preview: edits rebuild the preview without a manual Validate');
+    console.log('▶ auto-preview: edits rebuild the preview automatically (no manual button)');
     const a = bootDesigner();
     await tick();
     const available = a.root.querySelector('#sd-available');
@@ -105,12 +105,16 @@ async function scenarioAutoPreview() {
 
     await sleep(60); // auto-preview debounce (10ms) has settled
     assert(a.pendingPreviews.length === 1, 'one debounced auto-preview request fires after the edit settles');
+    assert(a.root.querySelector('#sd-design-check-status').getAttribute('data-check-state') === 'checking',
+        'the Design Check panel reports the automatic check is running');
     assert(a.root.querySelector('#sd-preview-status').textContent.includes('Loading'),
-        'the auto preview shows the same loading state as the manual Validate');
+        'the automatic check shows the loading state in the Design Check panel');
     a.pendingPreviews[0].resolve(previewResponse('Auto welcome'));
     await tick(); await tick();
     assert(a.root.querySelector('#sd-preview-status').textContent.includes('Preview ready'),
         'the auto preview resolves to the normal ready state');
+    assert(a.root.querySelector('#sd-design-check-status').getAttribute('data-check-state') === 'valid',
+        'the Design Check panel reports the design is valid');
 
     // Two rapid edits coalesce into ONE request.
     const labelInput = a.root.querySelector('#sd-action-entries').querySelectorAll('input')
@@ -122,9 +126,15 @@ async function scenarioAutoPreview() {
     await sleep(60);
     assert(a.pendingPreviews.length === 2, 'rapid successive edits coalesce into a single auto-preview request');
 
-    // The manual Validate button still works alongside the live behavior.
-    a.root.querySelector('#sd-action-validate').dispatch('click');
-    assert(a.pendingPreviews.length === 3, 'the Validate button still requests the preview explicitly');
+    // No further request fires once the design has settled.
+    await sleep(120);
+    assert(a.pendingPreviews.length === 2, 'no redundant re-check request fires after the design settles');
+
+    // M2 (D5): there is NO manual Validate/Refresh button — the automatic
+    // pipeline is the only driver, and the panel is the only status surface.
+    assert(a.root.querySelector('#sd-action-validate') === null, 'no manual Validate button exists anywhere');
+    assert(a.root.querySelector('#sd-design-check') !== null && a.root.querySelector('#sd-design-check-status') !== null,
+        'the unified Design Check panel is mounted');
 }
 
 async function scenarioAutosave() {
