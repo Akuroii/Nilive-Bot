@@ -206,7 +206,7 @@ async def main():
     from cogs.tagmissions import TagMissions
     mission_member = person(USER)
     mission_member.primary_guild = SimpleNamespace(
-        identity_enabled=True, identity_guild_id=GUILD)
+        identity_enabled=True, id=GUILD)
     tag_guild = make_guild(mission_member)
     tag_cog = TagMissions.__new__(TagMissions)
     tag_cog.bot = make_bot(tag_guild)
@@ -238,7 +238,7 @@ async def main():
             "VALUES (?,?, 'xp','15','PARTNER WELCOME',1)", (GUILD, partner_id))
     partner_member = person(USER + 4)
     partner_member.primary_guild = SimpleNamespace(
-        identity_enabled=True, identity_guild_id=partner_id)
+        identity_enabled=True, id=partner_id)
     partner_guild = make_guild(partner_member)
     partner_cog = TagPartners.__new__(TagPartners)
     partner_cog.bot = make_bot(partner_guild)

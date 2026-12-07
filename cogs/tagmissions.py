@@ -64,7 +64,7 @@ class TagMissionConfirmView(discord.ui.View):
         confirm_message, not_wearing_message, already_message, _ = mission
 
         primary = member.primary_guild
-        if not primary or not primary.identity_enabled or primary.identity_guild_id != guild.id:
+        if not primary or not primary.identity_enabled or primary.id != guild.id:
             await interaction.response.send_message(not_wearing_message, ephemeral=True)
             return
 
@@ -216,7 +216,7 @@ class TagMissions(commands.Cog):
             if member:
                 primary = member.primary_guild
                 wearing = (primary and primary.identity_enabled
-                           and primary.identity_guild_id == guild_id)
+                           and primary.id == guild_id)
                 dm_text = failure_message
                 if wearing:
                     try:
