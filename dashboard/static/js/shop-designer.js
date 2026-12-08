@@ -92,8 +92,7 @@ window.NERO = window.NERO || {};
             var actionAddMenuButton = root.querySelector('#sd-action-add-menu');
             var actionMenuSettingsList = root.querySelector('#sd-action-menus');
             var actionMenuCountLabel = root.querySelector('#sd-action-menu-count');
-            var actionMenuTargetRow = root.querySelector('#sd-action-menu-target-row');
-            var actionMenuTargetSelect = root.querySelector('#sd-action-menu-target');
+            var actionButtonRow = root.querySelector('#sd-action-button-row');
             var actionMenuHint = root.querySelector('#sd-action-menu-hint');
             var actionEntryList = root.querySelector('#sd-action-entries');
             var actionValidationLine = root.querySelector('#sd-action-validation');
@@ -161,7 +160,13 @@ window.NERO = window.NERO || {};
             var applyPresentationDocument = null;
             var selectedInspectorContext = null;
             var selectedProductId = null;
+            // Index of the Select Menu the last per-menu action touched. It is
+            // view state only: which menu a NEW choice joins is decided by that
+            // menu's own Add choice control, never by a global target picker.
             var actionMenuTargetIndex = 0;
+            // Collapsed/expanded choice rows, keyed by product id. Pure view
+            // state: collapsing never deletes or edits a choice.
+            var expandedChoices = Object.create(null);
             var emojiInFlight = false;
             // Phase A (Message First): auto-preview + auto-save timers. Both are
             // plain debounce timers cleared on destroy; delays are tunable via
@@ -253,8 +258,16 @@ window.NERO = window.NERO || {};
                 });
                 var savedAction = { kind: action.kind || 'buttons', entries: entries };
                 if (hasMenuLayout) {
+                    // A menu's own choice source (option_of_id) is persisted with
+                    // the menu so an option-based menu can reload with the SAME
+                    // products even when it has zero choices. product_select
+                    // menus store nothing extra, so existing designs are
+                    // byte-compatible and no schema changes.
                     savedAction.menus = action.menus.map(function (menu) {
-                        return { placeholder: String(menu && menu.placeholder || '') };
+                        var savedMenu = { placeholder: String(menu && menu.placeholder || '') };
+                        var source = menuSourceOf(menu);
+                        if (source.type === 'options') savedMenu.option_of_id = source.rootId;
+                        return savedMenu;
                     });
                 } else if (Object.prototype.hasOwnProperty.call(action, 'placeholder')) {
                     savedAction.placeholder = action.placeholder;
@@ -377,12 +390,36 @@ window.NERO = window.NERO || {};
                         setAutosaveStatus('Auto-saved ✓', 'ok');
                     }
                     setDesignStatus('Design saved.');
+                    rememberLastDesign(record.id);
                     updateDesignControls();
+                    // The saved design's readiness changed; the Publish panel
+                    // re-reads it on this signal (selection is unchanged).
+                    announceDesignSaved(record);
                 }).catch(function (error) {
                     if (destroyed || ctx.isDestroyed() || requestSequence !== saveRequestSequence) return;
                     if (body.id != null && deletedDesignIds[Number(body.id)] === true) return;
                     setAutosaveStatus('Auto-save failed: ' + (error && error.message ? error.message : 'unknown error'), 'error');
                 });
+            }
+
+            // Announce every successful save of the CURRENT design so the
+            // Publish panel can re-read server readiness. The same design id can
+            // be saved repeatedly, so a selection-change listener alone cannot
+            // see this. Purely additive: no save semantics change.
+            function announceDesignSaved(record) {
+                if (!record || record.id === undefined || record.id === null) return;
+                if (destroyed || ctx.isDestroyed()) return;
+                var detail = { id: record.id, draft_problems: record.draft_problems || [] };
+                try {
+                    if (typeof window !== 'undefined' && typeof window.CustomEvent === 'function' &&
+                            typeof root.dispatchEvent === 'function') {
+                        root.dispatchEvent(new window.CustomEvent('sd:design-saved', {
+                            bubbles: true, detail: detail,
+                        }));
+                        return;
+                    }
+                } catch (_e) { /* fall through to the plain-object dispatch */ }
+                if (typeof root.dispatch === 'function') root.dispatch('sd:design-saved', { detail: detail });
             }
 
             function setSavedBaseline(record) {
@@ -587,6 +624,7 @@ window.NERO = window.NERO || {};
                 if (!designSelect) return;
                 var before = previous === undefined ? designSelect.value : previous;
                 designSelect.value = next;
+                if (next) rememberLastDesign(next);
                 if (String(designSelect.value) === String(before)) return;
                 if (typeof designSelect.dispatchEvent === 'function' && typeof window.Event === 'function') {
                     designSelect.dispatchEvent(new window.Event('change', { bubbles: true }));
@@ -595,9 +633,37 @@ window.NERO = window.NERO || {};
                 }
             }
 
+            // Remembering which saved design you were last editing makes coming
+            // back cheap: the list preselects it. It never loads, creates, or
+            // overwrites anything by itself — Load stays an explicit action, so
+            // a half-finished draft cannot be replaced behind your back.
+            var LAST_DESIGN_KEY = 'nero.shopDesigner.lastDesignId';
+            var designListLoadAnnounced = false;
+            function rememberLastDesign(id) {
+                try {
+                    var store = window && window.localStorage;
+                    if (!store) return;
+                    if (id === null || id === undefined || id === '') store.removeItem(LAST_DESIGN_KEY);
+                    else store.setItem(LAST_DESIGN_KEY, String(id));
+                } catch (_e) { /* private mode / disabled storage: not important */ }
+            }
+            function lastDesignId() {
+                try {
+                    var store = window && window.localStorage;
+                    var value = store ? store.getItem(LAST_DESIGN_KEY) : null;
+                    return value === null || value === undefined || value === '' ? null : String(value);
+                } catch (_e) { return null; }
+            }
+
             function renderSavedDesigns() {
                 if (!designSelect) return;
                 var selected = designSelect.value;
+                if (!selected) {
+                    var remembered = lastDesignId();
+                    if (remembered && (savedDesigns || []).some(function (record) {
+                        return String(record.id) === remembered;
+                    })) selected = remembered;
+                }
                 clear(designSelect);
                 var prompt = make(doc, 'option', '', savedDesigns.length ? 'Select a saved design…' : 'No saved designs');
                 prompt.value = '';
@@ -612,6 +678,12 @@ window.NERO = window.NERO || {};
                 });
                 var found = savedDesigns.some(function (record) { return String(record.id) === selected; });
                 setDesignSelection(found ? selected : '', selected);
+                if (found && selected && !designListLoadAnnounced) {
+                    // Say what was preselected, so the selection is never a
+                    // mystery and nobody assumes it is already open.
+                    designListLoadAnnounced = true;
+                    setDesignStatus('Last edited design selected — press Load to reopen it. Nothing has been changed.');
+                }
                 if (designEmpty) {
                     designEmpty.hidden = savedDesigns.length > 0;
                     designEmpty.textContent = savedDesigns.length
@@ -660,7 +732,11 @@ window.NERO = window.NERO || {};
                     designListLoaded = true;
                     if (designSelect) designSelect.disabled = false;
                     renderSavedDesigns();
-                    setDesignStatus(savedDesigns.length ? savedDesigns.length + ' saved design(s) available.' : 'No saved designs yet.');
+                    // renderSavedDesigns() explains a preselected design; do not
+                    // overwrite that with a bare count.
+                    if (!designSelect || !designSelect.value) {
+                        setDesignStatus(savedDesigns.length ? savedDesigns.length + ' saved design(s) available.' : 'No saved designs yet.');
+                    }
                 }).catch(function (error) {
                     if (destroyed || ctx.isDestroyed() || requestId !== designListRequestSequence) return;
                     savedDesigns = [];
@@ -1270,25 +1346,245 @@ window.NERO = window.NERO || {};
                 return index;
             }
 
-            function refreshActionMenuTargetOptions(menus, counts) {
-                if (!actionMenuTargetSelect) return;
-                clear(actionMenuTargetSelect);
-                menus.forEach(function (_menu, index) {
-                    var option = make(doc, 'option', '', 'Select Menu ' + (index + 1) +
-                        ' (' + counts[index] + '/' + selectOptionsLimit() + ')');
-                    option.value = String(index);
-                    option.disabled = counts[index] >= selectOptionsLimit();
-                    actionMenuTargetSelect.appendChild(option);
-                });
-                var selectedMenu = Number(actionMenuTargetIndex);
-                if (!isFinite(selectedMenu) || Math.floor(selectedMenu) !== selectedMenu ||
-                        selectedMenu < 0 || selectedMenu >= menus.length || counts[selectedMenu] >= selectOptionsLimit()) {
-                    selectedMenu = suggestedActionMenuIndex();
-                    if (selectedMenu < 0) selectedMenu = 0;
-                    actionMenuTargetIndex = selectedMenu;
+            // ── Per-menu choice source (Select Menus) ────────────────────────
+            // A Select Menu owns its choices: which products it may offer, the
+            // local 1…n numbering of its own list, its own count and its own
+            // Add choice action. The choice source (products in this design, or
+            // the options of one product) stays the existing per-design
+            // decision; a NEW menu simply starts from that same source, and no
+            // menu ever mixes families.
+            var MENU_SOURCE_KEY = 'source';
+            function menuSourceOf(menu) {
+                // A persisted `option_of_id` IS the source: that is the only
+                // field that survives a save, so menus restored from a saved
+                // design must not fall back to "products".
+                var rootId = menu ? Number(menu.option_of_id) : NaN;
+                var source = menu && menu[MENU_SOURCE_KEY];
+                if (source === 'products') return { type: 'products', rootId: null };
+                if (isFinite(rootId) && rootId > 0) return { type: 'options', rootId: rootId };
+                return { type: 'products', rootId: null };
+            }
+            // Every menu whose choices come from options must name the SAME
+            // selected product. Without this the per-menu editors added before
+            // a product was chosen would keep offering design products.
+            function syncMenuSourcesFromRoot() {
+                if (!isSelectAction()) return;
+                // selectMenuConfigs() hands back a stand-in when no menu layout
+                // exists yet, so materialise it before mutating anything.
+                var menus = selectMenuConfigs();
+                if (!Array.isArray(draft.action.menus) || !draft.action.menus.length) {
+                    draft.action.menus = menus.map(function (menu) {
+                        var copy = {};
+                        Object.keys(menu).forEach(function (key) { copy[key] = menu[key]; });
+                        return copy;
+                    });
+                    menus = draft.action.menus;
                 }
-                actionMenuTargetSelect.value = String(actionMenuTargetIndex);
-                actionMenuTargetSelect.disabled = suggestedActionMenuIndex() < 0;
+                var useOptions = isOptionSelect() && optionRootId !== null;
+                menus.forEach(function (menu) {
+                    if (useOptions) {
+                        menu[MENU_SOURCE_KEY] = 'options';
+                        menu.option_of_id = optionRootId;
+                    } else {
+                        delete menu[MENU_SOURCE_KEY];
+                        delete menu.option_of_id;
+                    }
+                });
+            }
+            // The placeholder + (for an option-based menu) its own source root
+            // are the only extra persisted menu fields. product_select menus
+            // store nothing extra, so existing designs are byte-compatible.
+            function draftMenuSource() {
+                if (!isOptionSelect() || optionRootId === null) return { type: 'products', rootId: null };
+                return { type: 'options', rootId: optionRootId };
+            }
+            function newMenuConfig(placeholder) {
+                var source = draftMenuSource();
+                var config = { placeholder: String(placeholder || '') };
+                if (source.type === 'options') config.option_of_id = source.rootId;
+                return config;
+            }
+            var lastMenuOptionSource = null;
+            var menuOptionSource = null;
+            var menuOptionSourceSequence = 0;
+            var menuSourceStatus = '';
+
+            function menuOptionRoots() {
+                var roots = rosterRootIds();
+                if (isOptionSelect() && optionRootId !== null && roots.indexOf(optionRootId) === -1) {
+                    roots = roots.concat([optionRootId]);
+                }
+                return roots;
+            }
+            function refreshMenuOptionSource() {
+                // One family read per distinct root; the menus that share it
+                // reuse the same result, so no N+1 and no mixed families.
+                var needed = null;
+                if (isSelectAction()) {
+                    selectMenuConfigs().forEach(function (menu) {
+                        var source = menuSourceOf(menu);
+                        if (needed === null && source.type === 'options') needed = source.rootId;
+                    });
+                }
+                if (needed === null) {
+                    lastMenuOptionSource = null;
+                    menuOptionSource = null;
+                    menuOptionSourceSequence += 1;
+                    menuSourceStatus = '';
+                    return Promise.resolve(null);
+                }
+                if (lastMenuOptionSource === needed && menuOptionSource !== null) return Promise.resolve(menuOptionSource);
+                lastMenuOptionSource = needed;
+                menuOptionSource = null;
+                var sequence = ++menuOptionSourceSequence;
+                menuSourceStatus = 'Loading the choices for this menu…';
+                return ctx.fetchJSON('/api/shop-publisher/products/' + needed + '/options').then(function (data) {
+                    if (destroyed || ctx.isDestroyed() || sequence !== menuOptionSourceSequence) return null;
+                    if (!data || !data.success || !data.root || data.root.id !== needed) {
+                        throw new Error('The options for this menu could not be loaded.');
+                    }
+                    menuOptionSource = Array.isArray(data.options) ? data.options.filter(function (row) {
+                        return row && Number(row.option_of_id) === needed;
+                    }) : [];
+                    menuSourceStatus = menuOptionSource.length
+                        ? menuOptionSource.length + ' option(s) available for this menu.'
+                        : 'This product has no options yet. Add them on the Shop page, then reload this design.';
+                    renderActionEntries();
+                    return menuOptionSource;
+                }).catch(function (error) {
+                    if (destroyed || ctx.isDestroyed() || sequence !== menuOptionSourceSequence) return null;
+                    menuOptionSource = [];
+                    menuSourceStatus = error && error.message ? error.message : 'The options for this menu could not be loaded.';
+                    renderActionEntries();
+                    return null;
+                });
+            }
+            // The products one menu may offer. A choice already used by ANOTHER
+            // menu stays out (existing duplicate-entry rule); the menu's own
+            // choices are always shown so they can be inspected and edited.
+            function menuAvailableIds(menu, menuIndex, entries) {
+                var source = menuSourceOf(menu);
+                if (source.type === 'options') {
+                    if (menuOptionSource === null) return [];
+                    return menuOptionSource.filter(function (row) {
+                        return row && Number(row.option_of_id) === source.rootId;
+                    }).map(function (row) { return row.id; });
+                }
+                return draft.products.filter(function (id) {
+                    return isRootProduct(productById(id));
+                });
+            }
+            function menuProductRow(menu, id) {
+                var source = menuSourceOf(menu);
+                if (source.type === 'options' && menuOptionSource) {
+                    for (var i = 0; i < menuOptionSource.length; i += 1) {
+                        if (menuOptionSource[i].id === id) return menuOptionSource[i];
+                    }
+                }
+                return productById(id);
+            }
+            function menuEntries(menuIndex) {
+                return (draft.action.entries || []).map(function (entry, index) {
+                    return { entry: entry, index: index };
+                }).filter(function (row) {
+                    return actionMenuIndex(row.entry) === menuIndex;
+                });
+            }
+            function menuChoiceLabel(menu, id) {
+                var product = menuProductRow(menu, id);
+                return product ? (product.name || ('#' + id)) : ('Product #' + id);
+            }
+            function menuIndexFromTarget(target, container) {
+                var node = target;
+                while (node && node !== container && !(node.getAttribute && node.getAttribute('data-action-menu') !== null)) {
+                    node = node.parentNode;
+                }
+                if (!node || node === container || !node.getAttribute) return -1;
+                var index = parseInt(node.getAttribute('data-action-menu'), 10);
+                return isFinite(index) ? index : -1;
+            }
+
+            // Adding a choice is a per-menu action now: the menu's own Add row
+            // carries the product picker and the button, and the choice lands
+            // at the end of THAT menu's list.
+            function addMenuChoice(menuIndex, productSelect) {
+                if (!isSelectAction()) return;
+                var menus = selectMenuConfigs();
+                if (!isFinite(menuIndex) || menuIndex < 0 || menuIndex >= menus.length) return;
+                var rawId = productSelect ? String(productSelect.value || '') : '';
+                if (!rawId) {
+                    if (actionValidationLine) actionValidationLine.textContent = 'Choose a product for Select Menu ' + (menuIndex + 1) + ' first.';
+                    return;
+                }
+                var id = parseInt(rawId, 10);
+                if (!isFinite(id) || actionEntryIndex(id) !== -1) return;
+                var menu = menus[menuIndex];
+                if (!hasMenuLayout()) {
+                    draft.action.menus = menus.map(function (sourceMenu) {
+                        return { placeholder: String(sourceMenu && sourceMenu.placeholder || '') };
+                    });
+                    delete draft.action.placeholder;
+                    (draft.action.entries || []).forEach(function (entry) { entry.menu_index = 0; });
+                }
+                if (actionMenuCounts()[menuIndex] >= selectOptionsLimit()) return;
+                var source = menuSourceOf(menu);
+                if (source.type === 'options') {
+                    var isOption = menuOptionSource && menuOptionSource.some(function (row) {
+                        return row.id === id && Number(row.option_of_id) === source.rootId;
+                    });
+                    if (!isOption) return;
+                } else if (!isRostered(id) || !isRootProduct(productById(id))) {
+                    return;
+                }
+                var entry = { product_id: id, label: '', emoji: '', description: '', menu_index: menuIndex };
+                draft.action.entries.push(entry);
+                actionMenuTargetIndex = menuIndex;
+                renderActionEntries();
+                showActionContext(draft.action.entries.length - 1);
+                invalidatePreview();
+                if (actionValidationLine) {
+                    actionValidationLine.textContent = 'Choice added to Select Menu ' + (menuIndex + 1) +
+                        ' as choice ' + actionMenuCounts()[menuIndex] + '.';
+                }
+            }
+
+            // Add all remaining choices of ONE menu, honouring Discord's 25
+            // options per menu. Nothing is deleted and nothing crosses menus.
+            function addAllMenuChoices(menuIndex) {
+                if (!isSelectAction()) return;
+                var menus = selectMenuConfigs();
+                if (!isFinite(menuIndex) || menuIndex < 0 || menuIndex >= menus.length) return;
+                if (!hasMenuLayout()) {
+                    draft.action.menus = menus.map(function (sourceMenu) {
+                        return { placeholder: String(sourceMenu && sourceMenu.placeholder || '') };
+                    });
+                    delete draft.action.placeholder;
+                    (draft.action.entries || []).forEach(function (entry) { entry.menu_index = 0; });
+                }
+                var menu = menus[menuIndex];
+                var limit = selectOptionsLimit();
+                var available = menuAvailableIds(menu, menuIndex, draft.action.entries)
+                    .filter(function (id) { return actionEntryIndex(id) === -1; });
+                var added = 0;
+                for (var i = 0; i < available.length; i += 1) {
+                    if (actionMenuCounts()[menuIndex] >= limit) break;
+                    draft.action.entries.push({
+                        product_id: available[i], label: '', emoji: '', description: '',
+                        menu_index: menuIndex,
+                    });
+                    added += 1;
+                }
+                actionMenuTargetIndex = menuIndex;
+                renderActionEntries();
+                invalidatePreview();
+                var count = actionMenuCounts()[menuIndex];
+                var message = added
+                    ? 'Added ' + added + ' choice(s) to Select Menu ' + (menuIndex + 1) + ' — ' + count + '/' + limit + '.'
+                    : 'Nothing left to add to Select Menu ' + (menuIndex + 1) + '.';
+                if (count >= limit) message += ' This menu is full (' + limit + '/' + limit + '); remove a choice to add another.';
+                else if (available.length > added) message += ' The rest did not fit.';
+                if (actionValidationLine) actionValidationLine.textContent = message;
+                setStatus(message);
             }
 
             function renderSelectMenuSettings() {
@@ -1310,51 +1606,149 @@ window.NERO = window.NERO || {};
                         ? 'Discord menu limit reached' : 'Add Select Menu';
                 }
                 if (actionMenuHint) actionMenuHint.textContent =
-                    'Each menu needs ' + selectOptionsMinimum() + '–' + maxOptions +
-                    ' choices. Discord allows up to ' + maxMenus +
-                    ' Select Menus (one per component row); choices can be reassigned and reordered below.';
+                    'Every Select Menu has its own choice list, its own numbering and its own Add choice action. ' +
+                    'Discord allows ' + selectOptionsMinimum() + '–' + maxOptions + ' choices per menu and up to ' +
+                    maxMenus + ' menus per message.';
 
                 menus.forEach(function (menu, index) {
-                    var item = make(doc, 'li', 'sd-action-menu');
-                    item.setAttribute('data-action-menu', String(index));
-                    var heading = make(doc, 'div', 'sd-action-menu-heading');
-                    heading.appendChild(make(doc, 'strong', 'sd-action-menu-title', 'Select Menu ' + (index + 1)));
-                    heading.appendChild(make(doc, 'span', 'sd-action-menu-count',
-                        counts[index] + '/' + maxOptions + ' choices'));
-                    item.appendChild(heading);
-
-                    var placeholderLabel = make(doc, 'label', 'sd-action-field-label', 'Placeholder');
-                    var placeholder = make(doc, 'input', 'form-input sd-action-input');
-                    placeholder.type = 'text';
-                    placeholder.maxLength = 150;
-                    placeholder.value = String(menu && menu.placeholder || '');
-                    placeholder.placeholder = 'Select Menu ' + (index + 1) + '…';
-                    placeholder.setAttribute('data-menu-field', 'placeholder');
-                    placeholder.setAttribute('data-menu-index', String(index));
-                    placeholder.setAttribute('aria-label', 'Select Menu ' + (index + 1) + ' placeholder');
-                    placeholderLabel.appendChild(placeholder);
-                    item.appendChild(placeholderLabel);
-
-                    var controls = make(doc, 'div', 'sd-action-menu-controls');
-                    [
-                        { operation: 'up', label: '↑', title: 'Move Select Menu up', disabled: index === 0 },
-                        { operation: 'down', label: '↓', title: 'Move Select Menu down', disabled: index === menus.length - 1 },
-                        { operation: 'remove', label: 'Remove menu', title: 'Remove Select Menu', disabled: menus.length <= 1 },
-                    ].forEach(function (control) {
-                        var button = make(doc, 'button', 'btn btn-secondary sd-action-button', control.label);
-                        button.type = 'button';
-                        button.disabled = control.disabled;
-                        button.title = control.title;
-                        button.setAttribute('data-menu-operation', control.operation);
-                        button.setAttribute('data-menu-index', String(index));
-                        controls.appendChild(button);
-                    });
-                    item.appendChild(controls);
-                    actionMenuSettingsList.appendChild(item);
+                    actionMenuSettingsList.appendChild(renderMenuGroup(menu, index, counts, maxOptions, menus, maxMenus));
                 });
+            }
 
-                if (actionMenuTargetRow) actionMenuTargetRow.hidden = menus.length <= 1;
-                refreshActionMenuTargetOptions(menus, counts);
+            function renderMenuGroup(menu, index, counts, maxOptions, menus, maxMenus) {
+                var item = make(doc, 'li', 'sd-action-menu');
+                item.setAttribute('data-action-menu', String(index));
+                var heading = make(doc, 'div', 'sd-action-menu-heading');
+                heading.appendChild(make(doc, 'strong', 'sd-action-menu-title', 'Select Menu ' + (index + 1)));
+                heading.appendChild(make(doc, 'span', 'sd-action-menu-count',
+                    counts[index] + '/' + maxOptions + ' choices'));
+                var source = menuSourceOf(menu);
+                if (source.type === 'options') {
+                    var menuName = productById(source.rootId);
+                    heading.appendChild(make(doc, 'span', 'sd-action-menu-source',
+                        'Choices: ' + (menuName ? (menuName.name || ('#' + source.rootId)) : ('product #' + source.rootId)) + ' options'));
+                }
+                item.appendChild(heading);
+
+                var placeholderLabel = make(doc, 'label', 'sd-action-field-label', 'Placeholder');
+                var placeholder = make(doc, 'input', 'form-input sd-action-input');
+                placeholder.type = 'text';
+                placeholder.maxLength = 150;
+                placeholder.value = String(menu && menu.placeholder || '');
+                placeholder.placeholder = 'Select Menu ' + (index + 1) + '…';
+                placeholder.setAttribute('data-menu-field', 'placeholder');
+                placeholder.setAttribute('data-menu-index', String(index));
+                placeholder.setAttribute('aria-label', 'Select Menu ' + (index + 1) + ' placeholder');
+                placeholderLabel.appendChild(placeholder);
+                item.appendChild(placeholderLabel);
+
+                var controls = make(doc, 'div', 'sd-action-menu-controls');
+                [
+                    { operation: 'up', label: '↑', title: 'Move Select Menu up', disabled: index === 0 },
+                    { operation: 'down', label: '↓', title: 'Move Select Menu down', disabled: index === menus.length - 1 },
+                    { operation: 'remove', label: 'Remove menu', title: 'Remove Select Menu', disabled: menus.length <= 1 },
+                ].forEach(function (control) {
+                    var button = make(doc, 'button', 'btn btn-secondary sd-action-button', control.label);
+                    button.type = 'button';
+                    button.disabled = control.disabled;
+                    button.title = control.title;
+                    button.setAttribute('data-menu-operation', control.operation);
+                    button.setAttribute('data-menu-index', String(index));
+                    controls.appendChild(button);
+                });
+                item.appendChild(controls);
+
+                // This menu's own ordered choice list: 1…n, local numbering.
+                var choiceList = make(doc, 'ol', 'sd-action-menu-choices');
+                choiceList.setAttribute('data-menu-choices', String(index));
+                choiceList.setAttribute('aria-label', 'Choices in Select Menu ' + (index + 1));
+                var rows = menuEntries(index);
+                if (!rows.length) {
+                    choiceList.appendChild(make(doc, 'li', 'sd-action-menu-empty',
+                        'No choices yet. Add the first choice below.'));
+                }
+                rows.forEach(function (row, localIndex) {
+                    // `row.index` is the position in the flat draft entry list
+                    // (used for editing); the VISIBLE number is the menu-local
+                    // one, so every menu counts 1…n on its own.
+                    choiceList.appendChild(renderMenuChoice(menu, index, row.entry, localIndex, rows.length, row.index));
+                });
+                item.appendChild(choiceList);
+
+                // This menu's own Add choice action.
+                var addRow = make(doc, 'div', 'sd-action-menu-add-row');
+                var pickerLabel = make(doc, 'label', 'sd-action-field-label', 'Add choice to Select Menu ' + (index + 1));
+                var picker = make(doc, 'select', 'form-input sd-action-input');
+                picker.setAttribute('data-menu-product', String(index));
+                picker.setAttribute('aria-label', 'Product to add to Select Menu ' + (index + 1));
+                var full = counts[index] >= maxOptions;
+                var availableIds = menuAvailableIds(menu, index, []).filter(function (id) {
+                    return actionEntryIndex(id) === -1;
+                });
+                var promptText;
+                if (full) promptText = 'This menu is full (' + maxOptions + '/' + maxOptions + ')';
+                else if (source.type === 'options' && menuOptionSource === null) promptText = 'Loading choices…';
+                else if (!availableIds.length) {
+                    promptText = source.type === 'options'
+                        ? 'No more options to add'
+                        : 'Add products to this design first';
+                } else promptText = 'Choose a product…';
+                var prompt = make(doc, 'option', '', promptText);
+                prompt.value = '';
+                picker.appendChild(prompt);
+                availableIds.forEach(function (id) {
+                    if (full) return;
+                    var option = make(doc, 'option', '', menuChoiceLabel(menu, id));
+                    option.value = String(id);
+                    picker.appendChild(option);
+                });
+                picker.disabled = full || !availableIds.length;
+                pickerLabel.appendChild(picker);
+                addRow.appendChild(pickerLabel);
+
+                var addButton = make(doc, 'button', 'btn btn-secondary sd-action-button', 'Add choice');
+                addButton.type = 'button';
+                addButton.setAttribute('data-menu-add-choice', String(index));
+                addButton.disabled = picker.disabled;
+                addButton.title = 'Add the chosen product as the next choice of Select Menu ' + (index + 1);
+                addRow.appendChild(addButton);
+
+                var addAll = make(doc, 'button', 'btn btn-secondary sd-action-button', 'Add all remaining');
+                addAll.type = 'button';
+                addAll.setAttribute('data-menu-add-all', String(index));
+                addAll.disabled = full || !availableIds.length;
+                addAll.title = 'Add every remaining product to Select Menu ' + (index + 1) +
+                    ' until Discord’s ' + maxOptions + '-choice limit';
+                addRow.appendChild(addAll);
+                item.appendChild(addRow);
+
+                if (full) {
+                    item.appendChild(make(doc, 'div', 'sd-action-full-note',
+                        'Select Menu ' + (index + 1) + ' is full at Discord’s ' + maxOptions +
+                        '-choice limit. Remove a choice to add another.'));
+                } else if (source.type === 'options' && menuSourceStatus) {
+                    item.appendChild(make(doc, 'div', 'sd-muted', menuSourceStatus));
+                }
+                return item;
+            }
+
+            // One choice row. The same entry pipeline as before (label,
+            // description, emoji, order, remove); only the presentation is now
+            // collapsible so a 20-choice menu stays scannable. Collapsing is
+            // pure view state and never touches the choice's data.
+            function renderMenuChoice(menu, menuIndex, entry, localIndex, menuTotal, entryIndex) {
+                var product = menuProductRow(menu, entry.product_id);
+                var details = make(doc, 'details', 'sd-action-choice');
+                details.setAttribute('data-choice-product-id', String(entry.product_id));
+                if (expandedChoices[String(entry.product_id)]) details.setAttribute('open', '');
+                var summary = make(doc, 'summary');
+                summary.appendChild(make(doc, 'span', 'sd-action-index', String(localIndex + 1) + '.'));
+                summary.appendChild(make(doc, 'span', 'sd-action-choice-label',
+                    entry.label ? entry.label + ' — ' + (product ? (product.name || ('#' + entry.product_id)) : ('Product #' + entry.product_id))
+                        : (product ? (product.name || ('#' + entry.product_id)) : ('Product #' + entry.product_id))));
+                details.appendChild(summary);
+                details.appendChild(renderActionEntry(entry, entryIndex === undefined ? localIndex : entryIndex));
+                return details;
             }
 
             function refreshSelectMenuOrderDom() {
@@ -1371,9 +1765,9 @@ window.NERO = window.NERO || {};
                         ? 'Discord menu limit reached' : 'Add Select Menu';
                 }
                 if (actionMenuHint) actionMenuHint.textContent =
-                    'Each menu needs ' + selectOptionsMinimum() + '–' + maxOptions +
-                    ' choices. Discord allows up to ' + maxMenus +
-                    ' Select Menus (one per component row); choices can be reassigned and reordered below.';
+                    'Every Select Menu has its own choice list, its own numbering and its own Add choice action. ' +
+                    'Discord allows ' + selectOptionsMinimum() + '–' + maxOptions + ' choices per menu and up to ' +
+                    maxMenus + ' menus per message.';
                 menus.forEach(function (menu, index) {
                     var item = actionMenuSettingsList.children[index];
                     if (!item) return;
@@ -1398,8 +1792,6 @@ window.NERO = window.NERO || {};
                             : (operation === 'down' ? index === menus.length - 1 : menus.length <= 1);
                     }
                 });
-                if (actionMenuTargetRow) actionMenuTargetRow.hidden = menus.length <= 1;
-                refreshActionMenuTargetOptions(menus, counts);
             }
 
             function refreshActionEntryOrderDom() {
@@ -1457,14 +1849,19 @@ window.NERO = window.NERO || {};
                 if (actionSourceHint) actionSourceHint.hidden = !isSelectAction();
                 if (actionTitle) actionTitle.textContent = isSelectAction() ? 'Select Menu' : 'Purchase buttons';
                 if (actionHelp) actionHelp.textContent = optionSelectMode
-                    ? 'Choose one root product in this design, then add its direct options as choices. Members will see only those options in the dropdown — the root itself is not a choice. The choice source applies to all Select Menus in this design, and every choice buys only its selected option through the existing Shop purchase flow.'
+                    ? 'Members get a dropdown of one product’s options. Add the options to each Select Menu; the product itself is never a choice, and every choice buys only itself through the existing Shop purchase.'
                     : (productSelectMode
-                        ? 'Members will see a dropdown listing the products in this design; choosing one buys that product. The choice source applies to all Select Menus in this design. Add, remove, reorder, and assign Select Menus as needed.'
-                        : 'Map products in this design to green buttons. Button labels accept Unicode emoji or a Discord custom emoji token such as <:name:id> or <a:name:id>, with or without surrounding text. This only configures the action and never executes a purchase.');
-                if (actionAddButton) actionAddButton.textContent = optionSelectMode ? 'Add direct option' : (productSelectMode ? 'Add product choice' : 'Add button');
-                if (actionEntryLabel) actionEntryLabel.textContent = optionSelectMode ? 'Direct option of selected root' : 'Product in this design';
+                        ? 'Members get a dropdown of the products in this design; choosing one buys that product. Each Select Menu keeps its own list of choices.'
+                        : 'Members get one green button per product in this design. Button labels accept Unicode emoji or a Discord custom emoji token such as <:name:id> or <a:name:id>, with or without surrounding text. This only configures the action and never executes a purchase.');
+                // The shared "product in this design + Add" row belongs to
+                // Buttons only. Each Select Menu owns its own Add choice row.
+                if (actionButtonRow) actionButtonRow.hidden = isSelectAction();
+                if (actionAddButton) actionAddButton.textContent = 'Add button';
+                if (actionEntryLabel) actionEntryLabel.textContent = 'Product in this design';
                 if (actionOptionRootRow) actionOptionRootRow.hidden = !optionSelectMode;
                 if (actionSelectSettings) actionSelectSettings.hidden = !isSelectAction();
+                if (actionEntryList) actionEntryList.hidden = isSelectAction();
+                refreshMenuOptionSource();
                 if (!skipMenuList) renderSelectMenuSettings();
                 if (actionEntryList) actionEntryList.setAttribute('aria-label',
                     isSelectAction() ? 'Ordered Select Menu entries' : 'Ordered purchase button entries');
@@ -1482,12 +1879,17 @@ window.NERO = window.NERO || {};
                     delete draft.action.placeholder;
                     (draft.action.entries || []).forEach(function (entry) { entry.menu_index = 0; });
                 }
-                draft.action.menus.push({ placeholder: 'Select Menu ' + (draft.action.menus.length + 1) + '…' });
+                draft.action.menus.push(newMenuConfig(
+                    'Select Menu ' + (draft.action.menus.length + 1) + '…'));
                 actionMenuTargetIndex = draft.action.menus.length - 1;
                 renderActionEntries();
-                invalidatePreview('Select Menu added. Assign at least one choice to every menu.');
+                // A brand-new menu starts empty, so its own choice source may
+                // not be loaded yet: load it now instead of silently offering
+                // nothing while the menu looks ready.
+                if (lastMenuOptionSource === null) refreshMenuOptionSource();
+                invalidatePreview('Select Menu added. Add its choices to that menu.');
                 if (actionValidationLine) actionValidationLine.textContent =
-                    'Select Menu added. Assign at least one choice to every menu.';
+                    'Select Menu added. Add its choices to that menu.';
             }
 
             function reorderSelectMenu(index, direction, button) {
@@ -1501,13 +1903,25 @@ window.NERO = window.NERO || {};
                 var hadFocus = item.contains(activeElement());
                 var menu = draft.action.menus.splice(from, 1)[0];
                 draft.action.menus.splice(to, 0, menu);
-                (draft.action.entries || []).forEach(function (entry) {
-                    entry.menu_index = remapMenuIndex(actionMenuIndex(entry), from, to);
+                // Read every assignment BEFORE rewriting any: actionMenuIndex()
+                // validates against the NEW menu list, so remapping in place
+                // would silently drop the choices of the moved menu.
+                var assignments = (draft.action.entries || []).map(function (entry) {
+                    var raw = Number(entry && entry.menu_index);
+                    return isFinite(raw) && Math.floor(raw) === raw && raw >= 0
+                        ? raw : 0;
+                });
+                (draft.action.entries || []).forEach(function (entry, entryIndex) {
+                    entry.menu_index = remapMenuIndex(assignments[entryIndex], from, to);
                 });
                 actionMenuTargetIndex = remapMenuIndex(actionMenuTargetIndex, from, to);
-                moveListChild(actionMenuSettingsList, item, to);
+                // Re-render rather than shuffling DOM nodes: every group's
+                // "choices belong to menu N" labels, local numbering and the
+                // controls' indices must all agree with the new order.
+                renderActionEntries(true);
                 refreshSelectMenuOrderDom();
                 refreshActionEntryOrderDom();
+                item = actionMenuSettingsList.children[to] || item;
                 invalidatePreview('Select Menu order changed.');
                 if (actionValidationLine) actionValidationLine.textContent = 'Select Menu order changed.';
                 restoreViewState(viewState, hadFocus ? preferredRowControl(item, 'data-menu-operation', direction < 0 ? 'up' : 'down') : null);
@@ -1567,18 +1981,112 @@ window.NERO = window.NERO || {};
                 });
             }
 
+            // One action entry's edit form. Used by the Buttons list and by
+            // every Select Menu's own choice list, so the two never drift.
+            function renderActionEntry(entry, index) {
+                var optionSelectMode = isOptionSelect();
+                var productSelectMode = isProductSelect();
+                var hasMultipleMenus = isSelectAction() && selectMenuConfigs().length > 1;
+                var menuChoiceLimit = selectOptionsLimit();
+                var menuCount = selectMenuConfigs().length;
+                var product = productById(entry.product_id);
+                if (!product && menuOptionSource) {
+                    for (var k = 0; k < menuOptionSource.length; k += 1) {
+                        if (menuOptionSource[k].id === entry.product_id) product = menuOptionSource[k];
+                    }
+                }
+                var item = make(doc, 'div', 'sd-action-entry');
+                item.setAttribute('data-action-entry', String(index));
+                item.setAttribute('data-action-product-id', String(entry.product_id));
+                var heading = make(doc, 'div', 'sd-action-entry-heading');
+                heading.appendChild(make(doc, 'span', 'sd-action-index', String(index + 1) + '.'));
+                heading.appendChild(make(doc, 'strong', 'sd-action-product', product ? (product.name || ('#' + entry.product_id)) : ('Product #' + entry.product_id)));
+                heading.appendChild(make(doc, 'span', 'sd-action-product-id', (optionSelectMode ? 'Option ID ' : 'Product ID ') + entry.product_id));
+                if (hasMultipleMenus) {
+                    var entryMenu = actionMenuIndex(entry);
+                    var menuPosition = 0;
+                    for (var prior = 0; prior <= index; prior += 1) {
+                        if (actionMenuIndex(draft.action.entries[prior]) === entryMenu) menuPosition += 1;
+                    }
+                    heading.appendChild(make(doc, 'span', 'sd-action-menu-badge',
+                        'Select Menu ' + (entryMenu + 1) + ' · Choice ' + menuPosition));
+                }
+                if (!optionSelectMode && !isRostered(entry.product_id)) {
+                    var orphan = make(doc, 'span', 'sd-action-orphan', 'Not in this design');
+                    orphan.title = 'This product is no longer in the design’s product list. The choice itself is unchanged.';
+                    heading.appendChild(orphan);
+                }
+                item.appendChild(heading);
+
+                if (hasMultipleMenus) {
+                    var assignedMenuIndex = actionMenuIndex(entry);
+                    var menuAssignmentLabel = make(doc, 'label', 'sd-action-field-label', 'Select Menu');
+                    var menuAssignment = make(doc, 'select', 'form-input sd-action-input');
+                    var currentCounts = actionMenuCounts();
+                    for (var groupIndex = 0; groupIndex < menuCount; groupIndex += 1) {
+                        var groupOption = make(doc, 'option', '', 'Select Menu ' + (groupIndex + 1) + ' (' + currentCounts[groupIndex] + '/' + menuChoiceLimit + ')');
+                        groupOption.value = String(groupIndex);
+                        groupOption.disabled = groupIndex !== assignedMenuIndex && currentCounts[groupIndex] >= menuChoiceLimit;
+                        menuAssignment.appendChild(groupOption);
+                    }
+                    menuAssignment.value = String(assignedMenuIndex);
+                    menuAssignment.setAttribute('data-action-field', 'menu_index');
+                    menuAssignment.setAttribute('aria-label', 'Select Menu for ' + (product ? product.name : ('product ' + entry.product_id)));
+                    menuAssignmentLabel.appendChild(menuAssignment);
+                    item.appendChild(menuAssignmentLabel);
+                }
+
+                var labelLabel = make(doc, 'label', 'sd-action-field-label', isSelectAction() ? (optionSelectMode ? 'Option label (optional)' : 'Select label (optional)') : 'Button label (optional)');
+                var labelInput = make(doc, 'input', 'form-input sd-action-input');
+                labelInput.type = 'text'; labelInput.value = entry.label || '';
+                labelInput.placeholder = optionSelectMode ? '{{product.name}} — {{product.price}} {{product.currency}}' : (productSelectMode ? '{{product.name}}' : 'Buy {{product.name}}');
+                if (!isSelectAction()) labelInput.title = 'Use a custom Discord token such as <:name:id> or <a:name:id> to add a custom button emoji; an emoji-only label is supported.';
+                labelInput.setAttribute('data-action-field', 'label');
+                labelInput.setAttribute('aria-label', (isSelectAction() ? 'Select label for ' : 'Button label for ') + (product ? product.name : ('product ' + entry.product_id)));
+                labelLabel.appendChild(labelInput); item.appendChild(labelLabel);
+
+                if (isSelectAction()) {
+                    var descriptionLabel = make(doc, 'label', 'sd-action-field-label', 'Description (optional)');
+                    var descriptionInput = make(doc, 'input', 'form-input sd-action-input');
+                    descriptionInput.type = 'text'; descriptionInput.value = entry.description || '';
+                    descriptionInput.placeholder = 'Optional select description';
+                    descriptionInput.setAttribute('data-action-field', 'description');
+                    descriptionInput.setAttribute('aria-label', 'Select description for ' + (product ? product.name : ('product ' + entry.product_id)));
+                    descriptionLabel.appendChild(descriptionInput); item.appendChild(descriptionLabel);
+                }
+
+                var emojiLabel = make(doc, 'label', 'sd-action-field-label', 'Emoji (optional)');
+                var emojiInput = make(doc, 'input', 'form-input sd-action-input');
+                emojiInput.type = 'text'; emojiInput.value = entry.emoji || '';
+                emojiInput.placeholder = 'Emoji';
+                emojiInput.setAttribute('data-action-field', 'emoji');
+                emojiInput.setAttribute('aria-label', (isSelectAction() ? 'Select emoji for ' : 'Button emoji for ') + (product ? product.name : ('product ' + entry.product_id)));
+                emojiLabel.appendChild(emojiInput); item.appendChild(emojiLabel);
+
+                var controls = make(doc, 'div', 'sd-action-controls');
+                [
+                    { action: 'up', label: '↑', title: 'Move choice up', disabled: index === 0 },
+                    { action: 'down', label: '↓', title: 'Move choice down', disabled: index === draft.action.entries.length - 1 },
+                    { action: 'remove', label: 'Remove', title: 'Remove this choice', disabled: false },
+                ].forEach(function (control) {
+                    var button = make(doc, 'button', 'btn btn-secondary sd-action-button', control.label);
+                    button.type = 'button'; button.disabled = control.disabled; button.title = control.title;
+                    button.setAttribute('data-action-operation', control.action);
+                    button.setAttribute('data-action-index', String(index));
+                    controls.appendChild(button);
+                });
+                item.appendChild(controls);
+                return item;
+            }
+
             function renderActionEntries(skipEntryList, skipMenuList) {
                 var productSelectMode = isProductSelect();
                 var optionSelectMode = isOptionSelect();
-                var menuConfigs = selectMenuConfigs();
-                var menuCount = menuConfigs.length;
-                var hasMultipleMenus = isSelectAction() && menuCount > 1;
-                var menuChoiceLimit = selectOptionsLimit();
                 updateActionControls(skipMenuList);
 
                 if (actionOptionRootSelect) {
                     clear(actionOptionRootSelect);
-                    var rootPrompt = make(doc, 'option', '', rosterRootIds().length ? 'Choose a rostered root…' : 'Add root products to the roster first');
+                    var rootPrompt = make(doc, 'option', '', rosterRootIds().length ? 'Choose a product in this design…' : 'Add products to this design first');
                     rootPrompt.value = '';
                     actionOptionRootSelect.appendChild(rootPrompt);
                     rosterRootIds().forEach(function (id) {
@@ -1587,146 +2095,57 @@ window.NERO = window.NERO || {};
                         option.value = String(id);
                         actionOptionRootSelect.appendChild(option);
                     });
-                    if (optionRootId !== null && rosterRootIds().indexOf(optionRootId) === -1) optionRootId = null;
+                    if (optionRootId !== null && rosterRootIds().indexOf(optionRootId) === -1) {
+                        // A preserved selection may legitimately point at a root
+                        // that is no longer in products[]; it is still shown so
+                        // the saved choice is never silently dropped.
+                        var preserved = productById(optionRootId);
+                        if (preserved) {
+                            var kept = make(doc, 'option', '', (preserved.name || ('#' + optionRootId)) + ' (not in this design)');
+                            kept.value = String(optionRootId);
+                            actionOptionRootSelect.appendChild(kept);
+                        }
+                    }
                     actionOptionRootSelect.value = optionRootId === null ? '' : String(optionRootId);
                 }
 
-                var availableIds;
-                if (optionSelectMode) {
-                    availableIds = optionFamily.filter(function (product) {
-                        return product && Number(product.option_of_id) === optionRootId;
-                    }).map(function (product) { return product.id; });
-                } else {
-                    availableIds = draft.products.filter(function (id) {
-                        var product = productById(id);
-                        // Buttons keep their previous roster mapping. Both Select
-                        // kinds expose only explicit roots or direct options.
-                        return !productSelectMode || isRootProduct(product);
-                    });
-                }
-
-                clear(actionProductSelect);
-                var promptText = availableIds.length
-                    ? (optionSelectMode ? 'Choose a direct option…' : (productSelectMode ? 'Choose a rostered root product…' : 'Choose a rostered product…'))
-                    : (optionSelectMode ? (optionRootId === null ? 'Choose a root first' : 'This root has no direct options') : (productSelectMode ? 'Add root products to the roster first' : 'Add products to the roster first'));
-                var prompt = make(doc, 'option', '', promptText);
-                prompt.value = '';
-                actionProductSelect.appendChild(prompt);
-                availableIds.forEach(function (id) {
-                    if (actionEntryIndex(id) !== -1) return;
-                    var product = productById(id);
-                    if (optionSelectMode) {
-                        for (var j = 0; j < optionFamily.length; j += 1) {
-                            if (optionFamily[j].id === id) product = optionFamily[j];
-                        }
-                    }
-                    var option = make(doc, 'option', '', product ? (product.name || ('#' + id)) : ('Product #' + id));
-                    option.value = String(id);
-                    actionProductSelect.appendChild(option);
-                });
-                var canAddActionEntry = draft.action.entries.length < 25;
                 if (isSelectAction()) {
-                    var maxOptions = selectOptionsLimit();
-                    var counts = actionMenuCounts();
-                    var targetIndex = hasMultipleMenus
-                        ? Number(actionMenuTargetSelect && actionMenuTargetSelect.value)
-                        : (hasMenuLayout() ? actionMenuIndex({ menu_index: actionMenuTargetIndex }) : 0);
-                    canAddActionEntry = isFinite(targetIndex) && Math.floor(targetIndex) === targetIndex &&
-                        targetIndex >= 0 && targetIndex < counts.length && counts[targetIndex] < maxOptions;
+                    // Select Menus render their own per-menu lists. The shared
+                    // Buttons list is not part of that view, so it is emptied:
+                    // leaving stale Buttons rows in the DOM would keep dead
+                    // controls (and their ids) around while Select Menus are
+                    // being edited.
+                    if (!skipEntryList && actionEntryList) clear(actionEntryList);
+                    return;
                 }
-                actionProductSelect.disabled = !availableIds.length || !canAddActionEntry || actionProductSelect.children.length < 2;
-                if (actionAddButton) actionAddButton.disabled = actionProductSelect.disabled;
                 if (skipEntryList) return;
+
+                var availableIds = draft.products.filter(function (id) {
+                    return productById(id);
+                });
+                if (actionProductSelect) {
+                    clear(actionProductSelect);
+                    var promptText = availableIds.length ? 'Choose a product in this design…' : 'Add products to this design first';
+                    var prompt = make(doc, 'option', '', promptText);
+                    prompt.value = '';
+                    actionProductSelect.appendChild(prompt);
+                    availableIds.forEach(function (id) {
+                        if (actionEntryIndex(id) !== -1) return;
+                        var product = productById(id);
+                        var option = make(doc, 'option', '', product ? (product.name || ('#' + id)) : ('Product #' + id));
+                        option.value = String(id);
+                        actionProductSelect.appendChild(option);
+                    });
+                    var canAdd = draft.action.entries.length < 25 && actionProductSelect.children.length > 1;
+                    actionProductSelect.disabled = !canAdd;
+                    if (actionAddButton) actionAddButton.disabled = !canAdd;
+                }
 
                 clear(actionEntryList);
                 draft.action.entries.forEach(function (entry, index) {
-                    var product = productById(entry.product_id);
-                    if (optionSelectMode) {
-                        for (var k = 0; k < optionFamily.length; k += 1) {
-                            if (optionFamily[k].id === entry.product_id) product = optionFamily[k];
-                        }
-                    }
-                    var item = make(doc, 'li', 'sd-action-entry');
-                    item.setAttribute('data-action-entry', String(index));
-                    item.setAttribute('data-action-product-id', String(entry.product_id));
-                    var heading = make(doc, 'div', 'sd-action-entry-heading');
-                    heading.appendChild(make(doc, 'span', 'sd-action-index', String(index + 1) + '.'));
-                    heading.appendChild(make(doc, 'strong', 'sd-action-product', product ? (product.name || ('#' + entry.product_id)) : ('Product #' + entry.product_id)));
-                    heading.appendChild(make(doc, 'span', 'sd-action-product-id', (optionSelectMode ? 'Direct option ID ' : 'Root product ID ') + entry.product_id));
-                    if (hasMultipleMenus) {
-                        var entryMenu = actionMenuIndex(entry);
-                        var menuPosition = 0;
-                        for (var prior = 0; prior <= index; prior += 1) {
-                            if (actionMenuIndex(draft.action.entries[prior]) === entryMenu) menuPosition += 1;
-                        }
-                        heading.appendChild(make(doc, 'span', 'sd-action-menu-badge',
-                            'Select Menu ' + (entryMenu + 1) + ' · Choice ' + menuPosition));
-                    }
-                    if (!optionSelectMode && !isRostered(entry.product_id)) {
-                        var orphan = make(doc, 'span', 'sd-action-orphan', 'Not in roster');
-                        orphan.title = 'This product is no longer in the roster. The action entry itself is unchanged.';
-                        heading.appendChild(orphan);
-                    }
-                    item.appendChild(heading);
-
-                    if (hasMultipleMenus) {
-                        var assignedMenuIndex = actionMenuIndex(entry);
-                        var menuAssignmentLabel = make(doc, 'label', 'sd-action-field-label', 'Select Menu');
-                        var menuAssignment = make(doc, 'select', 'form-input sd-action-input');
-                        var currentCounts = actionMenuCounts();
-                        for (var groupIndex = 0; groupIndex < menuCount; groupIndex += 1) {
-                            var groupOption = make(doc, 'option', '', 'Select Menu ' + (groupIndex + 1) + ' (' + currentCounts[groupIndex] + '/' + menuChoiceLimit + ')');
-                            groupOption.value = String(groupIndex);
-                            groupOption.disabled = groupIndex !== assignedMenuIndex && currentCounts[groupIndex] >= menuChoiceLimit;
-                            menuAssignment.appendChild(groupOption);
-                        }
-                        menuAssignment.value = String(assignedMenuIndex);
-                        menuAssignment.setAttribute('data-action-field', 'menu_index');
-                        menuAssignment.setAttribute('aria-label', 'Select Menu for ' + (product ? product.name : ('product ' + entry.product_id)));
-                        menuAssignmentLabel.appendChild(menuAssignment);
-                        item.appendChild(menuAssignmentLabel);
-                    }
-
-                    var labelLabel = make(doc, 'label', 'sd-action-field-label', isSelectAction() ? (optionSelectMode ? 'Option label (optional)' : 'Select label (optional)') : 'Button label (optional)');
-                    var labelInput = make(doc, 'input', 'form-input sd-action-input');
-                    labelInput.type = 'text'; labelInput.value = entry.label || '';
-                    labelInput.placeholder = optionSelectMode ? '{{product.name}} — {{product.price}} {{product.currency}}' : (productSelectMode ? '{{product.name}}' : 'Buy {{product.name}}');
-                    if (!isSelectAction()) labelInput.title = 'Use a custom Discord token such as <:name:id> or <a:name:id> to add a custom button emoji; an emoji-only label is supported.';
-                    labelInput.setAttribute('data-action-field', 'label');
-                    labelInput.setAttribute('aria-label', (isSelectAction() ? 'Select label for ' : 'Button label for ') + (product ? product.name : ('product ' + entry.product_id)));
-                    labelLabel.appendChild(labelInput); item.appendChild(labelLabel);
-
-                    if (isSelectAction()) {
-                        var descriptionLabel = make(doc, 'label', 'sd-action-field-label', 'Description (optional)');
-                        var descriptionInput = make(doc, 'input', 'form-input sd-action-input');
-                        descriptionInput.type = 'text'; descriptionInput.value = entry.description || '';
-                        descriptionInput.placeholder = 'Optional select description';
-                        descriptionInput.setAttribute('data-action-field', 'description');
-                        descriptionInput.setAttribute('aria-label', 'Select description for ' + (product ? product.name : ('product ' + entry.product_id)));
-                        descriptionLabel.appendChild(descriptionInput); item.appendChild(descriptionLabel);
-                    }
-
-                    var emojiLabel = make(doc, 'label', 'sd-action-field-label', 'Emoji (optional)');
-                    var emojiInput = make(doc, 'input', 'form-input sd-action-input');
-                    emojiInput.type = 'text'; emojiInput.value = entry.emoji || '';
-                    emojiInput.placeholder = 'Emoji';
-                    emojiInput.setAttribute('data-action-field', 'emoji');
-                    emojiInput.setAttribute('aria-label', (isSelectAction() ? 'Select emoji for ' : 'Button emoji for ') + (product ? product.name : ('product ' + entry.product_id)));
-                    emojiLabel.appendChild(emojiInput); item.appendChild(emojiLabel);
-
-                    var controls = make(doc, 'div', 'sd-action-controls');
-                    [
-                        { action: 'up', label: '↑', title: 'Move action up', disabled: index === 0 },
-                        { action: 'down', label: '↓', title: 'Move action down', disabled: index === draft.action.entries.length - 1 },
-                        { action: 'remove', label: 'Remove', title: 'Remove action entry', disabled: false },
-                    ].forEach(function (control) {
-                        var button = make(doc, 'button', 'btn btn-secondary sd-action-button', control.label);
-                        button.type = 'button'; button.disabled = control.disabled; button.title = control.title;
-                        button.setAttribute('data-action-operation', control.action);
-                        button.setAttribute('data-action-index', String(index));
-                        controls.appendChild(button);
-                    });
-                    item.appendChild(controls); actionEntryList.appendChild(item);
+                    // The entry element itself is the list child (unchanged from
+                    // the pre-existing Buttons contract).
+                    actionEntryList.appendChild(renderActionEntry(entry, index));
                 });
             }
 
@@ -1871,41 +2290,21 @@ window.NERO = window.NERO || {};
                 });
             }
 
+            // Add button for the Buttons action only; Select Menus add their
+            // choices through their own per-menu Add choice control.
             function addActionEntry() {
+                if (isSelectAction()) return;
+                if (!actionProductSelect) return;
                 var rawId = actionProductSelect.value;
                 var id = parseInt(rawId, 10);
-                var menuIndex = isSelectAction()
-                    ? Number(actionMenuTargetSelect && actionMenuTargetSelect.value || actionMenuTargetIndex)
-                    : 0;
                 if (!rawId || !isFinite(id) || actionEntryIndex(id) !== -1) return;
-                if (!isSelectAction() && draft.action.entries.length >= 25) return;
-                if (isSelectAction()) {
-                    var counts = actionMenuCounts();
-                    if (!isFinite(menuIndex) || Math.floor(menuIndex) !== menuIndex ||
-                            menuIndex < 0 || menuIndex >= counts.length ||
-                            counts[menuIndex] >= selectOptionsLimit()) return;
-                }
-                var product = productById(id);
-                if (isProductSelect() && (!isRostered(id) || !product || product.option_of_id !== null)) return;
-                if (isOptionSelect() && (!optionRootId || !isRostered(optionRootId) || !optionFamily.some(function (row) { return row.id === id && Number(row.option_of_id) === optionRootId; }))) return;
-                if (!isSelectAction() && !isRostered(id)) return;
-                var entry = { product_id: id, label: '', emoji: '' };
-                if (isSelectAction()) entry.description = '';
-                if (hasMenuLayout()) entry.menu_index = menuIndex;
-                draft.action.entries.push(entry);
-                var countsAfterAdd = actionMenuCounts();
-                // Keep adding to the menu the user selected. Only advance when
-                // that menu reaches Discord's per-menu limit; otherwise a
-                // valid non-full menu would unexpectedly jump back to Menu 1.
-                actionMenuTargetIndex = countsAfterAdd[menuIndex] < selectOptionsLimit()
-                    ? menuIndex : suggestedActionMenuIndex();
-                if (actionMenuTargetIndex < 0) actionMenuTargetIndex = menuIndex;
+                if (draft.action.entries.length >= 25) return;
+                if (!isRostered(id) || !productById(id)) return;
+                draft.action.entries.push({ product_id: id, label: '', emoji: '' });
                 renderActionEntries();
                 showActionContext(draft.action.entries.length - 1);
                 invalidatePreview();
-                if (actionValidationLine) actionValidationLine.textContent = isSelectAction()
-                    ? 'Choice added to Select Menu ' + (menuIndex + 1) + '. Each configured menu needs at least ' + selectOptionsMinimum() + ' choice.'
-                    : 'Button added.';
+                if (actionValidationLine) actionValidationLine.textContent = 'Button added.';
             }
 
             // D4: the Mode selector carries a live description of what the member
@@ -2083,44 +2482,122 @@ window.NERO = window.NERO || {};
                 renderCatalog(); showProductContext(id); invalidatePreview(); setStatus('Product roster updated.');
             });
             renderActionEntries();
+            // Changing the action kind or the choice source REPLACES every
+            // configured choice (choices belong to a source: product ids,
+            // option ids of one product, or buttons). That is destructive, so
+            // it always asks first and names the exact number of choices at
+            // risk. Declining restores the selectors and leaves the draft —
+            // and auto-save — completely untouched.
             function applyActionKindFromUi() {
                 var previousKind = draft.action.kind;
                 var nextKind = storedKindFromUi();
-                if (previousKind !== nextKind && (previousKind === 'option_select' || nextKind === 'option_select')) {
+                var affected = (draft.action.entries || []).length;
+                var destructive = previousKind !== nextKind &&
+                    (previousKind === 'option_select' || nextKind === 'option_select');
+                if (destructive && affected > 0) {
+                    var choiceWord = affected === 1 ? 'choice' : 'choices';
+                    var confirmed = confirmAction('Changing this replaces the ' + affected + ' configured ' +
+                        choiceWord + ' in this design.\n\nThe ' + choiceWord + ' will be removed and cannot be ' +
+                        'restored unless you reload the saved design without saving.\n\nRemove ' +
+                        affected + ' ' + choiceWord + ' and continue?');
+                    if (!confirmed) {
+                        syncActionSelectorsFromDraft();
+                        if (actionValidationLine) actionValidationLine.textContent =
+                            'Change cancelled — the ' + affected + ' ' + choiceWord + ' are still here.';
+                        setStatus('Change cancelled. Nothing was removed.');
+                        return;
+                    }
+                }
+                if (destructive) {
                     draft.action.entries = [];
                     actionMenuTargetIndex = 0;
                     optionFamilySequence += 1;
                     optionFamily = [];
                 }
                 draft.action.kind = nextKind;
-                if (!isOptionSelect()) optionRootId = null;
+                if (!isOptionSelect()) {
+                    optionRootId = null;
+                    lastMenuOptionSource = null;
+                    menuOptionSource = null;
+                    menuOptionSourceSequence += 1;
+                }
+                syncMenuSourcesFromRoot();
+                // Choices carried over from another kind do not name a menu yet;
+                // every choice in a Select Menu must belong to one.
+                if (isSelectAction()) {
+                    var carryCounts = actionMenuCounts();
+                    (draft.action.entries || []).forEach(function (entry) {
+                        if (!isFinite(Number(entry.menu_index))) {
+                            var room = 0;
+                            for (var i = 0; i < carryCounts.length; i += 1) {
+                                if (carryCounts[i] < selectOptionsLimit()) { room = i; break; }
+                            }
+                            entry.menu_index = room;
+                            carryCounts[room] += 1;
+                        }
+                    });
+                }
                 renderActionEntries();
+                refreshMenuOptionSource();
                 selectedInspectorContext = { type: 'action-kind', kind: nextKind };
-                setContextInspector('Purchase action', ['Action kind: ' + actionKindDisplay(nextKind), 'Edit entries in the center workspace.']);
+                setContextInspector('Purchase action', ['Action kind: ' + actionKindDisplay(nextKind), 'Edit choices in the center workspace.']);
                 invalidatePreview();
-                if (actionValidationLine) actionValidationLine.textContent = isOptionSelect()
-                    ? 'Choose a rostered root, then add at least one of its direct options to every Select Menu.'
+                var removedNote = destructive && affected
+                    ? ' Removed ' + affected + ' previous ' + (affected === 1 ? 'choice' : 'choices') + '.'
+                    : '';
+                if (actionValidationLine) actionValidationLine.textContent = (isOptionSelect()
+                    ? 'Choose the product whose options you are offering, then add the options to each Select Menu.'
                     : (isProductSelect()
-                        ? 'Select Menu requires at least one choice in every Select Menu, drawn from the products in this design.'
-                        : 'Buttons require at least one product in this design.');
+                        ? 'Every Select Menu needs at least one choice from the products in this design.'
+                        : 'Buttons need at least one product in this design.')) + removedNote;
+            }
+
+            // Put the kind/source selectors back in sync with the draft after a
+            // declined destructive change, without touching the draft itself.
+            function syncActionSelectorsFromDraft() {
+                if (actionKindSelect) actionKindSelect.value = draft.action.kind === 'buttons' ? 'buttons' : 'select_menu';
+                if (actionSourceSelect) actionSourceSelect.value = isOptionSelect() ? 'options' : 'products';
+                renderActionEntries();
             }
             ctx.on(actionKindSelect, 'change', applyActionKindFromUi);
             ctx.on(actionSourceSelect, 'change', applyActionKindFromUi);
             ctx.on(actionOptionRootSelect, 'change', function () {
                 var rawRootId = actionOptionRootSelect.value;
                 var selectedRoot = rawRootId ? parseInt(rawRootId, 10) : NaN;
-                if (rawRootId && (!isFinite(selectedRoot) || !isRostered(selectedRoot) || rosterRootIds().indexOf(selectedRoot) === -1)) return;
-                optionRootId = rawRootId ? selectedRoot : null;
+                if (rawRootId && (!isFinite(selectedRoot) || rosterRootIds().indexOf(selectedRoot) === -1)) return;
+                var nextRootId = rawRootId ? selectedRoot : null;
+                if (nextRootId === optionRootId) return;
+                // Choice ids belong to one product's options. Switching to a
+                // different product therefore replaces them — ask first and
+                // name how many choices would be lost.
+                var affected = (draft.action.entries || []).length;
+                if (affected > 0 && nextRootId !== null) {
+                    var choiceWord = affected === 1 ? 'choice' : 'choices';
+                    var confirmed = confirmAction('Switching to the options of another product replaces the ' +
+                        affected + ' configured ' + choiceWord + ' in this design.\n\nRemove ' + affected +
+                        ' ' + choiceWord + ' and continue?');
+                    if (!confirmed) {
+                        actionOptionRootSelect.value = optionRootId === null ? '' : String(optionRootId);
+                        if (actionValidationLine) actionValidationLine.textContent =
+                            'Product unchanged — the ' + affected + ' ' + choiceWord + ' are still here.';
+                        setStatus('Product change cancelled. Nothing was removed.');
+                        return;
+                    }
+                }
+                optionRootId = nextRootId;
                 if (optionRootId !== null) showProductContext(optionRootId);
-                // Entry ids are family-specific. Changing the anchor clears
-                // the old family's options rather than mixing family choices.
                 draft.action.entries = [];
                 actionMenuTargetIndex = 0;
                 optionFamily = [];
+                lastMenuOptionSource = null;
+                menuOptionSource = null;
+                menuOptionSourceSequence += 1;
+                syncMenuSourcesFromRoot();
                 renderActionEntries();
                 invalidatePreview();
                 loadOptionFamily(optionRootId);
-                if (actionValidationLine && optionRootId === null) actionValidationLine.textContent = 'Choose a rostered root product.';
+                refreshMenuOptionSource();
+                if (actionValidationLine && optionRootId === null) actionValidationLine.textContent = 'Choose the product whose options you are offering.';
             });
             ctx.on(actionMenuSettingsList, 'input', function (event) {
                 var input = event.target;
@@ -2140,6 +2617,22 @@ window.NERO = window.NERO || {};
             ctx.on(actionMenuSettingsList, 'click', function (event) {
                 var button = event.target;
                 if (!button || !button.getAttribute) return;
+                // Per-menu Add choice / Add all remaining. The button names its
+                // own menu, so no global target selector is involved.
+                var addIndex = button.getAttribute('data-menu-add-choice');
+                if (addIndex !== null && addIndex !== undefined && !button.disabled) {
+                    var menuIndex = Number(addIndex);
+                    if (!isFinite(menuIndex) || Math.floor(menuIndex) !== menuIndex) return;
+                    var menuItem = actionMenuSettingsList.children[menuIndex];
+                    var picker = menuItem && menuItem.querySelector('[data-menu-product="' + menuIndex + '"]');
+                    addMenuChoice(menuIndex, picker);
+                    return;
+                }
+                var addAllIndex = button.getAttribute('data-menu-add-all');
+                if (addAllIndex !== null && addAllIndex !== undefined && !button.disabled) {
+                    addAllMenuChoices(Number(addAllIndex));
+                    return;
+                }
                 var operation = button.getAttribute('data-menu-operation');
                 var index = Number(button.getAttribute('data-menu-index'));
                 if (!operation || !isFinite(index) || Math.floor(index) !== index) return;
@@ -2147,15 +2640,17 @@ window.NERO = window.NERO || {};
                 else if (operation === 'down') reorderSelectMenu(index, 1, button);
                 else if (operation === 'remove') removeSelectMenu(index);
             });
+            // Collapsing a choice is view state only; remember it so a
+            // re-render (add, reorder, preview) keeps the same rows folded.
+            ctx.on(actionMenuSettingsList, 'toggle', function (event) {
+                var target = event && event.target;
+                if (!target || !target.getAttribute) return;
+                var productId = target.getAttribute('data-choice-product-id');
+                if (productId === null || productId === undefined) return;
+                expandedChoices[String(productId)] = target.hasAttribute
+                    ? target.hasAttribute('open') : !!target.open;
+            }, true);
             ctx.on(actionAddMenuButton, 'click', addSelectMenu);
-            ctx.on(actionMenuTargetSelect, 'change', function () {
-                var index = Number(actionMenuTargetSelect.value);
-                var counts = actionMenuCounts();
-                if (!isSelectAction() || !isFinite(index) || Math.floor(index) !== index ||
-                        index < 0 || index >= counts.length || counts[index] >= selectOptionsLimit()) return;
-                actionMenuTargetIndex = index;
-                renderActionEntries();
-            });
             ctx.on(actionAddButton, 'click', addActionEntry);
             // M3 workflow (non-forced progression): Products → Presentation →
             // Purchase Action → Preview → Publish. This is the only guided
@@ -2172,14 +2667,17 @@ window.NERO = window.NERO || {};
                 }
                 if (statusLine) statusLine.textContent = 'Continue with Presentation — build the message members will see.';
             });
-            ctx.on(actionEntryList, 'input', function (event) {
+            // Select Menu choices live inside their own menu groups, Buttons in
+            // the shared list, so the SAME delegated editors serve both
+            // containers. `container` is the list the event was delegated on.
+            function onActionEntryInput(container, event) {
                 var input = event.target;
                 if (!input || !input.getAttribute) return;
                 var field = input.getAttribute('data-action-field');
                 if (field !== 'label' && field !== 'description' && field !== 'emoji') return;
                 var parent = input.parentNode;
-                while (parent && parent !== actionEntryList && !parent.hasAttribute('data-action-entry')) parent = parent.parentNode;
-                if (!parent || parent === actionEntryList) return;
+                while (parent && parent !== container && !parent.hasAttribute('data-action-entry')) parent = parent.parentNode;
+                if (!parent || parent === container) return;
                 var index = parseInt(parent.getAttribute('data-action-entry'), 10);
                 if (!isFinite(index) || !draft.action.entries[index]) return;
                 draft.action.entries[index][field] = input.value;
@@ -2190,13 +2688,21 @@ window.NERO = window.NERO || {};
                     : (isProductSelect()
                         ? 'Select Menu configuration changed.'
                         : 'Button configuration changed.');
+            }
+            ctx.on(actionEntryList, 'input', function (event) { onActionEntryInput(actionEntryList, event); });
+            ctx.on(actionMenuSettingsList, 'input', function (event) {
+                // A menu's placeholder field is handled by the settings handler;
+                // anything carrying data-action-field is a choice field.
+                if (!event.target || !event.target.getAttribute) return;
+                if (event.target.getAttribute('data-menu-field')) return;
+                onActionEntryInput(actionMenuSettingsList, event);
             });
-            ctx.on(actionEntryList, 'change', function (event) {
+            function onActionEntryMenuChange(container, event) {
                 var select = event.target;
                 if (!select || !select.getAttribute || select.getAttribute('data-action-field') !== 'menu_index' || !hasMenuLayout()) return;
                 var parent = select.parentNode;
-                while (parent && parent !== actionEntryList && !parent.hasAttribute('data-action-entry')) parent = parent.parentNode;
-                if (!parent || parent === actionEntryList) return;
+                while (parent && parent !== container && !parent.hasAttribute('data-action-entry')) parent = parent.parentNode;
+                if (!parent || parent === container) return;
                 var index = parseInt(parent.getAttribute('data-action-entry'), 10);
                 var menuIndex = Number(select.value);
                 var counts = actionMenuCounts();
@@ -2211,25 +2717,47 @@ window.NERO = window.NERO || {};
                 invalidatePreview();
                 if (actionValidationLine) actionValidationLine.textContent =
                     'Choice moved to Select Menu ' + (menuIndex + 1) + '.';
-            });
-            ctx.on(actionEntryList, 'click', function (event) {
+            }
+            function onActionEntryClick(container, event) {
                 var button = event.target;
                 if (!button || !button.getAttribute) return;
                 var entryNode = button;
-                while (entryNode && entryNode !== actionEntryList && !entryNode.hasAttribute('data-action-entry')) entryNode = entryNode.parentNode;
-                if (entryNode && entryNode !== actionEntryList) showActionContext(parseInt(entryNode.getAttribute('data-action-entry'), 10));
+                while (entryNode && entryNode !== container && !entryNode.hasAttribute('data-action-entry')) entryNode = entryNode.parentNode;
+                if (entryNode && entryNode !== container) showActionContext(parseInt(entryNode.getAttribute('data-action-entry'), 10));
+                if (button.getAttribute('data-menu-add-choice') !== null ||
+                        button.getAttribute('data-menu-add-all') !== null ||
+                        button.getAttribute('data-menu-operation') !== null) {
+                    // The per-menu Add/Add all/order buttons have their own
+                    // handler; they are not choice-row operations.
+                    return;
+                }
                 var operation = button.getAttribute('data-action-operation');
                 var index = parseInt(button.getAttribute('data-action-index'), 10);
                 if (!operation || !isFinite(index) || !draft.action.entries[index]) return;
                 if (operation === 'up' || operation === 'down') {
                     var targetIndex = operation === 'up' ? index - 1 : index + 1;
-                    if (targetIndex < 0 || targetIndex >= draft.action.entries.length || !entryNode || entryNode === actionEntryList) return;
+                    if (targetIndex < 0 || targetIndex >= draft.action.entries.length || !entryNode || entryNode === container) return;
+                    if (container !== actionEntryList) {
+                        // Per-menu lists hold only ONE menu's choices, so their
+                        // rows are not contiguous in action.entries: swap the
+                        // two entries and re-render instead of moving DOM nodes.
+                        var neighbour = draft.action.entries[targetIndex];
+                        if (actionMenuIndex(neighbour) !== actionMenuIndex(entryNode
+                                ? draft.action.entries[index] : neighbour)) return;
+                        draft.action.entries[targetIndex] = draft.action.entries[index];
+                        draft.action.entries[index] = neighbour;
+                        renderActionEntries();
+                        showActionContext(targetIndex);
+                        invalidatePreview();
+                        if (actionValidationLine) actionValidationLine.textContent = 'Choice order changed.';
+                        return;
+                    }
                     var viewState = captureViewState(button);
                     var hadFocus = entryNode.contains(activeElement());
                     var adjacent = draft.action.entries[targetIndex];
                     draft.action.entries[targetIndex] = draft.action.entries[index];
                     draft.action.entries[index] = adjacent;
-                    moveListChild(actionEntryList, entryNode, targetIndex);
+                    moveListChild(container, entryNode, targetIndex);
                     refreshActionEntryOrderDom();
                     showActionContext(targetIndex);
                     invalidatePreview();
@@ -2249,13 +2777,33 @@ window.NERO = window.NERO || {};
                 if (actionValidationLine) actionValidationLine.textContent = isSelectAction()
                     ? 'Select entry order changed.'
                     : 'Button order changed.';
+            }
+            ctx.on(actionEntryList, 'click', function (event) { onActionEntryClick(actionEntryList, event); });
+            // Select Menu choice rows carry the identical data-action-operation
+            // controls, so the same editors run for the per-menu lists.
+            ctx.on(actionMenuSettingsList, 'click', function (event) {
+                onActionEntryClick(actionMenuSettingsList, event);
             });
+            ctx.on(actionEntryList, 'change', function (event) { onActionEntryMenuChange(actionEntryList, event); });
+            ctx.on(actionMenuSettingsList, 'change', function (event) { onActionEntryMenuChange(actionMenuSettingsList, event); });
 
+            // The selected product for an option-based design is restored from
+            // THREE places, most explicit first, so a product with ZERO child
+            // options keeps its selection across save and reload:
+            //   1. the per-menu source persisted with each Select Menu,
+            //   2. the option_of_id of any saved choice (legacy designs),
+            //   3. nothing — the design simply has no selection yet.
             function inferOptionRoot(action) {
-                if (!action || action.kind !== 'option_select' || !action.entries || !action.entries.length) return null;
+                if (!action || action.kind !== 'option_select') return null;
+                var menus = Array.isArray(action.menus) ? action.menus : [];
+                for (var m = 0; m < menus.length; m += 1) {
+                    var source = menuSourceOf(menus[m]);
+                    if (source.type === 'options') return source.rootId;
+                }
+                var entries = Array.isArray(action.entries) ? action.entries : [];
                 var rootId = null;
-                for (var i = 0; i < action.entries.length; i += 1) {
-                    var option = productById(Number(action.entries[i].product_id));
+                for (var i = 0; i < entries.length; i += 1) {
+                    var option = productById(Number(entries[i].product_id));
                     if (!option || option.option_of_id == null) return null;
                     var candidate = Number(option.option_of_id);
                     if (rootId !== null && rootId !== candidate) return null;
@@ -2293,7 +2841,11 @@ window.NERO = window.NERO || {};
                         return false;
                     }
                     draft.action.menus = draft.action.menus.map(function (menu, index) {
-                        return { placeholder: String(menu.placeholder || ('Select Menu ' + (index + 1) + '…')) };
+                        var restored = { placeholder: String(menu.placeholder || ('Select Menu ' + (index + 1) + '…')) };
+                        if (Number.isInteger(menu.option_of_id) && menu.option_of_id > 0) {
+                            restored.option_of_id = menu.option_of_id;
+                        }
+                        return restored;
                     });
                     draft.action.entries.forEach(function (entry) {
                         if (!entry || typeof entry !== 'object') return;
@@ -2316,6 +2868,9 @@ window.NERO = window.NERO || {};
                 if (templateSelect) templateSelect.value = draftSourceName;
                 optionFamilySequence += 1;
                 optionFamily = [];
+                lastMenuOptionSource = null;
+                menuOptionSource = null;
+                menuOptionSourceSequence += 1;
                 optionRootId = inferOptionRoot(draft.action);
                 if (applyPresentationDocument && model) {
                     applyPresentationDocument(model.fromApiDocument(
@@ -2333,8 +2888,9 @@ window.NERO = window.NERO || {};
                 invalidatePreview('Loaded saved design.');
                 if (optionRootId !== null) loadOptionFamily(optionRootId);
                 else if (draft.action.kind === 'option_select' && draft.action.entries.length && actionValidationLine) {
-                    actionValidationLine.textContent = 'Select Menu option entries are retained, but their root product is not present in the live direct-option relationships.';
+                    actionValidationLine.textContent = 'These choices are kept, but the product they belong to is no longer in this design. Add that product back, or choose the product again.';
                 }
+                refreshMenuOptionSource();
                 if (draft.products.length) showProductContext(draft.products[0]);
                 else if (draft.action.entries.length) showActionContext(0);
                 else setContextInspector('Design loaded', ['Configure products and actions in the center workspace.']);
@@ -2355,6 +2911,10 @@ window.NERO = window.NERO || {};
                 optionFamily = [];
                 actionMenuTargetIndex = 0;
                 optionFamilySequence += 1;
+                lastMenuOptionSource = null;
+                menuOptionSource = null;
+                menuOptionSourceSequence += 1;
+                expandedChoices = Object.create(null);
                 if (designNameInput) designNameInput.value = '';
                 if (templateSelect) templateSelect.value = '';
                 if (modeSelect) modeSelect.value = 'per_product';
@@ -2414,7 +2974,9 @@ window.NERO = window.NERO || {};
                         refreshDirtyState();
                         setDesignStatus('Saved the submitted snapshot; newer edits remain unsaved.');
                     }
+                    rememberLastDesign(record.id);
                     updateDesignControls();
+                    announceDesignSaved(record);
                 }).catch(function (error) {
                     if (destroyed || ctx.isDestroyed() || requestSequence !== saveRequestSequence) return;
                     // A save for a Design deleted meanwhile must not replace the delete's outcome with its error.
@@ -2476,6 +3038,7 @@ window.NERO = window.NERO || {};
                     designListRequestSequence += 1;
                     savedDesigns = savedDesigns.filter(function (item) { return Number(item.id) !== deletingId; });
                     // Clear the selection only while it still names the deleted Design; keep a newer choice.
+                    if (lastDesignId() === String(deletingId)) rememberLastDesign(null);
                     if (designSelect && Number(designSelect.value) === deletingId) setDesignSelection('');
                     renderSavedDesigns();
                     if (Number(currentDesignId) === deletingId) resetToNewDesign();

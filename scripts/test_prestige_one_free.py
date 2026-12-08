@@ -109,6 +109,10 @@ class PrestigeOneApiTests(unittest.TestCase):
         for url in ("/shop", "/api/shop/items"):
             with self.subTest(url=url):
                 html = self.client.get(url).get_data(as_text=True)
+                # Start at the first data cell: "Prestige 1"/"Prestige 2" also
+                # appear in the Add form's Prestige-tier <select> before the
+                # table, so an unscoped index would land on an <option>.
+                html = html[html.index('<td>'):] if '<td>' in html else html
                 start = html.index("Prestige 1")
                 self.assertIn("Free", html[start:html.index("</tr>", start)])
                 start = html.index("Prestige 2")

@@ -1,4 +1,11 @@
 .sd-shell { --mb2-radius: 12px; --sd-sticky-top: calc(53px + 16px); display: grid; gap: 12px; }
+
+/* The page toggles sections with the `hidden` attribute (Design Check mode
+   switches, Select Menu-only panels). Several of those same nodes carry a
+   display:flex/grid rule below, and an author display declaration beats the
+   user-agent `[hidden] { display: none }` rule — which is how hidden controls
+   stayed on screen. Scope the reset to this page so nothing else changes. */
+#sd-root [hidden] { display: none !important; }
 .sd-header .sd-intro { margin: 6px 0 0; color: var(--text2); }
 .sd-workbench { display: grid; grid-template-columns: minmax(225px, .72fr) minmax(560px, 2fr) minmax(255px, .82fr); gap: 12px; align-items: start; }
 .sd-context, .sd-inspector-panel { display: grid; gap: 11px; min-width: 0; position: sticky; top: var(--sd-sticky-top); max-height: calc(100vh - var(--sd-sticky-top) - 16px); overflow-y: auto; align-content: start; }
@@ -73,10 +80,30 @@
 .sd-action-menu-heading { grid-column: 1 / -1; display: flex; align-items: center; gap: 10px; }
 .sd-action-menu-title { margin: 0; font-size: 14px; }
 .sd-action-menu-count { color: var(--text3); font-size: 12px; }
+/* Names the product a menu's choices come from, right in that menu's heading,
+   so "Options of one product" is never ambiguous when several menus exist. */
+.sd-action-menu-source { color: var(--text3); font-size: 12px; }
 .sd-action-menu .sd-action-field-label { min-width: 0; }
 .sd-action-menu .sd-action-input { width: 100%; }
 .sd-action-menu-controls { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
 .sd-action-menu-badge { grid-column: 2; justify-self: start; padding: 2px 8px; border: 1px solid var(--border); border-radius: 999px; color: var(--text2); font-size: 11px; }
+
+/* ── Per-menu choice groups ─────────────────────────────────────────────
+   Every Select Menu owns its choices: its own local list, its own 1…n
+   numbering, its own count and its own Add choice action. The choice
+   elements themselves are the same entry rows rendered into this list. */
+.sd-action-menu-choices { grid-column: 1 / -1; display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.sd-action-menu-empty { color: var(--text3); font-size: 12px; padding: 2px 0; }
+.sd-action-choice { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0; border: 1px solid var(--border); border-radius: 7px; background: var(--bg2); }
+.sd-action-choice > summary { cursor: pointer; padding: 6px 10px; font-size: 12px; color: var(--text2); list-style: none; display: flex; align-items: center; gap: 8px; min-width: 0; }
+.sd-action-choice > summary::-webkit-details-marker { display: none; }
+.sd-action-choice > summary::before { content: "▸"; display: inline-block; transition: transform .15s ease; opacity: .7; }
+.sd-action-choice[open] > summary::before { transform: rotate(90deg); }
+.sd-action-choice-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sd-action-choice > .sd-action-entry { border: 0; border-top: 1px solid var(--border); border-radius: 0 0 7px 7px; background: transparent; }
+.sd-action-menu-add-row { grid-column: 1 / -1; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.sd-action-menu-add-row select { flex: 1 1 200px; min-width: 0; max-width: 340px; }
+.sd-action-full-note { grid-column: 1 / -1; color: var(--warning, #d29922); font-size: 12px; }
 .sd-action-entry { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr)); gap: 10px; align-items: end; border: 1px solid var(--border); border-radius: 8px; padding: 12px; background: var(--bg2); }
 .sd-action-entry-heading { display: grid; grid-template-columns: 24px 1fr; gap: 2px 8px; align-items: center; min-width: 0; }
 .sd-action-index { color: var(--text3); }
@@ -235,4 +262,19 @@ ul.sd-readiness li.sd-ready-warn::before { content: "⚠ "; color: #e8c56a; }
 @media (max-width: 1180px) {
     .sd-studio-grid { grid-template-columns: 1fr; }
     .sd-canvas-column { position: static; }
+}
+
+/* ── Mobile: keep the Select Menu groups and choice rows usable ─────────
+   Below 520px every Select Menu is a single column, so its choice list,
+   its Add choice row and the entry fields stack instead of scrolling
+   sideways. Targets stay at the existing touch size. */
+@media (max-width: 520px) {
+    .sd-action-menu { padding: 10px; gap: 8px; }
+    .sd-action-menu-add-row { display: grid; grid-template-columns: 1fr; }
+    .sd-action-menu-add-row select { max-width: none; width: 100%; }
+    .sd-action-menu-add-row .btn { width: 100%; }
+    .sd-action-add-row select { min-width: 0; max-width: none; width: 100%; }
+    .sd-action-choice > summary { min-height: 34px; }
+    .sd-action-entry { gap: 8px; padding: 10px; }
+    .sd-action-controls { flex-wrap: wrap; justify-content: flex-start; }
 }

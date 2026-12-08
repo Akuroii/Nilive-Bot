@@ -108,8 +108,17 @@ class FreeVIShopApiTests(unittest.TestCase):
                 response = self.client.get(url)
                 self.assertEqual(response.status_code, 200)
                 html = response.get_data(as_text=True)
-                start = html.index("Free Booster VI")
-                row = html[start:html.index("</tr>", start)]
+                # Scope the search to the product TABLE: the Add form's parent
+                # <select> also lists every root product by name, so a bare
+                # html.index(name) can land on an <option> instead of the row.
+                # Start at the first data cell: every product NAME also appears
+                # earlier in the Add form's parent <select> and in the table's
+                # data-parent-names attribute, so an unscoped index would land
+                # on an <option> or an attribute instead of the row. Both the
+                # full page and the htmx partial start their rows at <td>.
+                table = html[html.index('<td>'):] if '<td>' in html else html
+                start = table.index("Free Booster VI")
+                row = table[start:table.index("</tr>", start)]
                 self.assertIn("Free", row)
                 self.assertIn("While boosting", row)
                 self.assertNotIn("Permanent", row)

@@ -48,120 +48,8 @@
         </aside>
 
         <main class="sd-main-workspace" aria-label="Shop design workspace">
-            <div class="sd-studio-grid">
-                <section class="card sd-layers-column" aria-label="Message layers">
-                    <section id="sd-presentation" class="sd-presentation" aria-labelledby="sd-presentation-title">
-                        <div class="sd-section-heading">
-                            <div>
-                                <h2 id="sd-presentation-title">Presentation</h2>
-                                <p class="sd-muted">Message content and embeds; the combined draft is resolved in the live preview beside it.</p>
-                            </div>
-                            <label class="sd-filter-label" for="sd-mode">Mode</label>
-                            <select id="sd-mode" class="form-input">
-                                <option value="per_product">Product cards (one Discord message)</option>
-                                <option value="frame">Shop banner (static)</option>
-                            </select>
-                        </div>
-                        <p id="sd-mode-hint" class="sd-muted">Product cards (one Discord message): product-specific embeds are repeated within one Discord message.</p>
-                        <p class="sd-muted">Structure: Message → Embeds → Fields inside an Embed. Fields are not product categories, and adding another Embed does not create another Discord message.</p>
-                        <div class="sd-template-row">
-                            <label class="sd-filter-label" for="sd-template">Start from template</label>
-                            <select id="sd-template" class="form-input"><option value="">Blank presentation</option></select>
-                        </div>
-                        <div class="sd-editor-grid">
-                            <nav class="sd-embed-rail" aria-label="Embed structure">
-                                <h3>Embeds</h3>
-                                <div id="sd-embed-rail"></div>
-                            </nav>
-                        </div>
-                    </section>
-
-                    <section id="sd-action" class="sd-action" aria-labelledby="sd-action-title">
-                        <div class="sd-section-heading">
-                            <div>
-                                <h2 id="sd-action-title">Purchase action</h2>
-                                <p id="sd-action-help" class="sd-muted">Map rostered root products to green buttons. This only configures the in-memory action and never executes a purchase.</p>
-                            </div>
-                        </div>
-                        <div class="sd-action-add-row">
-                            <label class="sd-filter-label" for="sd-action-kind">Action kind</label>
-                            <select id="sd-action-kind" class="form-input">
-                                <option value="buttons">Buttons</option>
-                                <option value="select_menu">Select Menu</option>
-                            </select>
-                            <label id="sd-action-source-label" class="sd-filter-label" for="sd-action-source">Choice source</label>
-                            <select id="sd-action-source" class="form-input">
-                                <option value="products">Products in this design</option>
-                                <option value="options">Options of one selected root product</option>
-                            </select>
-                            <span id="sd-action-source-hint" class="sd-muted">Applies to all Select Menus in this design.</span>
-                            <label id="sd-action-entry-label" class="sd-filter-label" for="sd-action-product">Product in this design</label>
-                            <select id="sd-action-product" class="form-input"></select>
-                            <button id="sd-action-add" class="btn btn-secondary" type="button">Add button</button>
-                        </div>
-                        <div id="sd-action-option-root-row" class="sd-action-add-row" hidden>
-                            <label class="sd-filter-label" for="sd-action-option-root">Root product</label>
-                            <select id="sd-action-option-root" class="form-input"></select>
-                            <span class="sd-muted">Options are loaded from this root’s direct family and the root itself is never a choice.</span>
-                        </div>
-                        <div id="sd-action-select-settings" class="sd-action-select-settings" hidden>
-                            <div class="sd-action-add-row sd-action-menu-toolbar">
-                                <strong>Select Menus</strong>
-                                <span id="sd-action-menu-count" class="sd-muted">1 of 5 Select Menus</span>
-                                <button id="sd-action-add-menu" class="btn btn-secondary" type="button">Add Select Menu</button>
-                            </div>
-                            <ol id="sd-action-menus" class="sd-action-menu-list" aria-label="Ordered Select Menus"></ol>
-                            <div id="sd-action-menu-target-row" class="sd-action-add-row" hidden>
-                                <label class="sd-filter-label" for="sd-action-menu-target">Add new choice to</label>
-                                <select id="sd-action-menu-target" class="form-input"></select>
-                                <span id="sd-action-menu-hint" class="sd-muted">Each menu accepts 1–25 choices; Discord allows up to five component rows.</span>
-                            </div>
-                            <p class="sd-muted">Each Select Menu accepts one choice at a time; selecting from any menu routes only that choice to the existing Shop purchase flow. Discord allows 1–25 options per menu and up to five component rows per message.</p>
-                        </div>
-                        <ol id="sd-action-entries" class="sd-action-list" aria-label="Ordered purchase action entries"></ol>
-                        <div class="sd-action-footer">
-                            <span class="sd-muted">Uses the existing read-only Shop design pipeline; no publication. The Design Check panel refreshes automatically as you edit.</span>
-                        </div>
-                    </section>
-                </section>
-
-                <section id="sd-preview" class="card sd-preview sd-canvas-column" aria-labelledby="sd-preview-title">
-                    <div class="sd-section-heading">
-                        <div>
-                            <h2 id="sd-preview-title">Live preview</h2>
-                            <p class="sd-muted">Resolved by the existing Shop preview pipeline and refreshed automatically as you edit. Read-only; no purchase is executed.</p>
-                        </div>
-                    </div>
-                    <section id="sd-design-check" class="sd-design-check" aria-labelledby="sd-design-check-title">
-                        <h3 id="sd-design-check-title">Design Check</h3>
-                        <p id="sd-design-check-status" class="sd-check-line" role="status" aria-live="polite" data-check-state="checking">Checking the design automatically…</p>
-                        <div id="sd-validation" class="sd-muted" role="status" aria-live="polite"></div>
-                        <div id="sd-action-validation" class="sd-muted" role="status" aria-live="polite">Add rostered products to configure an action.</div>
-                        <span id="sd-preview-status" class="sd-muted" role="status" aria-live="polite">Configure products and a purchase action to preview.</span>
-                    </section>
-                    <div class="sp-preview-frame">
-                        <div id="sd-preview-mount" class="sp-preview-mount eb-preview-box"></div>
-                        <div id="sd-preview-purchase" class="sp-purchase" hidden></div>
-                    </div>
-                    <div class="sd-preview-details">
-                        <section class="sd-preview-detail" aria-labelledby="sd-preview-warnings-title">
-                            <h3 id="sd-preview-warnings-title">Preview warnings</h3>
-                            <div id="sd-preview-warnings" class="sp-warnings" role="status" aria-live="polite">
-                                <div class="sp-muted">No preview yet.</div>
-                            </div>
-                        </section>
-                        <section class="sd-preview-detail" aria-labelledby="sd-preview-tokens-title">
-                            <h3 id="sd-preview-tokens-title">Resolved tokens</h3>
-                            <div id="sd-preview-tokens" class="sp-tokens">
-                                <div class="sp-muted">No resolution yet.</div>
-                            </div>
-                        </section>
-                    </div>
-                </section>
-            </div>
-
-            <details class="card sd-data-panel" open>
-                <summary class="sd-data-panel-summary">Products — catalog &amp; roster</summary>
+            <details class="card sd-data-panel">
+                <summary class="sd-data-panel-summary">Step 1 · Products — pick what this shop sells</summary>
                 <div class="sd-grid">
                     <section class="card sd-catalog" aria-labelledby="sd-catalog-title">
                         <div class="sd-section-heading">
@@ -194,15 +82,129 @@
                             <div id="sd-category-status" class="sd-muted" role="status" aria-live="polite"></div>
                             <ul id="sd-category-list" class="sd-category-list" aria-label="Categories"></ul>
                         </details>
+
+            <div class="sd-studio-grid">
+                <section class="card sd-layers-column" aria-label="Message layers">
+                    <section id="sd-presentation" class="sd-presentation" aria-labelledby="sd-presentation-title">
+                        <div class="sd-section-heading">
+                            <div>
+                                <h2 id="sd-presentation-title">Step 2 · Presentation</h2>
+                                <p class="sd-muted">Message content and embeds; the combined draft is resolved in the live preview beside it.</p>
+                            </div>
+                            <label class="sd-filter-label" for="sd-mode">Mode</label>
+                            <select id="sd-mode" class="form-input">
+                                <option value="per_product">Product cards (one Discord message)</option>
+                                <option value="frame">Shop banner (static)</option>
+                            </select>
+                        </div>
+                        <p id="sd-mode-hint" class="sd-muted">Product cards (one Discord message): product-specific embeds are repeated within one Discord message.</p>
+                        <p class="sd-muted">Structure: Message → Embeds → Fields inside an Embed. Fields are not product categories, and adding another Embed does not create another Discord message.</p>
+                        <div class="sd-template-row">
+                            <label class="sd-filter-label" for="sd-template">Start from template</label>
+                            <select id="sd-template" class="form-input"><option value="">Blank presentation</option></select>
+                        </div>
+                        <div class="sd-editor-grid">
+                            <nav class="sd-embed-rail" aria-label="Embed structure">
+                                <h3>Embeds</h3>
+                                <div id="sd-embed-rail"></div>
+                            </nav>
+                        </div>
+                    </section>
+
+                    <section id="sd-action" class="sd-action" aria-labelledby="sd-action-title">
+                        <div class="sd-section-heading">
+                            <div>
+                                <h2 id="sd-action-title">Step 3 · Purchase action</h2>
+                                <p id="sd-action-help" class="sd-muted">Choose what members can buy from this message: one button per product, or a dropdown of choices. This configures the saved design; it never runs a purchase.</p>
+                            </div>
+                        </div>
+                        <div class="sd-action-add-row">
+                            <label class="sd-filter-label" for="sd-action-kind">Action kind</label>
+                            <select id="sd-action-kind" class="form-input">
+                                <option value="buttons">Buttons</option>
+                                <option value="select_menu">Select Menu</option>
+                            </select>
+                            <label id="sd-action-source-label" class="sd-filter-label" for="sd-action-source">What the choices are</label>
+                            <select id="sd-action-source" class="form-input">
+                                <option value="products">Products in this design</option>
+                                <option value="options">Options of one product</option>
+                            </select>
+                            <span id="sd-action-source-hint" class="sd-muted">Used by every Select Menu in this design.</span>
+                        </div>
+                        <!-- Buttons only: one button per product. Each Select
+                             Menu owns its own Add choice row instead. -->
+                        <div id="sd-action-button-row" class="sd-action-add-row">
+                            <label id="sd-action-entry-label" class="sd-filter-label" for="sd-action-product">Product in this design</label>
+                            <select id="sd-action-product" class="form-input"></select>
+                            <button id="sd-action-add" class="btn btn-secondary" type="button">Add button</button>
+                        </div>
+                        <div id="sd-action-option-root-row" class="sd-action-add-row" hidden>
+                            <label class="sd-filter-label" for="sd-action-option-root">Product whose options you are offering</label>
+                            <select id="sd-action-option-root" class="form-input"></select>
+                            <span class="sd-muted">The choices are this product’s own options. The product itself is not a choice.</span>
+                        </div>
+                        <div id="sd-action-select-settings" class="sd-action-select-settings" hidden>
+                            <div class="sd-action-add-row sd-action-menu-toolbar">
+                                <strong>Select Menus</strong>
+                                <span id="sd-action-menu-count" class="sd-muted">1 of 5 Select Menus</span>
+                                <button id="sd-action-add-menu" class="btn btn-secondary" type="button">Add Select Menu</button>
+                            </div>
+                            <ol id="sd-action-menus" class="sd-action-menu-list" aria-label="Ordered Select Menus"></ol>
+                            <p id="sd-action-menu-hint" class="sd-muted">Every Select Menu has its own choice list, its own numbering and its own Add choice button. Discord allows 1–25 choices per menu, and up to five component rows (that is, five Select Menus) per message.</p>
+                        </div>
+                        <!-- Buttons only: the ordered button list. Select
+                             Menus render one list per menu instead. -->
+                        <ol id="sd-action-entries" class="sd-action-list" aria-label="Ordered purchase button entries"></ol>
+                        <div class="sd-action-footer">
+                            <span class="sd-muted">Design Check re-runs automatically as you edit, using the same rules publication applies.</span>
+                        </div>
+                    </section>
+                </section>
+
+                <section id="sd-preview" class="card sd-preview sd-canvas-column" aria-labelledby="sd-preview-title">
+                    <div class="sd-section-heading">
+                        <div>
+                            <h2 id="sd-preview-title">Live preview</h2>
+                            <p class="sd-muted">Resolved by the existing Shop preview pipeline and refreshed automatically as you edit. Read-only; no purchase is executed.</p>
+                        </div>
+                    </div>
+                    <section id="sd-design-check" class="sd-design-check" aria-labelledby="sd-design-check-title">
+                        <h3 id="sd-design-check-title">Design Check</h3>
+                        <p id="sd-design-check-status" class="sd-check-line" role="status" aria-live="polite" data-check-state="checking">Checking the design automatically…</p>
+                        <div id="sd-validation" class="sd-muted" role="status" aria-live="polite"></div>
+                        <div id="sd-action-validation" class="sd-muted" role="status" aria-live="polite">Add products in Step 1 to configure an action.</div>
+                        <span id="sd-preview-status" class="sd-muted" role="status" aria-live="polite">Configure products and a purchase action to preview.</span>
+                    </section>
+                    <div class="sp-preview-frame">
+                        <div id="sd-preview-mount" class="sp-preview-mount eb-preview-box"></div>
+                        <div id="sd-preview-purchase" class="sp-purchase" hidden></div>
+                    </div>
+                    <div class="sd-preview-details">
+                        <section class="sd-preview-detail" aria-labelledby="sd-preview-warnings-title">
+                            <h3 id="sd-preview-warnings-title">Preview warnings</h3>
+                            <div id="sd-preview-warnings" class="sp-warnings" role="status" aria-live="polite">
+                                <div class="sp-muted">No preview yet.</div>
+                            </div>
+                        </section>
+                        <section class="sd-preview-detail" aria-labelledby="sd-preview-tokens-title">
+                            <h3 id="sd-preview-tokens-title">Resolved tokens</h3>
+                            <div id="sd-preview-tokens" class="sp-tokens">
+                                <div class="sp-muted">No resolution yet.</div>
+                            </div>
+                        </section>
+                    </div>
+                </section>
+            </div>
+
                     </section>
 
                     <section class="card sd-roster-card" aria-labelledby="sd-roster-title">
                         <div class="sd-section-heading">
-                            <h2 id="sd-roster-title">Ordered product roster</h2>
+                            <h2 id="sd-roster-title">Products in this design</h2>
                             <span id="sd-roster-count" class="sd-count">0 products</span>
                         </div>
-                        <p class="sd-muted">Products appear in this order in the draft. Reordering changes only the in-memory roster.</p>
-                        <ol id="sd-roster" class="sd-roster-list" aria-label="Ordered root product IDs"></ol>
+                        <p class="sd-muted">These products appear in this order in the message. Reordering only changes this list — the products themselves are untouched.</p>
+                        <ol id="sd-roster" class="sd-roster-list" aria-label="Products in this design, in message order"></ol>
                         <div id="sd-roster-empty" class="sd-empty">Add products from the live catalog to begin.</div>
                         <div class="sd-workflow-continue">
                             <button id="sd-continue-presentation" class="btn btn-secondary" type="button" hidden>Continue to Presentation →</button>
@@ -213,8 +215,8 @@
                             <p class="sd-muted">Preparation is explicit and owner-only. Preview and publication never create or delete emojis. Each server can account for up to 100 active or recovering assets; those old assets still count even after their aliases move. If an acknowledged retry finds changed source bytes, the alias moves to the newly prepared asset and the old uncertain attempt remains for reconciliation.</p>
                             <div class="sd-roster-actions">
                                 <button id="sd-emoji-prepare-selected" class="btn btn-secondary" type="button" disabled>Prepare selected</button>
-                                <button id="sd-emoji-prepare-all" class="btn btn-secondary" type="button" disabled>Prepare roster</button>
-                                <button id="sd-emoji-reconcile" class="btn btn-secondary" type="button" disabled>Reconcile roster</button>
+                                <button id="sd-emoji-prepare-all" class="btn btn-secondary" type="button" disabled>Prepare images</button>
+                                <button id="sd-emoji-reconcile" class="btn btn-secondary" type="button" disabled>Check images</button>
                             </div>
                             <label class="sd-muted" for="sd-emoji-retry-uncertain">
                                 <input id="sd-emoji-retry-uncertain" type="checkbox">

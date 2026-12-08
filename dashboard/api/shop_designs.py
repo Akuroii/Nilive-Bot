@@ -74,9 +74,11 @@ from dashboard.permissions import (
 )
 from dashboard.api import api_bp
 import utils.shop_publisher as SP
+from utils.currency import get_currency_config
 from dashboard.api.shop_publisher import (
     _collect_ids, _row_dict, _PRODUCT_TOKEN_COLUMNS, _PRODUCT_DICT_KEYS,
 )
+from utils.shop_publication import readiness_blocking_errors
 
 _NAME_MAX = 100
 _SOURCE_MAX = 100
@@ -115,6 +117,37 @@ def _not_found(code, path):
         "error": "Not found.",
         "problems": [_problem(code, path, "Not found.")],
     }), 404
+
+
+def _publish_problems(design, guild_id, draft_problems):
+    """Everything that would still block PUBLICATION of this design.
+
+    `draft_problems` is only the Step 0 completeness/integrity list. The publish
+    gate additionally refuses a design whose resolved message breaches Discord's
+    limits (for example product cards that fan out to more than 10 embeds) or
+    that resolves to nothing sendable ("Nothing to send"). Reporting both here
+    keeps the dashboard's readiness honest — it can never say "valid" for a
+    design the publish route will reject.
+
+    Read-only: the same pure resolver the preview/publish paths use, no rows
+    written, no Discord call.
+    """
+    problems = list(draft_problems or [])
+    seen = {problem.get("code") for problem in problems}
+    try:
+        rows_by_id = _rows_by_id(guild_id, _collect_ids(design))
+        resolved = SP.preview_design(design, rows_by_id,
+                                     run_async(get_currency_config(guild_id)))
+        for problem in readiness_blocking_errors(resolved.get("warnings") or []):
+            if problem.get("code") in seen:
+                continue
+            seen.add(problem.get("code"))
+            problems.append(problem)
+    except Exception:  # noqa: BLE001 - readiness must never fail a save
+        # An unresolvable draft is already covered by draft_problems; the
+        # authoritative gate still runs at Preview and Publish.
+        pass
+    return problems
 
 
 def _plain_int(value):
@@ -195,7 +228,11 @@ def api_shop_designs_list():
         wanted.update(_collect_ids(record["design"]))
     rows_by_id = _rows_by_id(guild_id, wanted)
     for record in designs:
-        record["draft_problems"] = SP.validate_design(record["design"], rows_by_id)
+        problems = SP.validate_design(record["design"], rows_by_id)
+        record["draft_problems"] = problems
+        # Publish-level blockers (embed fan-out, nothing to send, …) belong in
+        # the SAME derived list: that is what the Publish panel reads.
+        record["draft_problems"] = _publish_problems(record["design"], guild_id, problems)
     return jsonify({"success": True, "designs": designs})
 
 
@@ -318,6 +355,10 @@ def api_shop_designs_save():
                                   deferred=draft_problems)
     if problems:
         return _bad_request(problems)
+    # The reply's draft_problems must describe EVERYTHING still blocking
+    # publication (the save still succeeds — this is a draft), otherwise the
+    # Publish panel would keep saying the design is ready.
+    draft_problems = _publish_problems(draft, guild_id, draft_problems)
 
     payload = json.dumps(draft)
 

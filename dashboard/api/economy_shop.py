@@ -314,16 +314,29 @@ def shop_items_partial():
 
     async def fetch():
         async with aiosqlite.connect(DB_PATH) as db:
+            # `option_of_id` is appended LAST so every existing r[index] in this
+            # function keeps its meaning; it drives the Parent column below.
             cursor = await db.execute("""
                 SELECT id, name, description, price, type,
                        role_id, duration_hours, featured, enabled,
-                       price_diamonds, icon_url, rarity, prestige_tier
+                       price_diamonds, icon_url, rarity, prestige_tier,
+                       option_of_id
                 FROM shop_items WHERE guild_id = ?
                 ORDER BY featured DESC, created_at DESC
             """, (guild_id,))
             return await cursor.fetchall()
 
     rows = run_async(fetch())
+    # Child options show their parent by name; one extra read, no N+1.
+    parent_names = {}
+    if any(r[13] is not None for r in rows):
+        async def fetch_parent_names():
+            async with aiosqlite.connect(DB_PATH) as db:
+                cursor = await db.execute(
+                    "SELECT id, name FROM shop_items WHERE guild_id = ?",
+                    (guild_id,))
+                return await cursor.fetchall()
+        parent_names = {row[0]: row[1] for row in run_async(fetch_parent_names())}
     # Rank Card foundation: rarity badge colors on the admin table —
     # matches the tier ordering in utils/item_catalog.py, using the
     # dashboard's existing badge classes (no new CSS needed).
@@ -390,6 +403,9 @@ def shop_items_partial():
             f"<td>{type_display}</td>"
             f"<td>{dur}</td>"
             f"<td><span class='badge {status}'>{label}</span></td>"
+            f"<td class='text-muted'>"
+            f"{('Option of ' + _esc(parent_names.get(r[13]) or ('#' + str(r[13])))) if r[13] is not None else '—'}"
+            f"</td>"
             f"<td>"
             # r[0] (item id) is an INTEGER from the DB, interpolated raw into
             # the inline onclick exactly like the members partial's
@@ -401,10 +417,14 @@ def shop_items_partial():
             f"hx-delete='/api/shop/item/{r[0]}' "
             f"hx-confirm='Delete this item?' "
             f"hx-target='closest tr' "
-            f"hx-swap='outerHTML'>Delete</button></td>"
+            f"hx-swap='outerHTML' "
+            # htmx never swaps an error response: surface the API's own 409
+            # wording (a root product with options cannot be deleted) instead
+            # of leaving the Delete button looking broken.
+            f"hx-on::response-error='reportShopDeleteError(event)'>Delete</button></td>"
             f"</tr>"
         )
-    return html or "<tr><td colspan='7' class='empty'>No shop items yet</td></tr>"
+    return html or "<tr><td colspan='8' class='empty'>No shop items yet</td></tr>"
 
 
 @api_bp.route("/shop/item/<int:item_id>", methods=["DELETE"])

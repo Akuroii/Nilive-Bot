@@ -136,6 +136,30 @@
                 </select>
                 <div class="form-hint">Primary sort order on the rank card's item grid</div>
             </div>
+            <!-- Optional parent: creates this product as a child OPTION of a
+                 root product. Only roots are offered (options are one level
+                 deep), and the relationship is immutable after creation — the
+                 edit path preserves it. Options are what a Shop Designer
+                 "Options of one product" Select Menu offers as choices. -->
+            <div class="form-group" id="item-parent-create-field">
+                <label class="form-label">Parent product (optional)</label>
+                <select class="form-input" id="item-parent">
+                    <option value="">Standalone product</option>
+                    {% for parent in option_parents %}
+                    <option value="{{ parent[0] }}">{{ parent[1] }}</option>
+                    {% endfor %}
+                </select>
+                <div class="form-hint" id="item-parent-hint">
+                    Choose a product to make this an option of it — for example a
+                    colour variant. The parent cannot be deleted while it has options.
+                </div>
+            </div>
+            <div class="form-group" id="item-parent-edit-field" style="display:none;">
+                <label class="form-label">Parent product (fixed)</label>
+                <input class="form-input" id="item-parent-readonly" type="text" readonly tabindex="-1"
+                       style="opacity:.72;cursor:not-allowed;">
+                <div class="form-hint">A product's parent cannot be changed after it is created.</div>
+            </div>
             <div class="form-group"
                  style="grid-column:1/-1;">
                 <label class="form-label">Description</label>
@@ -174,18 +198,27 @@
 
     <div class="card">
         <div class="card-title"><svg class="card-title-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#nero-i-shop"></use></svg> Shop Items</div>
+        <p class="text-muted text-sm" style="margin-bottom:12px;">
+            Products marked <strong>Option of …</strong> are child options: they can be
+            offered as choices inside a Shop Designer Select Menu, and they are never
+            listed as standalone products.{% if active_child_count %}
+            {{ active_child_count }} option{{ '' if active_child_count == 1 else 's' }} currently exist.{% endif %}
+        </p>
         <div class="table-wrap">
             <table class="table">
                 <thead>
                     <tr>
                         <th>Name</th><th>Description</th>
                         <th>Price</th><th>Type</th>
-                        <th>Duration</th><th>Status</th><th></th>
+                        <th>Duration</th><th>Status</th>
+                        <th>Parent</th><th></th>
                     </tr>
                 </thead>
                 <tbody hx-get="/api/shop/items"
                        hx-trigger="load"
-                       hx-swap="innerHTML">
+                       hx-swap="innerHTML"
+                       id="shop-items-body"
+                       data-parent-names="{{ option_parent_names|tojson|forceescape }}">
                     {# Finalized type display names (fallback render only; the
                        htmx partial in dashboard/api/economy_shop.py is the
                        authoritative view). item[10] is prestige_tier. #}
@@ -227,6 +260,14 @@
                                 {% else %}Disabled{% endif %}
                             </span>
                         </td>
+                        <td class="text-muted">
+                            {% set parent_id = item[11] if item|length > 11 else None %}
+                            {% if parent_id %}
+                            Option of {{ option_parent_names.get(parent_id, '#' ~ parent_id) }}
+                            {% else %}
+                            —
+                            {% endif %}
+                        </td>
                         <td>
                             <button class="btn btn-sm btn-secondary"
                                 onclick="editItem({{ item[0] }})"
@@ -237,14 +278,15 @@
                                 hx-delete="/api/shop/item/{{ item[0] }}"
                                 hx-confirm="Delete {{ item[1] }}?"
                                 hx-target="closest tr"
-                                hx-swap="outerHTML">
+                                hx-swap="outerHTML"
+                                hx-on::response-error="reportShopDeleteError(event)">
                                 Delete
                             </button>
                         </td>
                     </tr>
                     {% else %}
                     <tr>
-                        <td colspan="7" class="empty">
+                        <td colspan="8" class="empty">
                             No shop items yet
                         </td>
                     </tr>
@@ -329,12 +371,25 @@ __neroGlobal.addItem = addItem;
 __neroGlobal.editItem = editItem;
 __neroGlobal.cancelShopEdit = cancelShopEdit;
 __neroGlobal.clearLegacyViDuration = clearLegacyViDuration;
+__neroGlobal.reportShopDeleteError = reportShopDeleteError;
 
 // Non-null while the Add form is repurposed as an Edit form. addItem() reads
 // it to choose POST (create) vs PUT (update); editItem()/cancelShopEdit() set
 // and clear it. Declared with `var` so the wrapped page script stays
 // re-evaluation-safe (see test_dashboard_page_scripts.py).
 var editingId = null;
+
+// id -> name for every product in this guild, so an edited child option can
+// name its parent without another round trip. The route renders it into a data
+// attribute (never inline JS), so this script stays plain, parseable JavaScript.
+function optionParentNames() {
+    var source = document.getElementById('shop-items-body');
+    if (!source) return {};
+    try {
+        return JSON.parse(source.getAttribute('data-parent-names') || '{}') || {};
+    } catch (_e) { return {}; }
+}
+var OPTION_PARENT_NAMES = optionParentNames();
 
 function switchTab(name) {
     document.querySelectorAll('.tab-content').forEach(
@@ -625,6 +680,20 @@ async function addItem() {
                                .checked ? 1 : 0,
         max_stock:     stock > 0 ? stock : null,
     };
+    // Child options are created here and only here. The parent is sent on
+    // CREATE; the edit path never sends it, so an existing relationship is
+    // preserved exactly (the API does not accept option_of_id on update).
+    if (!editingId) {
+        const parentRaw = String(
+            (document.getElementById('item-parent').value || '')).trim();
+        if (parentRaw !== '') {
+            if (!/^\d+$/.test(parentRaw)) {
+                showToast('Choose a valid parent product', 'danger');
+                return;
+            }
+            payload.option_of_id = parseInt(parentRaw, 10);
+        }
+    }
     // A NEW listing starts at full stock (current == max), the existing create
     // behavior. An EDIT never sends current_stock, so the server preserves the
     // stock on hand — editing the maximum does not restock.
@@ -724,6 +793,27 @@ async function addItem() {
     }
 }
 
+// A refused DELETE (HTTP 409) is a real, explainable answer: the product is a
+// ROOT that still has child options, and the API deliberately refuses to
+// orphan them. htmx does not swap an error response, so without this the admin
+// would see a silently ignored Delete. Report the server's own wording.
+function reportShopDeleteError(event) {
+    const detail = (event && event.detail) || {};
+    const xhr = detail.xhr || detail.requestConfig && detail.requestConfig.xhr;
+    let message = 'This product could not be deleted.';
+    try {
+        const body = JSON.parse((xhr && xhr.responseText) || '{}');
+        if (body && body.error) message = body.error;
+    } catch (_e) { /* non-JSON error body: keep the generic message */ }
+    showToast(message, 'danger', 7000);
+    const status = document.getElementById('shop-status');
+    if (status) {
+        status.textContent = message;
+        status.style.color = 'var(--danger, #f85149)';
+    }
+    if (typeof event !== 'undefined' && event && event.preventDefault) event.preventDefault();
+}
+
 // Add a temporary, non-selectable option so the LOCKED type <select> can show
 // a legacy product's type (role/temp_role/xp_boost) that the create dropdown no
 // longer lists. Never used for the five current types (they are already there).
@@ -808,6 +898,26 @@ async function editItem(id) {
     toggleItemTypeFields();
     refreshLegacyViDurationControls(editingLegacyViDuration);
 
+    // Parent relationship: immutable after creation. A child option shows its
+    // fixed parent read-only; a root product says so explicitly instead of
+    // offering a selector that could silently re-parent it.
+    const parentSelect = document.getElementById('item-parent');
+    const parentCreateField = document.getElementById('item-parent-create-field');
+    const parentEditField = document.getElementById('item-parent-edit-field');
+    const parentReadonly = document.getElementById('item-parent-readonly');
+    if (parentSelect && parentCreateField && parentEditField && parentReadonly) {
+        parentSelect.value = '';
+        parentSelect.disabled = true;
+        parentCreateField.style.display = 'none';
+        parentEditField.style.display = 'block';
+        const parentName = item.option_of_id === null || item.option_of_id === undefined
+            ? null
+            : (OPTION_PARENT_NAMES[String(item.option_of_id)] || ('product #' + item.option_of_id));
+        parentReadonly.value = parentName
+            ? 'Option of ' + parentName
+            : 'Standalone product (no parent)';
+    }
+
     // Show current stock separately from the maximum (read-only).
     document.getElementById('item-current-stock-field').style.display = 'block';
     document.getElementById('item-current-stock').value =
@@ -858,6 +968,15 @@ function cancelShopEdit() {
     toggleItemTypeFields();   // re-enables any VI-locked fields, restores labels
     document.getElementById('item-current-stock-field').style.display = 'none';
     document.getElementById('item-current-stock').value = '';
+    const parentSelectReset = document.getElementById('item-parent');
+    const parentCreateReset = document.getElementById('item-parent-create-field');
+    const parentEditReset = document.getElementById('item-parent-edit-field');
+    if (parentSelectReset && parentCreateReset && parentEditReset) {
+        parentSelectReset.value = '';
+        parentSelectReset.disabled = false;
+        parentCreateReset.style.display = '';
+        parentEditReset.style.display = 'none';
+    }
     document.getElementById('shop-form-title').textContent = 'Add Shop Item';
     document.getElementById('shop-submit-btn').textContent = 'Add Item';
     document.getElementById('shop-cancel-edit').style.display = 'none';
