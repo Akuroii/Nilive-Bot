@@ -1667,12 +1667,17 @@ def economy():
 def shop():
     guild_id = get_session_guild_id()
 
+    # `option_of_id` is served to the page so the Add form can offer a parent
+    # selector (child options are created here, in the dashboard) and so the
+    # table can show the parent/child relationship. It is the LAST column and
+    # is sliced off before the row tuples reach the template, which keeps the
+    # existing template column indices intact.
     async def get_items():
         async with aiosqlite.connect(DB_PATH) as db:
             cursor = await db.execute("""
                 SELECT id, name, description, price, type,
                        role_id, duration_hours, featured, enabled,
-                       price_diamonds, prestige_tier
+                       price_diamonds, prestige_tier, option_of_id
                 FROM shop_items WHERE guild_id=?
                 ORDER BY featured DESC, created_at DESC
             """, (guild_id,))
@@ -1680,14 +1685,31 @@ def shop():
 
     items = run_async(get_items())
     ctx   = get_current_user_context()
+    item_names = {row[0]: row[1] for row in items}
+    # Only ROOT products may be a parent: option_of_id is one level deep, and
+    # the API rejects option-of-option chains.
+    option_parents = sorted(
+        ((row[0], row[1]) for row in items if row[-1] is None),
+        key=lambda pair: (pair[1] or "").lower())
+    active_child_count = sum(1 for row in items if row[-1] is not None)
     # VI keeps its own boosting-specific duration text (free_vi_ids), while the
     # PRICE cell reads Free for any zero-charge listing: VI, or a normal item
     # whose explicit coin price is 0 with no diamond price.
-    free_vi_ids = {row[0] for row in items if row[4] == "prestige" and row[-1] == 6}
+    # `row[10]` — NOT `row[-1]`: option_of_id is appended after prestige_tier,
+    # so the negative index would silently compare the option link against the
+    # VI tier and match nothing (killing the Free flag and the boosting
+    # duration text for every VI listing).
+    free_vi_ids = {row[0] for row in items if row[4] == "prestige" and row[10] == 6}
     free_item_ids = {row[0] for row in items
                      if row[0] in free_vi_ids or (not row[9] and row[3] == 0)}
-    return render("systems/shop.html", items=[row[:-1] for row in items],
-                  free_vi_ids=free_vi_ids, free_item_ids=free_item_ids, **ctx)
+    # The FULL row is handed over (option_of_id included, index 11) so the
+    # fallback table can render the Parent column before htmx swaps in the
+    # authoritative /api/shop/items partial. Template indices 0..11 are stable.
+    return render("systems/shop.html", items=[tuple(row) for row in items],
+                  free_vi_ids=free_vi_ids, free_item_ids=free_item_ids,
+                  option_parents=option_parents,
+                  option_parent_names=item_names,
+                  active_child_count=active_child_count, **ctx)
 
 
 # Region A of the Shop Designer is a separate, read-only catalog workspace.

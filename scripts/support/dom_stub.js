@@ -217,6 +217,15 @@ function createDom() {
                 while (c) { if (matches(c, sel)) return c; c = c.parentNode; }
                 return null;
             },
+            // Real DOM: contains(node) is true for the node itself and all of
+            // its descendants. The page relies on this after a re-render, when a
+            // detached row is no longer part of the document.
+            contains(node) {
+                if (!node) return false;
+                let cursor = node;
+                while (cursor) { if (cursor === this) return true; cursor = cursor.parentNode; }
+                return false;
+            },
             querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
             querySelectorAll(sel) {
                 const out = [];
@@ -585,7 +594,36 @@ function createWindow() {
     return win;
 }
 
+/**
+ * Wrap a deferred-fetch stub so READ-ONLY readiness GETs answer immediately.
+ *
+ * dashboard/static/js/shop-publications.js asks the server for authoritative
+ * publish readiness after every save and whenever the selected design changes.
+ * That request is not part of the behaviour most publication harnesses assert,
+ * so answering it inline keeps their expectations about WHICH queued request is
+ * which unchanged, while still exercising the real code path.
+ *
+ * `base` is the harness's own (url, init) => Promise fetch.
+ */
+function withReadinessStub(base, reply) {
+    return function (url, init) {
+        if (/\/shop-publisher\/designs\/[^/]+\/readiness(?:\?|$)/.test(String(url))) {
+            const body = typeof reply === 'function' ? reply(String(url)) : (reply || {
+                success: true, ready: true, blocking_errors: [],
+            });
+            return Promise.resolve({
+                ok: true, status: 200,
+                json: () => Promise.resolve(Object.assign({
+                    success: true, ready: true, blocking_errors: [],
+                }, body)),
+            });
+        }
+        return base(url, init);
+    };
+}
+
 module.exports = {
     createDom, buildTree, createFakeIdb, createWindow,
     parseTemplate, flatten, findById, ancestorsOf, materialize,
+    withReadinessStub,
 };

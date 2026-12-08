@@ -13,6 +13,13 @@
         // the picker only fills the input, and the checklist only explains.
         var readinessList = root.querySelector('#sd-readiness');
         var publishReason = root.querySelector('#sd-publish-reason');
+        // Server-verified readiness for the design currently selected. It is
+        // re-read after every save (including repeated saves of the same
+        // design) and whenever the selection changes, so this panel can never
+        // describe a design the server has already moved past.
+        var readinessFor = null;
+        var readinessState = 'idle';
+        var readinessGeneration = 0;
         var channelPicker = root.querySelector('#sd-publish-channel-picker');
         var channelsRequested = false;
         if (!select || !button || button.dataset.publicationBound) return;
@@ -57,6 +64,48 @@
             if (!raw) return null;
             try { return JSON.parse(raw) || []; } catch (_e) { return null; }
         }
+        function refreshReadiness() {
+            var designId = select.value;
+            var generation = ++readinessGeneration;
+            if (!designId) {
+                readinessFor = null;
+                readinessState = 'idle';
+                renderReadiness();
+                return;
+            }
+            readinessState = 'loading';
+            readinessFor = null;
+            renderReadiness();
+            fetch('/api/shop-publisher/designs/' + encodeURIComponent(designId) + '/readiness',
+                  { credentials: 'same-origin' }).then(function (r) {
+                return r.json().then(function (data) { return { ok: r.ok, data: data }; });
+            }).then(function (result) {
+                if (generation !== readinessGeneration || select.value !== designId) return;
+                var data = result.data || {};
+                if (!result.ok || data.success !== true) {
+                    readinessState = 'failed';
+                    readinessFor = null;
+                    renderReadiness();
+                    return;
+                }
+                readinessState = 'loaded';
+                readinessFor = {
+                    designId: String(designId),
+                    ready: data.ready === true,
+                    blocking: Array.isArray(data.blocking_errors) ? data.blocking_errors : [],
+                };
+                renderReadiness();
+            }).catch(function () {
+                if (generation !== readinessGeneration || select.value !== designId) return;
+                readinessState = 'failed';
+                readinessFor = null;
+                renderReadiness();
+            });
+        }
+        function serverReadinessProblems() {
+            if (readinessFor && readinessFor.designId === select.value) return readinessFor.blocking;
+            return null;
+        }
         function readinessItems() {
             var items = [];
             items.push({
@@ -66,25 +115,53 @@
                     : 'Select a saved design first — publishing always sends the saved snapshot.',
             });
             if (select.value) {
-                var draftProblems = selectedDraftProblems();
-                if (draftProblems === null) {
+                var serverProblems = serverReadinessProblems();
+                if (serverProblems !== null) {
+                    if (serverProblems.length) {
+                        var serverFirst = serverProblems[0];
+                        items.push({
+                            ok: false,
+                            text: 'Not publish-ready — the server refuses this design: ' +
+                                (serverFirst && serverFirst.message ? serverFirst.message : 'it still has blocking problems.') +
+                                (serverProblems.length > 1 ? ' (+' + (serverProblems.length - 1) + ' more)' : ''),
+                        });
+                    } else {
+                        items.push({
+                            ok: true,
+                            text: 'The server confirms this saved design is publish-ready.',
+                        });
+                    }
+                } else if (readinessState === 'failed') {
                     items.push({
                         state: 'warn', ok: true,
-                        text: 'Design completeness will be re-checked on the server before anything is published.',
+                        text: 'Readiness could not be re-checked right now; it is re-verified on the server before anything is published.',
                     });
-                } else if (draftProblems.length) {
-                    var first = draftProblems[0];
-                    items.push({
-                        ok: false,
-                        text: 'This saved design is not publish-ready yet: ' +
-                            (first && first.message ? first.message : 'it still has blocking problems.') +
-                            (draftProblems.length > 1 ? ' (+' + (draftProblems.length - 1) + ' more)' : ''),
-                    });
+                } else if (readinessState === 'loading') {
+                    items.push({ state: 'warn', ok: true, text: 'Re-checking publish readiness…' });
                 } else {
-                    items.push({
-                        ok: true,
-                        text: 'The saved design passes the publish-readiness checks.',
-                    });
+                    // Fallback only (the readiness read has not answered yet):
+                    // the problems derived at save/load time, which now include
+                    // the publish-level blockers as well.
+                    var draftProblems = selectedDraftProblems();
+                    if (draftProblems === null) {
+                        items.push({
+                            state: 'warn', ok: true,
+                            text: 'Design completeness will be re-checked on the server before anything is published.',
+                        });
+                    } else if (draftProblems.length) {
+                        var first = draftProblems[0];
+                        items.push({
+                            ok: false,
+                            text: 'This saved design is not publish-ready yet: ' +
+                                (first && first.message ? first.message : 'it still has blocking problems.') +
+                                (draftProblems.length > 1 ? ' (+' + (draftProblems.length - 1) + ' more)' : ''),
+                        });
+                    } else {
+                        items.push({
+                            ok: true,
+                            text: 'The saved design passes the publish-readiness checks.',
+                        });
+                    }
                 }
             }
             var listOk = publicationListState === 'loaded' && publicationListDesign === select.value;
@@ -127,8 +204,10 @@
                 if (!item.ok && kind === 'blocked' && !firstBlocked) firstBlocked = item.text;
             });
             if (publishReason) {
+                var serverProblems = select.value ? serverReadinessProblems() : null;
                 var draftProblems = select.value ? selectedDraftProblems() : null;
-                var notReady = draftProblems !== null && draftProblems.length > 0;
+                var notReady = serverProblems !== null ? serverProblems.length > 0
+                    : (draftProblems !== null && draftProblems.length > 0);
                 publishReason.textContent = button.disabled
                     ? (firstBlocked || 'Publishing is not available yet.')
                     : (channelIsValid()
@@ -421,6 +500,19 @@
             // list generation and cannot write into this new context.
             status.textContent = '';
             render();
+            refreshReadiness();
+        });
+        // The Designer saves (auto-save AND the Save button) and asks for one
+        // refresh of this panel afterwards, because the SAME design id can be
+        // saved repeatedly — a selection-change listener alone would miss it.
+        root.addEventListener('sd:design-saved', function (event) {
+            var savedId = event && event.detail && event.detail.id;
+            if (savedId === undefined || savedId === null) return;
+            if (String(savedId) !== String(select.value)) return;
+            // Only readiness is re-read here: the publication list and the
+            // selection are untouched by a save, and reloading them would
+            // double every request.
+            refreshReadiness();
         });
         button.addEventListener('click', function () {
             if (publishInFlight) return;
@@ -502,6 +594,9 @@
             });
         });
         render();
+        // The Designer may already have a design selected on boot (a save can
+        // land before this module binds), so read readiness once here too.
+        refreshReadiness();
     }
     function boot() { document.querySelectorAll('[data-page-module="shop-designer"]').forEach(init); }
     document.addEventListener('DOMContentLoaded', boot);

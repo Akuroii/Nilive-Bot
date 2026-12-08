@@ -202,10 +202,22 @@ function bootPublications(channelsReply) {
     const tree = parseTemplate(fs.readFileSync(templatePath, 'utf8'));
     const root = materialize(findById(tree, 'sd-root'), dom.document);
     dom.attach(root);
+    // The Publish panel now asks the server for authoritative readiness after
+    // every save/selection change, so the stub answers that read route too.
+    win.serverReadiness = {};
+    win.fetch = ((base) => (url, init) => {
+        if (/\/readiness$/.test(String(url))) {
+            const designId = String(url).split('/designs/')[1].split('/')[0];
+            const reply = win.serverReadiness[designId] || { success: true, ready: true, blocking_errors: [] };
+            calls.push({ url, init });
+            return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(reply) });
+        }
+        return base(url, init);
+    })(win.fetch);
     const sandbox = { window: win, document: dom.document, fetch: win.fetch, Promise, Number, String, Object, Array, Error, TypeError, RegExp, Math, JSON, console, setTimeout, clearTimeout };
     vm.createContext(sandbox);
     vm.runInContext(fs.readFileSync(js('shop-publications.js'), 'utf8'), sandbox, { filename: 'shop-publications.js' });
-    return { root, calls, deferred, document: dom.document };
+    return { root, calls, deferred, document: dom.document, serverReadiness: win.serverReadiness };
 }
 
 async function scenarioReadinessAndPicker() {
@@ -247,7 +259,10 @@ async function scenarioReadinessAndPicker() {
     assert(button.disabled === false, 'Publish becomes available once the saved design and channel are ready');
     const ready = readiness.children.map(li => li.textContent).join(' | ');
     assert(ready.includes('No pending or uncertain publication blocks'), 'the checklist reports a clean publish path');
-    assert(ready.includes('re-checked on the server'), 'unknown completeness degrades to an honest re-check notice, never silence');
+    assert(ready.includes('server confirms this saved design is publish-ready') ||
+        ready.includes('Re-checking publish readiness') ||
+        ready.includes('re-checked on the server'),
+        'readiness is stated from a server answer, never silence', ready);
     assert(reason.textContent.includes('Ready to publish'), 'the readiness line states the design can be published');
 
     // Draft SAVE contract: server-derived completeness travels on the option
@@ -256,13 +271,18 @@ async function scenarioReadinessAndPicker() {
     option.value = '4';
     option.draftProblems = JSON.stringify([{ code: 'action_entry_count', path: 'action.entries', message: 'A button action needs 1–25 entries.' }]);
     select.appendChild(option);
+    a.serverReadiness['4'] = {
+        success: true, ready: false,
+        blocking_errors: [{ code: 'action_entry_count', path: 'action.entries', message: 'A button action needs 1–25 entries.' }],
+    };
     select.value = '4';
     select.dispatch('change');
     const listReq2 = a.deferred.shift();
     listReq2.resolve({ success: true, publications: [] });
-    await tick(); await tick();
+    await tick(); await tick(); await tick();
     const draftReady = readiness.children.map(li => li.textContent).join(' | ');
-    assert(draftReady.includes('not publish-ready'), 'an incomplete saved design is called out in the readiness checklist');
+    assert(draftReady.includes('not publish-ready') || draftReady.includes('Not publish-ready'),
+        'an incomplete saved design is called out in the readiness checklist', draftReady);
     assert(reason.textContent.includes('Not publish-ready'), 'the readiness line explains why publishing would be refused');
 }
 

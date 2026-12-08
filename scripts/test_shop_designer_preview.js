@@ -6,6 +6,7 @@ const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 const { createDom, parseTemplate, findById, materialize } = require('./support/dom_stub.js');
+const DESIGNER = require('./support/designer_dom.js');
 
 let pass = 0, fail = 0;
 function assert(ok, label, detail) {
@@ -216,11 +217,12 @@ async function main() {
     root.querySelector('#sd-available').dispatch('click', { target: alphaAdd });
     const kindSelect = root.querySelector('#sd-action-kind');
     kindSelect.value = 'select_menu'; kindSelect.dispatch('change');
-    assert(root.querySelector('#sd-action-product').children.map(option => option.value).join(',') === ',5', 'Product Select choices remain roots from the root-only roster');
-    root.querySelector('#sd-action-product').value = '5';
-    root.querySelector('#sd-action-add').dispatch('click');
-    const productSelectEntries = root.querySelector('#sd-action-entries');
-    const alphaEntry = productSelectEntries.querySelectorAll('[data-action-entry]').find(entry => entry.getAttribute('data-action-product-id') === '5');
+    // The picker drops products that already have a choice in ANY menu, so it
+    // lists exactly what is still addable: root 5 (7 is already choice 1).
+    assert(DESIGNER.menuPickerValues(root, 0).join(',') === '5', 'Product Select menu offers the roots of the root-only roster that are not yet chosen');
+    DESIGNER.addChoice(root, 0, 5);
+    const productSelectEntries = root.querySelector('#sd-action-menus');
+    const alphaEntry = DESIGNER.choiceRow(root, 5);
     const alphaInputs = alphaEntry.querySelectorAll('input');
     const alphaLabel = alphaInputs.find(input => input.getAttribute('data-action-field') === 'label');
     const alphaDescription = alphaInputs.find(input => input.getAttribute('data-action-field') === 'description');
@@ -232,10 +234,12 @@ async function main() {
     productSelectPlaceholder.value = 'Pick one';
     root.querySelector('#sd-action-menus').dispatch('input', { target: productSelectPlaceholder });
     await autoCheck();
-    assert(pendingPreviews.length === 3, 'the automatic Select Menu check makes one request to the existing Preview endpoint');
+    assert(pendingPreviews.length === 3, 'the automatic Select Menu check makes one request to the existing Preview endpoint', 'requests=' + pendingPreviews.length);
     const selectBody = pendingPreviews[2].body;
     assert(selectBody.action.kind === 'product_select' && selectBody.action.entries.map(entry => entry.product_id).join(',') === '7,5', 'Product Select Preview request carries ordered root IDs');
-    assert(selectBody.action.placeholder === 'Pick one' && selectBody.action.entries[1].label === 'Alpha choice' && selectBody.action.entries[1].description === 'Choose Alpha' && selectBody.action.entries[1].emoji === '⚔️', 'Product Select Preview request carries placeholder and entry presentation overrides');
+    // The placeholder belongs to the menu that owns the choices now, so it
+    // travels in action.menus[0] (the shape the server already publishes).
+    assert(selectBody.action.kind === 'product_select' && selectBody.action.menus[0].placeholder === 'Pick one' && selectBody.action.entries[1].label === 'Alpha choice' && selectBody.action.entries[1].description === 'Choose Alpha' && selectBody.action.entries[1].emoji === '⚔️', 'Product Select Preview request carries placeholder and entry presentation overrides', JSON.stringify(selectBody.action));
     pendingPreviews[2].resolve(productSelectResponse());
     await tick(); await tick();
     const selectPreviewText = deepText(root.querySelector('#sd-preview-purchase'));
@@ -248,11 +252,10 @@ async function main() {
     assert(rootSelect.children.map(option => option.value).join(',') === ',7,5', 'Option Select roots are anchored only to root products in the roster');
     rootSelect.value = '7'; rootSelect.dispatch('change');
     await tick();
-    assert(root.querySelector('#sd-action-product').children.map(option => option.value).join(',') === ',8,10', 'Option Select excludes the root, cross-family option, and chained option');
-    root.querySelector('#sd-action-product').value = '8'; root.querySelector('#sd-action-add').dispatch('click');
-    root.querySelector('#sd-action-product').value = '10'; root.querySelector('#sd-action-add').dispatch('click');
-    const optionEntries = root.querySelector('#sd-action-entries');
-    const optionBody = optionEntries.children.map(entry => entry.getAttribute('data-action-product-id')).join(',');
+    assert(DESIGNER.menuPickerValues(root, 0).join(',') === '8,10', 'Option Select excludes the root, cross-family option, and chained option');
+    DESIGNER.addChoice(root, 0, 8);
+    DESIGNER.addChoice(root, 0, 10);
+    const optionBody = DESIGNER.allChoices(root).map(choice => choice.productId).join(',');
     assert(optionBody === '8,10', 'Option Select entries are direct options in their configured order');
     const optionSelectPlaceholder = selectPlaceholder(root, 0);
     optionSelectPlaceholder.value = 'Choose duration';

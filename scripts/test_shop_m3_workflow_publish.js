@@ -7,7 +7,7 @@
 //   D. Preserved pending/uncertain guards + double-submit protection
 // Real designer/publications modules + real template; only HTTP is faked.
 const fs = require('fs'), path = require('path'), vm = require('vm');
-const { createDom, parseTemplate, findById, materialize } = require('./support/dom_stub.js');
+const { createDom, parseTemplate, findById, materialize, withReadinessStub } = require('./support/dom_stub.js');
 let pass = 0, fail = 0;
 function assert(ok, label, detail) {
     if (ok) { pass += 1; console.log('  PASS', label); }
@@ -111,14 +111,16 @@ function bootPublications() {
     };
     const calls = [];
     const deferred = [];
-    win.fetch = (url, init) => {
+    // The Publish panel now re-reads server readiness on its own; answer that
+    // read inline so the deferred queue still lines up with the real actions.
+    win.fetch = withReadinessStub((url, init) => {
         calls.push({ url, init });
         return new Promise((resolve, reject) => deferred.push({
             url,
             resolve: (body, ok = true, status = 200) => resolve({ ok, status, json: () => Promise.resolve(body) }),
             reject,
         }));
-    };
+    });
     const tree = parseTemplate(fs.readFileSync(templatePath, 'utf8'));
     const root = materialize(findById(tree, 'sd-root'), dom.document);
     dom.attach(root);

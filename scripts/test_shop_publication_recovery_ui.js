@@ -2,7 +2,7 @@
 'use strict';
 // Re-check with Discord + Remove record only: gating, confirmation, requests, stale-response safety.
 const fs = require('fs'), path = require('path'), vm = require('vm');
-const { createDom, createWindow } = require('./support/dom_stub.js');
+const { createDom, createWindow, withReadinessStub } = require('./support/dom_stub.js');
 const dom = createDom(), win = createWindow(), doc = dom.document;
 const root = doc.createElement('div'); root.setAttribute('data-page-module', 'shop-designer');
 const ids = {};
@@ -16,8 +16,10 @@ win.__CSRF_TOKEN__ = 'csrf';
 const confirmations = []; let confirmAccept = true;
 win.confirm = m => { confirmations.push(m); return confirmAccept; };
 const calls = [], deferred = [];
-win.fetch = (url, init) => { calls.push({url, init}); return new Promise(resolve => deferred.push({url, init,
-    resolve: (body, ok = true, status = 200) => resolve({ok, status, json: () => Promise.resolve(body)})})); };
+// The Publish panel now re-reads server readiness on its own; answer that read
+// inline so the deferred queue still lines up with the list/action requests.
+win.fetch = withReadinessStub((url, init) => { calls.push({url, init}); return new Promise(resolve => deferred.push({url, init,
+    resolve: (body, ok = true, status = 200) => resolve({ok, status, json: () => Promise.resolve(body)})})); });
 const sandbox = {window: win, document: doc, fetch: win.fetch, Promise, Number, String, Object, Array, Error, console};
 vm.createContext(sandbox);
 vm.runInContext(fs.readFileSync(path.join(__dirname, '../dashboard/static/js/shop-publications.js'), 'utf8'), sandbox);

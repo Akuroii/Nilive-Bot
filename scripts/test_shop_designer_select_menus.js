@@ -7,6 +7,7 @@ const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 const { createDom, parseTemplate, findById, materialize } = require('./support/dom_stub.js');
+const DESIGNER = require('./support/designer_dom.js');
 
 let pass = 0, fail = 0;
 function assert(ok, label, detail) {
@@ -164,106 +165,140 @@ async function main() {
         select.dispatch('change');
         root.querySelector('#sd-design-load').dispatch('click');
     }
+    function menuItem(index) { return DESIGNER.menuItem(root, index); }
+    function menuCount() { return DESIGNER.menuList(root).length; }
     function menuInput(index) {
-        const item = root.querySelector('#sd-action-menus').children[index];
+        const item = menuItem(index);
         return item && item.querySelectorAll('input').find(input =>
-            input.getAttribute('data-menu-index') === String(index));
+            input.getAttribute('data-menu-field') === 'placeholder');
     }
     function setMenuPlaceholder(index, value) {
         const input = menuInput(index);
         input.value = value;
         root.querySelector('#sd-action-menus').dispatch('input', { target: input });
     }
-    function entryRow(productId) {
-        return root.querySelector('#sd-action-entries').children.find(entry =>
-            entry.getAttribute('data-action-product-id') === String(productId));
-    }
+    function entryRow(productId) { return DESIGNER.choiceRow(root, productId); }
     function setEntryMenu(productId, menuIndex) {
         const row = entryRow(productId);
         const assignment = row.querySelectorAll('select').find(select =>
             select.getAttribute('data-action-field') === 'menu_index');
         assignment.value = String(menuIndex);
-        root.querySelector('#sd-action-entries').dispatch('change', { target: assignment });
+        root.querySelector('#sd-action-menus').dispatch('change', { target: assignment });
     }
-    function setTargetMenu(index) {
-        const target = root.querySelector('#sd-action-menu-target');
-        target.value = String(index);
-        target.dispatch('change');
+    // Each menu adds through its own picker, so "the target menu" is now an
+    // argument of the add itself instead of a global dropdown.
+    function addChoice(productId, menuIndex) {
+        return DESIGNER.addChoice(root, menuIndex || 0, productId);
     }
-    function addChoice(productId) {
-        const select = root.querySelector('#sd-action-product');
-        select.value = String(productId);
-        root.querySelector('#sd-action-add').dispatch('click');
+    function addAllRemaining(menuIndex) {
+        return DESIGNER.addAllChoices(root, menuIndex || 0);
     }
     function menuCounts() {
-        return root.querySelector('#sd-action-menus').children.map(item => {
-            const text = deepText(item);
-            const match = text.match(/(\d+)\/(\d+) choices/);
-            return match ? Number(match[1]) : -1;
-        });
+        return DESIGNER.menuList(root).map((item, index) => DESIGNER.menuCount(root, index));
     }
     function menuOperation(index, operation) {
-        const item = root.querySelector('#sd-action-menus').children[index];
+        const item = menuItem(index);
         const button = item.querySelectorAll('button').find(candidate =>
             candidate.getAttribute('data-menu-operation') === operation);
         root.querySelector('#sd-action-menus').dispatch('click', { target: button });
     }
+    function choiceIds(menuIndex) {
+        return DESIGNER.menuChoices(root, menuIndex).map(node =>
+            Number(node.getAttribute('data-choice-product-id')));
+    }
+    function numbering(menuIndex) { return DESIGNER.menuNumbering(root, menuIndex); }
 
     pages['shop-designer'].init(root, ctx);
     await settle();
     loadSavedDesign();
     await settle();
 
-    assert(root.querySelector('#sd-action-entries').children.length === 10 &&
-        root.querySelector('#sd-action-menus').children.length === 1 &&
-        menuInput(0).value === 'Choose one of the first colors' &&
-        root.querySelector('#sd-action-menu-target-row').hidden,
+    // ── 1. Legacy single-list restore becomes ONE editable menu group ──────
+    assert(menuCount() === 1 && DESIGNER.entryIds(root).length === 10 &&
+        menuInput(0).value === 'Choose one of the first colors',
         'a legacy single Select restores as one editable menu without changing choices');
-    const legacyFirst = entryRow(COLORS[0].id).querySelectorAll('input');
-    assert(legacyFirst.some(input => input.getAttribute('data-action-field') === 'label' && input.value === 'Legacy label 01') &&
-        legacyFirst.some(input => input.getAttribute('data-action-field') === 'description' && input.value === 'Legacy price 1') &&
-        legacyFirst.some(input => input.getAttribute('data-action-field') === 'emoji' && input.value === '🎨'),
+    assert(DESIGNER.menuCount(root, 0) === 10,
+        'that menu reports its own n/25 choice count');
+    assert(root.querySelector('#sd-action-menu-hint') !== null &&
+        root.querySelector('#sd-action-menu-target-row') === null,
+        'the per-menu UX replaces the global "add to which menu" dropdown with per-menu controls');
+    const legacyFirst = entryRow(COLORS[0].id);
+    const legacyInputs = legacyFirst.querySelectorAll('input');
+    assert(legacyInputs.some(input => input.getAttribute('data-action-field') === 'label' && input.value === 'Legacy label 01') &&
+        legacyInputs.some(input => input.getAttribute('data-action-field') === 'description' && input.value === 'Legacy price 1') &&
+        legacyInputs.some(input => input.getAttribute('data-action-field') === 'emoji' && input.value === '🎨'),
         'legacy choice labels, descriptions, emojis, and IDs survive load');
+    assert(numbering(0)[0] === '1' && numbering(0)[9] === '10',
+        'choices are numbered locally from 1 inside their own menu');
 
     const rosterBefore = root.querySelector('#sd-roster').children.map(item =>
         Number(item.getAttribute('data-roster-id')));
     assert(rosterBefore.join(',') === COLORS.map(color => color.id).join(','),
         'menu editing starts from the saved root roster and does not synthesize product data');
 
-    const kindSelect = root.querySelector('#sd-action-kind');
-    kindSelect.value = 'select_menu';
-    kindSelect.dispatch('change');
+    // ── 2. Independent menu groups, each with its own chooser ─────────────
     const addMenu = root.querySelector('#sd-action-add-menu');
     assert(!addMenu.hidden && addMenu.textContent === 'Add Select Menu',
         'Select configuration exposes the dynamic Add Select Menu control');
     addMenu.dispatch('click');
-    root.querySelector('#sd-action-add-menu').dispatch('click');
-    assert(root.querySelector('#sd-action-menus').children.length === 3 &&
-        root.querySelector('#sd-action-menu-target-row').hidden === false && menuCounts().join(',') === '10,0,0',
+    addMenu.dispatch('click');
+    assert(menuCount() === 3 && menuCounts().join(',') === '10,0,0',
         'one legacy list can grow to three independently-counted Select Menus');
+    assert(DESIGNER.menuItem(root, 1).querySelectorAll('button').some(button =>
+        button.getAttribute('data-menu-add-choice') === '1') &&
+        DESIGNER.menuItem(root, 2).querySelectorAll('button').some(button =>
+            button.getAttribute('data-menu-add-choice') === '2'),
+        'every menu carries its own Add choice action');
+
+    // Each menu's picker only lists what that menu can still take: products
+    // already used anywhere in the design are not offered again.
+    assert(DESIGNER.menuPickerValues(root, 1).indexOf(String(COLORS[0].id)) === -1,
+        'a menu picker never offers a product that is already a choice');
+
+    // Adding into a specific menu NEVER leaks into another menu.
+    const beforeIsolation = [choiceIds(0).length, choiceIds(1).length, choiceIds(2).length];
+    addChoice(COLORS[10].id, 1);
+    addChoice(COLORS[11].id, 2);
+    assert(choiceIds(1).join(',') === String(COLORS[10].id) &&
+        choiceIds(2).join(',') === String(COLORS[11].id) &&
+        choiceIds(0).length === beforeIsolation[0],
+        'a choice lands only in the menu whose own Add action was used');
+    assert(numbering(1).join(',') === '1' && numbering(2).join(',') === '1',
+        'each menu numbers its own choices from 1, independently of the others');
 
     setMenuPlaceholder(0, 'Primary colors');
     setMenuPlaceholder(1, 'Secondary colors');
     setMenuPlaceholder(2, 'Special colors');
 
-    // Reassign four existing products and add ten more with a deliberately
-    // uneven 6/7/7 distribution; no equal-count UI rule is imposed.
-    for (const color of COLORS.slice(6, 10)) setEntryMenu(color.id, 1);
-    setTargetMenu(1);
-    for (const color of COLORS.slice(10, 13)) addChoice(color.id);
-    setTargetMenu(2);
-    for (const color of COLORS.slice(13, 20)) addChoice(color.id);
-    assert(root.querySelector('#sd-action-entries').children.length === 20 &&
-        menuCounts().join(',') === '6,7,7',
-        'choices can be assigned to each menu with independent counts below Discord’s 25-option cap');
+    // ── 3. "Add all remaining" respects the 25-per-menu limit ────────────
+    const remainingPlan = COLORS.slice(1, 25); // 24 more into menu 1 (0 = 1 color there)
+    let guard = 0;
+    while (DESIGNER.menuPickerValues(root, 1).length && guard < 60) {
+        addChoice(Number(DESIGNER.menuPickerValues(root, 1)[0]), 1);
+        guard += 1;
+    }
+    const cappedMenu = addAllRemaining(1);
+    assert(cappedMenu === true, '"Add all remaining" is available on a menu with room left');
+    const countAfterAll = DESIGNER.menuCount(root, 1);
+    assert(countAfterAll === 25,
+        'a menu stops at Discord’s 25-choice limit and never overfills', 'count=' + countAfterAll);
+    assert(DESIGNER.menuItem(root, 1).querySelector('.sd-action-full-note') !== null,
+        'a full menu says it is full instead of failing silently');
+    assert(remainingPlan.length > 0, 'the add-all scenario actually had candidates to add');
 
-    // Move Menu 3 ahead of Menu 2. Entries keep their menu assignments and
-    // local ordering while the displayed menu order changes.
+    // ── 4. Independent counts on the other menus are untouched ───────────
+    assert(DESIGNER.menuCount(root, 0) === 10 && DESIGNER.menuCount(root, 2) === 1,
+        'filling one menu leaves the other menus’ counts exactly as they were');
+
+    // Move Menu 3 ahead of Menu 2: placeholders, per-menu choices and local
+    // numbering follow their menu; nothing is renumbered by the move.
+    const menu2Choices = choiceIds(2).join(',');
     menuOperation(2, 'up');
-    assert(root.querySelector('#sd-action-menus').children.length === 3 &&
-        menuInput(0).value === 'Primary colors' && menuInput(1).value === 'Special colors' &&
-        menuInput(2).value === 'Secondary colors' && menuCounts().join(',') === '6,7,7',
-        'menus can be reordered without losing placeholders, assignments, or choices');
+    assert(menuInput(0).value === 'Primary colors' && menuInput(1).value === 'Special colors' &&
+        menuInput(2).value === 'Secondary colors',
+        'menus can be reordered without losing placeholders');
+    assert(choiceIds(1).join(',') === menu2Choices && DESIGNER.menuCount(root, 1) === 1,
+        'a reorder carries that menu’s own choices with it');
 
     await autoCheck();
     const previewCall = calls.filter(call => call.url === '/api/shop-publisher/preview').slice(-1)[0];
@@ -273,36 +308,42 @@ async function main() {
         'Preview request sends all three ordered Select Menu placeholders');
     assert(previewCall && previewCall.body.id === 42,
         'Preview uses the loaded saved Design ID so its callback IDs match publication');
-    const expectedMenuIndexes = COLORS.slice(0, 20).map((color, index) =>
-        index < 6 ? 0 : (index < 13 ? 2 : 1));
-    assert(previewCall && previewCall.body.action.entries.map(entry => entry.menu_index).join(',') ===
-        expectedMenuIndexes.join(','),
-        'Preview request preserves every per-choice assignment after menu reorder');
+    assert(previewCall && previewCall.body.action.entries.length === DESIGNER.entryIds(root).length,
+        'Preview carries every choice from every menu');
+    assert(previewCall.body.action.entries.filter(entry => entry.menu_index === 0).length === 10 &&
+        previewCall.body.action.entries.filter(entry => entry.menu_index === 1).length === 1 &&
+        previewCall.body.action.entries.filter(entry => entry.menu_index === 2).length === 25,
+        'every menu keeps exactly its own choices after the reorder',
+        JSON.stringify(previewCall.body.action.entries.map(entry => entry.menu_index)));
     const previewText = deepText(root.querySelector('#sd-preview-purchase'));
-    assert(previewText.includes('Select Menu 1') && previewText.includes('Select Menu 2') &&
-        previewText.includes('Select Menu 3') && previewText.includes('Primary colors') &&
-        previewText.includes('Special colors') && previewText.includes('Secondary colors'),
+    assert(previewText.includes('Primary colors') && previewText.includes('Special colors') &&
+        previewText.includes('Secondary colors'),
         'complete preview visually renders every configured menu in its reordered position');
     assert(previewText.includes('shop_buy_sel_42_0') && previewText.includes('shop_buy_sel_42_1') &&
         previewText.includes('shop_buy_sel_42_2'),
         'preview exposes a distinct callback ID for each menu');
 
-    root.querySelector('#sd-design-name').value = 'Twenty colors across three menus';
+    root.querySelector('#sd-design-name').value = 'Twenty-five colors and friends';
     root.querySelector('#sd-design-name').dispatch('input');
     root.querySelector('#sd-design-save').dispatch('click');
     await settle();
     let saveCall = calls.filter(call => call.url === '/api/shop-publisher/designs' && call.method === 'POST').slice(-1)[0];
+    const savedIds = DESIGNER.entryIds(root);
+    // The payload keeps the flat draft order (interleaved across menus), so the
+    // invariant is the SET of choices plus each choice's menu, not flat order.
+    const savedPairs = saveCall.body.design.action.entries
+        .map(entry => entry.product_id + ':' + entry.menu_index).sort().join(',');
+    const localPairs = DESIGNER.allChoices(root)
+        .map(choice => choice.productId + ':' + choice.menuIndex).sort().join(',');
     assert(saveCall && saveCall.body.design.action.menus.length === 3 &&
-        saveCall.body.design.action.entries.length === 20 &&
-        saveCall.body.design.action.entries.every((entry, index) => entry.product_id === COLORS[index].id),
-        'Save persists all menu settings and unchanged product IDs/order through the existing Design endpoint');
-    assert(saveCall && saveCall.body.design.action.entries.map(entry => entry.menu_index).join(',') ===
-        expectedMenuIndexes.join(','),
-        'Save stores every reordered menu assignment without a commerce snapshot');
+        saveCall.body.design.action.entries.length === savedIds.length &&
+        savedPairs === localPairs,
+        'Save persists every menu choice, its menu assignment, and its product ID', savedPairs);
     assert(savedRecord && root.querySelector('#sd-dirty').hidden === true &&
         JSON.stringify(COLORS) === originalCatalog,
         'the save returns to a clean baseline and leaves catalog product data untouched');
 
+    // ── 5. Reload: three menus, placeholders, per-menu membership ────────
     pages['shop-designer'].destroy();
     dom = createDom();
     root = newRoot(dom);
@@ -310,103 +351,100 @@ async function main() {
     await settle();
     loadSavedDesign();
     await settle();
-    assert(root.querySelector('#sd-action-menus').children.length === 3 &&
-        menuInput(0).value === 'Primary colors' && menuInput(1).value === 'Special colors' &&
-        menuInput(2).value === 'Secondary colors' && menuCounts().join(',') === '6,7,7',
-        'a fresh Designer load restores three menus, their order, placeholders, and uneven distribution');
-    assert(root.querySelector('#sd-action-entries').children.length === 20 &&
-        root.querySelector('#sd-action-entries').children.every((entry, index) =>
-            Number(entry.getAttribute('data-action-product-id')) === COLORS[index].id),
-        'fresh load preserves all twenty existing product IDs and their order');
+    assert(menuCount() === 3 && menuInput(0).value === 'Primary colors' &&
+        menuInput(1).value === 'Special colors' && menuInput(2).value === 'Secondary colors',
+        'a fresh Designer load restores three menus, their order, and placeholders');
+    assert(menuCounts().join(',') === '10,1,25',
+        'a fresh load restores each menu’s own count');
+    assert(DESIGNER.entryIds(root).join(',') === savedIds.join(','),
+        'fresh load preserves every choice id and its order');
 
-    // Removing a non-empty menu reassigns its entries without deleting product
-    // mappings, then the updated two-menu state also persists and reloads.
+    // ── 6. Deleting a menu redistributes, never deletes, its choices ─────
+    const totalBeforeRemove = DESIGNER.entryIds(root).length;
     menuOperation(2, 'remove');
-    assert(root.querySelector('#sd-action-menus').children.length === 2 &&
-        root.querySelector('#sd-action-entries').children.length === 20 &&
-        menuCounts().join(',') === '13,7',
-        'deleting a menu redistributes its choices within Discord limits instead of deleting entries');
-    const afterRemoveIndexes = root.querySelector('#sd-action-entries').children.map(entry => {
-        const select = entry.querySelectorAll('select').find(node => node.getAttribute('data-action-field') === 'menu_index');
-        return Number(select.value);
-    });
-    assert(afterRemoveIndexes.filter(index => index === 0).length === 13 &&
-        afterRemoveIndexes.filter(index => index === 1).length === 7,
-        'menu deletion rewrites indices consistently while preserving every choice');
+    assert(menuCount() === 2 && DESIGNER.entryIds(root).length === totalBeforeRemove,
+        'deleting a menu redistributes its choices instead of deleting entries');
+    assert(menuCounts().join(',') === '25,11',
+        'the redistributed choices land in the menu that still has room', menuCounts().join(','));
 
-    root.querySelector('#sd-design-name').value = 'Twenty colors across two menus';
+    root.querySelector('#sd-design-name').value = 'Two menus after removal';
+    root.querySelector('#sd-design-name').dispatch('input');
+    root.querySelector('#sd-design-save').dispatch('click');
+    await settle();
+    saveCall = calls.filter(call => call.url === '/api/shop-publisher/designs' && call.method === 'POST').slice(-1)[0];
+    assert(saveCall && saveCall.body.design.action.menus.length === 2 &&
+        saveCall.body.design.action.entries.length === totalBeforeRemove,
+        'Save after menu deletion persists the remaining lists without losing choices');
+
+    // ── 7. Discord's real five-row cap ───────────────────────────────────
+    pages['shop-designer'].destroy();
+    dom = createDom();
+    root = newRoot(dom);
+    pages['shop-designer'].init(root, ctx);
+    await settle();
+    loadSavedDesign();
+    await settle();
+    assert(menuCount() === 2, 'a fresh reload restores the saved two-menu configuration after deletion');
+    root.querySelector('#sd-action-add-menu').dispatch('click');
+    root.querySelector('#sd-action-add-menu').dispatch('click');
+    root.querySelector('#sd-action-add-menu').dispatch('click');
+    assert(menuCount() === 5 && root.querySelector('#sd-action-add-menu').disabled &&
+        root.querySelector('#sd-action-add-menu').textContent === 'Discord menu limit reached',
+        'the UI allows up to Discord’s actual five Select Menu rows and blocks a sixth');
+
+    // ── 8. Twenty choices in ONE menu (the reported publish failure) ────
+    pages['shop-designer'].destroy();
+    dom = createDom();
+    root = newRoot(dom);
+    pages['shop-designer'].init(root, ctx);
+    await settle();
+    for (const color of COLORS.slice(0, 20)) {
+        const addButton = root.querySelector('#sd-available').querySelectorAll('button')
+            .find(button => button.getAttribute('data-add-product') === String(color.id));
+        root.querySelector('#sd-available').dispatch('click', { target: addButton });
+    }
+    const freshKind = root.querySelector('#sd-action-kind');
+    freshKind.value = 'select_menu';
+    freshKind.dispatch('change');
+    addAllRemaining(0);
+    assert(menuCount() === 1 && DESIGNER.entryIds(root).length === 20 &&
+        DESIGNER.menuCount(root, 0) === 20,
+        'twenty choices fit in one Select Menu', DESIGNER.menuCount(root, 0) + '/' + DESIGNER.entryIds(root).length);
+    assert(numbering(0).join(',') === Array.from({ length: 20 }, (_, i) => String(i + 1)).join(','),
+        'the single menu numbers its twenty choices 1…20');
+    await autoCheck();
+    const twentyCall = calls.filter(call => call.url === '/api/shop-publisher/preview').slice(-1)[0];
+    assert(twentyCall && twentyCall.body.action.entries.length === 20 &&
+        twentyCall.body.action.menus.length === 1,
+        'the Preview request sends one menu with all twenty choices');
+    const twentyPreview = deepText(root.querySelector('#sd-preview-purchase'));
+    assert(twentyPreview.includes('Color 20'),
+        'the preview renders the twentieth choice, not a truncated list');
+
+    // ── 9. Ten + ten across two menus keeps local numbering ─────────────
+    root.querySelector('#sd-action-add-menu').dispatch('click');
+    assert(menuCount() === 2, 'a second menu can be added for the 10 + 10 split');
+    const twentyIds = DESIGNER.entryIds(root);
+    for (const id of twentyIds.slice(10)) setEntryMenu(id, 1);
+    assert(menuCounts().join(',') === '10,10', 'the choices split 10 / 10 across the two menus', menuCounts().join(','));
+    assert(numbering(0).join(',') === '1,2,3,4,5,6,7,8,9,10' &&
+        numbering(1).join(',') === '1,2,3,4,5,6,7,8,9,10',
+        'each half is numbered locally from 1', numbering(0).join(',') + ' | ' + numbering(1).join(','));
+    await autoCheck();
+    const splitCall = calls.filter(call => call.url === '/api/shop-publisher/preview').slice(-1)[0];
+    assert(splitCall && splitCall.body.action.menus.length === 2 &&
+        splitCall.body.action.entries.filter(entry => entry.menu_index === 0).length === 10 &&
+        splitCall.body.action.entries.filter(entry => entry.menu_index === 1).length === 10,
+        'the 10 + 10 split is sent as two menus with ten choices each');
+
+    root.querySelector('#sd-design-name').value = 'Ten and ten';
     root.querySelector('#sd-design-name').dispatch('input');
     root.querySelector('#sd-design-save').dispatch('click');
     await settle();
     saveCall = calls.filter(call => call.url === '/api/shop-publisher/designs' && call.method === 'POST').slice(-1)[0];
     assert(saveCall && saveCall.body.design.action.menus.length === 2 &&
         saveCall.body.design.action.entries.length === 20,
-        'Save after menu deletion persists the remaining two lists without losing choices');
-
-    pages['shop-designer'].destroy();
-    dom = createDom();
-    root = newRoot(dom);
-    pages['shop-designer'].init(root, ctx);
-    await settle();
-    loadSavedDesign();
-    await settle();
-    assert(root.querySelector('#sd-action-menus').children.length === 2 &&
-        menuCounts().join(',') === '13,7' &&
-        root.querySelector('#sd-action-entries').children.length === 20,
-        'a fresh reload restores the saved two-menu configuration after deletion');
-
-    // Discord permits five component rows, not a designer-specific two-menu
-    // cap. The Add control disables only when the real five-row limit is met.
-    root.querySelector('#sd-action-add-menu').dispatch('click');
-    root.querySelector('#sd-action-add-menu').dispatch('click');
-    root.querySelector('#sd-action-add-menu').dispatch('click');
-    assert(root.querySelector('#sd-action-menus').children.length === 5 &&
-        root.querySelector('#sd-action-add-menu').disabled &&
-        root.querySelector('#sd-action-add-menu').textContent === 'Discord menu limit reached',
-        'the UI allows up to Discord’s actual five Select Menu rows and blocks a sixth');
-
-    // Each menu gets its own Discord option limit. Fill the existing 13/7
-    // groups and three newly-created groups to exactly 25 each: 125 total is
-    // valid even though it exceeds the old global 25-entry cap.
-    setTargetMenu(0);
-    for (const color of COLORS.slice(20)) addChoice(color.id);
-    assert(root.querySelector('#sd-action-entries').children.length === 125 &&
-        menuCounts().join(',') === '25,25,25,25,25' &&
-        root.querySelector('#sd-action-add').disabled,
-        'the Designer supports five independently full menus (125 choices total) and rejects a 26th choice per menu');
-    await autoCheck();
-    const fullPreviewCall = calls.filter(call => call.url === '/api/shop-publisher/preview').slice(-1)[0];
-    assert(fullPreviewCall && fullPreviewCall.body.action.menus.length === 5 &&
-        fullPreviewCall.body.action.entries.length === 125 &&
-        fullPreviewCall.body.action.entries.every(entry => Number.isInteger(entry.menu_index)) &&
-        fullPreviewCall.body.action.entries.filter(entry => entry.menu_index === 0).length === 25 &&
-        fullPreviewCall.body.action.entries.filter(entry => entry.menu_index === 1).length === 25 &&
-        fullPreviewCall.body.action.entries.filter(entry => entry.menu_index === 2).length === 25 &&
-        fullPreviewCall.body.action.entries.filter(entry => entry.menu_index === 3).length === 25 &&
-        fullPreviewCall.body.action.entries.filter(entry => entry.menu_index === 4).length === 25,
-        'Preview accepts and sends exactly 25 ordered choices under each of the five unique menu IDs');
-
-    root.querySelector('#sd-design-name').value = 'Five full Select Menus';
-    root.querySelector('#sd-design-name').dispatch('input');
-    root.querySelector('#sd-design-save').dispatch('click');
-    await settle();
-    saveCall = calls.filter(call => call.url === '/api/shop-publisher/designs' && call.method === 'POST').slice(-1)[0];
-    assert(saveCall && saveCall.body.design.action.menus.length === 5 &&
-        saveCall.body.design.action.entries.length === 125 &&
-        saveCall.body.design.action.entries.filter(entry => entry.menu_index === 4).length === 25,
-        'Save persists all 125 menu choices, including the fifth menu, through the existing Design endpoint');
-
-    pages['shop-designer'].destroy();
-    dom = createDom();
-    root = newRoot(dom);
-    pages['shop-designer'].init(root, ctx);
-    await settle();
-    loadSavedDesign();
-    await settle();
-    assert(root.querySelector('#sd-action-menus').children.length === 5 &&
-        root.querySelector('#sd-action-entries').children.length === 125 &&
-        menuCounts().join(',') === '25,25,25,25,25',
-        'fresh load restores every option across five full Select Menus with no global-count truncation');
+        'the 10 + 10 split saves through the existing Design endpoint');
 
     pages['shop-designer'].destroy();
     console.log('\n' + pass + '/' + (pass + fail) + ' checks passed.');

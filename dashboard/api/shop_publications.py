@@ -5,8 +5,8 @@ from dashboard.api import api_bp
 from dashboard.permissions import LEVEL_OWNER, get_session_guild_id, log_action, require_api_permission
 from utils.shop_publication import (
     DiscordREST, PublicationError, authorize_replacement_retry, design_exists,
-    forget_publication_record, get_publication, list_publications, post_publish,
-    recheck_design_publications, unpublish, update_publication,
+    design_readiness, forget_publication_record, get_publication, list_publications,
+    post_publish, recheck_design_publications, unpublish, update_publication,
 )
 
 
@@ -45,6 +45,24 @@ def api_shop_publications_for_design(design_id: int):
     if not design_exists(guild_id, design_id):
         return jsonify({"success": False, "error": "Design not found."}), 404
     return jsonify({"success": True, "publications": list_publications(guild_id, design_id)})
+
+
+@api_bp.route("/shop-publisher/designs/<int:design_id>/readiness", methods=["GET"])
+@require_api_permission(LEVEL_OWNER)
+def api_shop_design_readiness(design_id: int):
+    """Read-only publish readiness for one saved Design.
+
+    Runs the SAME validation and resolution the publish route runs, so the
+    dashboard can refresh its Publish panel after every save and after every
+    state change without ever claiming a design is publishable when the server
+    would refuse it. It never contacts Discord and writes no row.
+    """
+    guild_id = get_session_guild_id()
+    try:
+        readiness = design_readiness(guild_id, design_id)
+    except PublicationError as exc:
+        return _service_error(exc)
+    return jsonify({"success": True, **readiness})
 
 
 @api_bp.route("/shop-publisher/publications/publish", methods=["POST"])

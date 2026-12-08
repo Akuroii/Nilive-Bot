@@ -26,6 +26,32 @@ BLOCKING_PREVIEW_CODES = {
     "validation", "action_limit", "presentation_limit",
     "unsupported_product_emoji_surface",
 }
+
+
+def readiness_blocking_errors(warnings) -> list:
+    """The warnings that would BLOCK publication, for READ-ONLY readiness.
+
+    Readiness shown in the dashboard must never be more optimistic than the
+    publish gate. prepare_design() also re-validates and re-resolves before any
+    send, so this is a statement about the current design, never a substitute
+    for that check.
+
+    In addition to BLOCKING_PREVIEW_CODES, a resolution that produces NOTHING to
+    send is a hard blocker at publish time (utils.embed_schema refuses an empty
+    message with "Nothing to send"), so it must block readiness too instead of
+    being reported as a valid design.
+    """
+    blocking = []
+    for warning in warnings or []:
+        code = warning.get("code")
+        if code in BLOCKING_PREVIEW_CODES:
+            blocking.append(warning)
+        elif code == "validation" and "nothing to send" in str(
+                warning.get("message") or "").lower():
+            blocking.append(warning)
+    return blocking
+
+
 _PRODUCT_COLUMNS = ("id, name, type, price, price_diamonds, enabled, current_stock, max_stock, "
                     "prestige_tier, featured, description, duration_hours, required_level, "
                     "rarity, icon_url, option_of_id, role_id, required_role_id, "
@@ -300,6 +326,25 @@ def _load_design_and_rows(guild_id, design_id):
     return design, rows, str(name or "")
 
 
+def design_readiness(guild_id, design_id):
+    """READ-ONLY publish readiness for one saved Design.
+
+    Mirrors the publish gate exactly (same validate_design, same resolver, same
+    blocking codes) without contacting Discord, creating a Publication row or
+    sending anything. The dashboard asks for this after every save so the
+    Publish panel can never describe a Design that the server has already
+    moved past.
+    """
+    prepared = prepare_design(guild_id, design_id)
+    return {
+        "design_id": design_id,
+        "design_name": prepared.get("design_name", ""),
+        "ready": not prepared["blocking_errors"],
+        "blocking_errors": prepared["blocking_errors"],
+        "warnings": prepared.get("warnings") or [],
+    }
+
+
 def prepare_design(guild_id, design_id):
     design, rows, name = _load_design_and_rows(guild_id, design_id)
     presentation = design.get("presentation")
@@ -333,8 +378,8 @@ def prepare_design(guild_id, design_id):
                 "blocking_errors": [{"code": "resolution_failed", "path": "", "message": f"Could not resolve the saved Design: {exc}"}],
                 "warnings": [], "warning_token": None, "payload": None, "action": None}
     warnings = list(resolved.get("warnings") or [])
-    blocking = [w for w in warnings if w.get("code") in BLOCKING_PREVIEW_CODES]
-    nonblocking = [w for w in warnings if w.get("code") not in BLOCKING_PREVIEW_CODES]
+    blocking = readiness_blocking_errors(warnings)
+    nonblocking = [w for w in warnings if w not in blocking]
     payload = message_payload(resolved)
     fingerprint = _prepared_fingerprint(design, rows, resolved, payload)
     return {"design_id": design_id, "design_name": name, "blocking_errors": blocking,

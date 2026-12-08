@@ -6,6 +6,7 @@ const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 const { createDom, createWindow, parseTemplate, findById, materialize } = require('./support/dom_stub.js');
+const DESIGNER = require('./support/designer_dom.js');
 
 let pass = 0, fail = 0;
 // A promise rejection that escapes the page is a failure of this harness, not noise.
@@ -167,17 +168,25 @@ function addProduct(app, id) {
     const button = list.querySelectorAll('button').find(node => node.getAttribute('data-add-product') === String(id));
     if (button) click(list, button);
 }
-function addActionProduct(app, id) {
+// Buttons add through the shared picker, Select Menus through their own menu
+// row; DESIGNER.addProduct knows which, and the field editor routes the event
+// to the list that actually owns the row.
+function addActionProduct(app, id, menuIndex) {
+    if (DESIGNER.isSelectMode(app.root)) { DESIGNER.addChoice(app.root, menuIndex || 0, id); return; }
     const select = app.root.querySelector('#sd-action-product');
     select.value = String(id);
     clickButton(app, '#sd-action-add');
 }
 function setActionField(app, entryIndex, field, value) {
-    const entries = app.root.querySelector('#sd-action-entries');
-    const entry = entries.children[entryIndex];
-    const input = entry.querySelectorAll('input').find(node => node.getAttribute('data-action-field') === field);
-    input.value = value;
-    entries.dispatch('input', { target: input });
+    // Select Menu choices live in their own menu lists, Buttons in the shared
+    // list; this is entry order either way.
+    const ordered = DESIGNER.allChoices(app.root);
+    const row = ordered[entryIndex];
+    if (!row) throw Error('no action entry at index ' + entryIndex);
+    // `productId` is read by allChoices from the attribute THAT list uses
+    // (data-choice-product-id inside a menu, data-action-product-id in the
+    // shared Buttons list), so the field lookup works for both.
+    DESIGNER.setField(app.root, row.productId, field, value);
 }
 function switchAction(app, kind) {
     // M1: the UI exposes Buttons | Select Menu plus a per-design choice source;
@@ -431,12 +440,15 @@ async function main() {
     await save(app);
     const selectCall = lastCall(app, 'POST', '/api/shop-publisher/designs');
     assert(selectCall.body.id === 1, 'Save of a loaded record uses the existing id for full overwrite');
+    // Each Select Menu owns its placeholder, and each choice names its menu —
+    // the shape the server already publishes for product_select.
     assert(equal(selectCall.body.design.action, {
-        kind: 'product_select', placeholder: 'Choose a product', entries: [
-            { product_id: 7, label: 'Buy {{product.name}}', emoji: '🛍️', description: 'First root' },
-            { product_id: 2, label: 'Second root', emoji: '⭐', description: 'Second choice' },
+        kind: 'product_select', entries: [
+            { product_id: 7, label: 'Buy {{product.name}}', emoji: '🛍️', description: 'First root', menu_index: 0 },
+            { product_id: 2, label: 'Second root', emoji: '⭐', description: 'Second choice', menu_index: 0 },
         ],
-    }), 'Product Select full-overwrite persists placeholder and ordered entry presentation fields');
+        menus: [{ placeholder: 'Choose a product' }],
+    }), 'Product Select full-overwrite persists each menu placeholder and ordered entry presentation fields', JSON.stringify(selectCall.body.design.action));
     assert(app.root.querySelector('#sd-dirty').hidden === true, 'successful full overwrite returns to clean state');
     assert(app.root.querySelector('#sd-action-kind').value === 'select_menu' && app.root.querySelector('#sd-action-source').value === 'products', 'UI maps the stored product_select kind to Select Menu + Products in this design');
 
@@ -458,11 +470,12 @@ async function main() {
     assert(equal(optionCall.body.design.products, [7, 2]) && optionCall.body.design.action.kind === 'option_select', 'Option Select keeps root products separate from its action choices');
     assert(app.root.querySelector('#sd-action-kind').value === 'select_menu' && app.root.querySelector('#sd-action-source').value === 'options', 'UI maps the stored option_select kind to Select Menu + Options of one root');
     assert(equal(optionCall.body.design.action.entries.map(entry => entry.product_id), [8, 10]), 'Option Select persists only the ordered direct-option IDs');
-    assert(optionCall.body.design.action.placeholder === 'Choose a term' && optionCall.body.design.action.entries[0].description === 'Short term', 'Option Select preserves its placeholder, descriptions, labels, and emoji');
+    assert(optionCall.body.design.action.menus[0].placeholder === 'Choose a term' && optionCall.body.design.action.entries[0].description === 'Short term', 'Option Select preserves its menu placeholder, descriptions, labels, and emoji');
+    assert(optionCall.body.design.action.menus[0].option_of_id === 7, 'Option Select persists the chosen root with its menu so a root with zero choices still reloads');
     app.root.querySelector('#sd-design-load').click();
     await tick(); await tick();
     assert(app.root.querySelector('#sd-action-option-root').value === '7', 'Option Select root context is restored via option_of_id despite duplicate product names');
-    assert(app.root.querySelector('#sd-action-entries').children.map(node => node.getAttribute('data-action-product-id')).join(',') === '8,10', 'Option Select Load retains direct-option entry IDs and ordering');
+    assert(DESIGNER.entryIds(app.root).join(',') === '8,10', 'Option Select Load retains direct-option entry IDs and ordering');
     assert(app.root.querySelector('#sd-roster').children.map(node => Number(node.getAttribute('data-roster-id'))).join(',') === '7,2', 'Option Select Load keeps its direct options in action.entries, not products[]');
     assert(app.root.querySelector('#sd-dirty').hidden === true, 'Option Select load is clean after direct-family restoration');
 
