@@ -384,6 +384,16 @@ def product_token_values(product: dict, currency: dict) -> dict:
 # never wander into an unknown key and quietly start interpreting editor data.
 
 def _embed_text_leaves(embed: dict, prefix: str, visit) -> None:
+    """Visit EVERY string leaf of one embed exactly once.
+
+    Single-visit is a correctness requirement, not an optimisation: both
+    callers act per visit. resolve_message() substitutes tokens into the leaf
+    it is handed, so visiting a leaf twice would resolve its own output a second
+    time (and record the token twice); flag_plain_surface_custom_emoji() would
+    report the same surface twice. Each leaf therefore appears in exactly one
+    traversal below — the grouped pass owns image.url / thumbnail.url, and the
+    separate image/thumbnail loop that used to repeat them is gone.
+    """
     for key in ("title", "description", "url", "timestamp"):
         if isinstance(embed.get(key), str):
             visit(embed, key, f"{prefix}.{key}")
@@ -397,10 +407,6 @@ def _embed_text_leaves(embed: dict, prefix: str, visit) -> None:
             for key in keys:
                 if isinstance(node.get(key), str):
                     visit(node, key, f"{prefix}.{group}.{key}")
-    for key in ("image", "thumbnail"):
-        node = embed.get(key)
-        if isinstance(node, dict) and isinstance(node.get("url"), str):
-            visit(node, "url", f"{prefix}.{key}.url")
     fields = embed.get("fields")
     if isinstance(fields, list):
         for i, field in enumerate(fields):

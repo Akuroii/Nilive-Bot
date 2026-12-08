@@ -615,30 +615,65 @@
                     render();
                 });
             }
-            publish(null).catch(function (e) {
-                // Warnings first: nothing has been sent, so this is not an
-                // uncertain outcome — it becomes a publish only if the user
-                // explicitly accepts the exact warnings the server just listed.
-                if (e.warningAck && isCurrentContext(designId, requestGeneration)) {
-                    var ackToken = confirmWarningAck(e, 'publishing');
-                    if (!ackToken) {
-                        status.textContent = 'Publish cancelled; no message was sent.';
-                        return;
+            // The whole publish runs as ONE promise chain whose final handler
+            // always releases `publishInFlight`, whatever happened above it.
+            //
+            // The warning retry deliberately lives INSIDE this chain instead of
+            // being returned from a catch handler: `return publish(token)` from
+            // catch only re-enters the chain when the caller keeps chaining, so
+            // a REJECTED retry used to escape the trailing `.then()` and leave
+            // the Publish button disabled forever. requestPublish() always
+            // resolves — it reports its own outcome — and the call is wrapped in
+            // try/catch so a synchronous throw cannot skip the release either.
+            function requestPublish(token) {
+                try {
+                    return publish(token).then(function () {
+                        return false;  // publish() already rendered the outcome
+                    }, function (e) {
+                        // Warnings first: nothing has been sent, so this is not
+                        // an uncertain outcome — it becomes a publish only if the
+                        // user explicitly accepts the exact warnings the server
+                        // just listed.
+                        if (e && e.warningAck) {
+                            if (!isCurrentContext(designId, requestGeneration)) return false;
+                            var ackToken = confirmWarningAck(e, 'publishing');
+                            if (!ackToken) {
+                                status.textContent = 'Publish cancelled; no message was sent.';
+                                return false;
+                            }
+                            status.textContent = 'Warnings acknowledged; publishing…';
+                            return requestPublish(ackToken);
+                        }
+                        // A browser-level failure may occur after the server
+                        // sent; keep that uncertainty with the initiating
+                        // Design/channel only.
+                        var networkFailure = !e || !e.status;
+                        if (networkFailure) uncertainPublishContexts[contextKey] = true;
+                        if (!isCurrentContext(designId, requestGeneration)) return false;
+                        status.textContent = networkFailure
+                            ? 'UNCERTAIN — the request outcome is unknown. Do not retry unless you deliberately accept possible duplication.'
+                            : ((e && e.message) || 'Publish failed.');
+                        return false;
+                    });
+                } catch (error) {
+                    // A synchronous throw (for example a mock or a browser that
+                    // throws before returning a promise) must not skip the
+                    // release below.
+                    var syncNetworkFailure = !error || !error.status;
+                    if (syncNetworkFailure) uncertainPublishContexts[contextKey] = true;
+                    if (isCurrentContext(designId, requestGeneration)) {
+                        status.textContent = syncNetworkFailure
+                            ? 'UNCERTAIN — the request outcome is unknown. Do not retry unless you deliberately accept possible duplication.'
+                            : ((error && error.message) || 'Publish failed.');
                     }
-                    status.textContent = 'Warnings acknowledged; publishing…';
-                    return publish(ackToken);
+                    return Promise.resolve(false);
                 }
-                // A browser-level failure may occur after the server sent; keep
-                // that uncertainty with the initiating Design/channel only.
-                if (!e.status) uncertainPublishContexts[contextKey] = true;
-                if (!isCurrentContext(designId, requestGeneration)) return;
-                if (!e.status) {
-                    status.textContent = 'UNCERTAIN — the request outcome is unknown. Do not retry unless you deliberately accept possible duplication.';
-                } else status.textContent = e.message;
-            }).then(function () {
+            }
+            function releasePublish() {
                 publishInFlight = false;
                 syncPublishButton();
-            });
+            }
+            requestPublish(null).then(releasePublish, releasePublish);
         });
         render();
         // The Designer may already have a design selected on boot (a save can

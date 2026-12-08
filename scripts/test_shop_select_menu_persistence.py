@@ -459,5 +459,282 @@ class WarningAckPublishFlowTests(unittest.TestCase):
         self.assertNotEqual(body["warning_token"], token)
 
 
+class InlinePricePreviewMatchesPublicationTests(unittest.TestCase):
+    """The Preview label must BE the publication label, for any currency.
+
+    The Designer used to format inline prices itself with hardcoded
+    "Coins"/"Diamonds"/🪙/💎, so a guild that renamed its currency saw the wrong
+    text in the Designer and the right text in the published message. The
+    Designer now displays the server-resolved label, so the guarantee is simply
+    that the Preview label and the publication payload agree — which is what
+    this locks down across the currency matrix, through the real Flask route.
+    """
+
+    def setUp(self):
+        asyncio.run(reset_database())
+        execute("INSERT INTO dashboard_users (guild_id,user_id,permission_level,enabled) "
+                "VALUES (?,?,'owner',1)", (GUILD, USER))
+        self.client = app.test_client()
+        with self.client.session_transaction() as session:
+            session.update(user={"id": USER, "username": "Price", "avatar": None},
+                           guild_id=GUILD, expires_at=time.time() + 7200,
+                           csrf_token="price-csrf")
+
+    def set_currency(self, coin_name=None, coin_emoji=None,
+                     diamond_name=None, diamond_emoji=None):
+        execute("DELETE FROM guild_settings WHERE guild_id=?", (GUILD,))
+        execute("INSERT INTO guild_settings (guild_id, currency_name, coin_emoji_id, "
+                "diamond_name, diamond_emoji_id) VALUES (?,?,?,?,?)",
+                (GUILD, coin_name, coin_emoji, diamond_name, diamond_emoji))
+
+    def design(self, price=200, price_diamonds=None, price_in_label=True,
+               description="Matte black", label="Black"):
+        self.root = seed_product("Skin", kind="item", price=0)
+        self.option = seed_product("Colour", option_of_id=self.root, price=price,
+                                   price_diamonds=price_diamonds)
+        entry = {"product_id": self.option, "menu_index": 0, "label": label,
+                 "description": description}
+        if price_in_label:
+            entry["price_in_label"] = True
+        return {
+            "presentation": {"mode": "frame", "content": "Pick", "embeds": []},
+            "products": [self.root],
+            "action": {"kind": "option_select",
+                       "menus": [{"placeholder": "Colours", "option_of_id": self.root}],
+                       "entries": [entry]},
+        }
+
+    def preview_label(self, design):
+        response = self.client.post("/api/shop-publisher/preview", json=design,
+                                    headers={"X-CSRF-Token": "price-csrf"})
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        preview = response.get_json()["preview"]
+        return preview["action"]["entries"][0]["label"]
+
+    def publish_label(self, design):
+        """The label that would actually be sent to Discord."""
+        response = self.client.post("/api/shop-publisher/designs",
+                                    json={"name": "Priced", "design": design},
+                                    headers={"X-CSRF-Token": "price-csrf"})
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        design_id = response.get_json()["design"]["id"]
+        prepared = publication.prepare_design(GUILD, design_id)
+        self.assertEqual(prepared["blocking_errors"], [])
+        options = prepared["payload"]["components"][0]["components"][0]["options"]
+        return options[0]["label"], prepared["payload"]
+
+    def assert_preview_matches_publication(self, design, expected_price_line,
+                                           description="Matte black"):
+        preview = self.preview_label(design)
+        published, payload = self.publish_label(design)
+        self.assertEqual(preview, published,
+                         "the Preview label is the label publication sends")
+        self.assertTrue(preview.startswith("Black — "), preview)
+        self.assertIn(expected_price_line, preview,
+                      f"expected {expected_price_line!r} in {preview!r}")
+        options = payload["components"][0]["components"][0]["options"]
+        self.assertEqual(options[0]["description"], description,
+                         "the description is never rewritten")
+        edited = {**design["action"]["entries"][0], "price_in_label": False}
+        if "price_in_label" in edited:
+            del edited["price_in_label"]
+        return preview
+
+    # ── default coins ─────────────────────────────────────────────────────
+    def test_default_coin_currency(self):
+        self.set_currency()
+        preview = self.assert_preview_matches_publication(
+            self.design(price=200), "200 🪙 Coins")
+        self.assertEqual(preview, "Black — 200 🪙 Coins")
+
+    # ── custom coin name and emoji ────────────────────────────────────────
+    def test_custom_coin_currency(self):
+        self.set_currency(coin_name="Pearls", coin_emoji="🦪")
+        preview = self.assert_preview_matches_publication(
+            self.design(price=1234), "1,234 🦪 Pearls")
+        self.assertEqual(preview, "Black — 1,234 🦪 Pearls")
+
+    # ── default diamonds ──────────────────────────────────────────────────
+    def test_default_diamond_currency(self):
+        self.set_currency()
+        preview = self.assert_preview_matches_publication(
+            self.design(price=0, price_diamonds=15), "15 💎 Diamonds")
+        self.assertEqual(preview, "Black — 15 💎 Diamonds")
+
+    # ── custom diamond name and emoji ─────────────────────────────────────
+    def test_custom_diamond_currency(self):
+        self.set_currency(diamond_name="Shards", diamond_emoji="🔷")
+        preview = self.assert_preview_matches_publication(
+            self.design(price=0, price_diamonds=15), "15 🔷 Shards")
+        self.assertEqual(preview, "Black — 15 🔷 Shards")
+
+    # ── free products ─────────────────────────────────────────────────────
+    def test_free_product(self):
+        self.set_currency()
+        # FREE_LABEL is the repo's stylized constant — assert against it rather
+        # than against the ASCII word, so this cannot drift from the resolver.
+        preview = self.assert_preview_matches_publication(
+            self.design(price=0), publisher.FREE_LABEL)
+        self.assertEqual(preview, "Black — " + publisher.FREE_LABEL)
+
+    # ── disabled choice keeps legacy behaviour ────────────────────────────
+    def test_choice_without_the_flag_is_untouched(self):
+        self.set_currency(coin_name="Pearls", coin_emoji="🦪")
+        design = self.design(price=200, price_in_label=False)
+        self.assertEqual(self.preview_label(design), "Black",
+                         "a choice that never opted in sends the plain label")
+        published, payload = self.publish_label(design)
+        self.assertEqual(published, "Black")
+        self.assertNotIn("price_in_label",
+                         payload["components"][0]["components"][0]["options"][0])
+
+    def test_description_is_never_rewritten_by_inline_pricing(self):
+        self.set_currency(coin_name="Pearls", coin_emoji="🦪")
+        design = self.design(price=200, description="Hand-stitched, matte")
+        self.preview_label(design)
+        _published, payload = self.publish_label(design)
+        option = payload["components"][0]["components"][0]["options"][0]
+        self.assertEqual(option["description"], "Hand-stitched, matte")
+        self.assertIn("200 🦪 Pearls", option["label"])
+
+    def test_the_100_character_limit_is_enforced_without_truncation(self):
+        self.set_currency(coin_name="Pearls", coin_emoji="🦪")
+        long_label = "B" * 100
+        design = self.design(price=200, label=long_label)
+        response = self.client.post("/api/shop-publisher/preview", json=design,
+                                    headers={"X-CSRF-Token": "price-csrf"})
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        preview = response.get_json()["preview"]
+        label = preview["action"]["entries"][0]["label"]
+        self.assertEqual(label, long_label,
+                         "the author's label is kept intact, never cut")
+        self.assertIn("price_label_overflow",
+                      {warning["code"] for warning in preview["warnings"]},
+                      "the overflow is reported instead of silently truncated")
+        self.assertLessEqual(len(label), 100)
+
+    def test_preview_payload_without_the_flag_stays_byte_identical(self):
+        """The Preview request only carries the flag when the choice opted in,
+        so every existing design keeps its exact previous resolution."""
+        self.set_currency()
+        design = self.design(price=200, price_in_label=False)
+        self.assertEqual(self.preview_label(design), "Black")
+        self.assertEqual(self.preview_label(self.design(price=200)), "Black — 200 🪙 Coins")
+
+
+class EmbedLeafTraversalTests(unittest.TestCase):
+    """_embed_text_leaves() must visit every embed string EXACTLY once.
+
+    Both callers act per visit: resolve_message() substitutes tokens into the
+    leaf it is handed, and flag_plain_surface_custom_emoji() emits a warning per
+    match. The grouped traversal and the separate image/thumbnail loop used to
+    visit image.url and thumbnail.url twice, which resolved the leaf's own
+    output a second time and double-counted token occurrences.
+    """
+
+    CURRENCY = {"coins": {"name": "Coins", "emoji": "🪙"},
+                "diamonds": {"name": "Diamonds", "emoji": "💎"}}
+
+    def product(self):
+        return {"id": 7, "name": "VIP", "price": 200, "price_diamonds": None,
+                "enabled": 1, "current_stock": None, "max_stock": None,
+                "description": "d", "icon_url": None, "duration_hours": None,
+                "required_level": None, "rarity": "common", "prestige_tier": None,
+                "featured": 0, "xp_boost_multiplier": None}
+
+    def embed(self):
+        return {"title": "T {{product.name}}",
+                "description": "D {{product.name}}",
+                "url": "https://e/{{product.name}}",
+                "image": {"url": "https://x/{{product.name}}.png"},
+                "thumbnail": {"url": "https://t/{{product.name}}.png"},
+                "author": {"name": "A {{product.name}}"},
+                "footer": {"text": "F {{product.name}}"},
+                "fields": [{"name": "N", "value": "V {{product.name}}"}]}
+
+    def resolve(self):
+        values = publisher.product_token_values(self.product(), self.CURRENCY)
+        return publisher.resolve_message(
+            {"content": "", "embeds": [self.embed()]}, values)
+
+    def visits(self, resolved_used):
+        paths = {}
+        for occurrence in resolved_used:
+            paths[occurrence["path"]] = paths.get(occurrence["path"], 0) + 1
+        return paths
+
+    def test_every_embed_leaf_is_visited_exactly_once(self):
+        """Assert the TRAVERSAL itself, independent of whether a leaf has a token."""
+        seen = []
+        publisher._embed_text_leaves(
+            self.embed(), "embeds.0",
+            lambda node, key, path: seen.append(path))
+        expected = ["embeds.0.title", "embeds.0.description", "embeds.0.url",
+                    "embeds.0.image.url", "embeds.0.thumbnail.url",
+                    "embeds.0.author.name", "embeds.0.footer.text",
+                    "embeds.0.fields.0.name", "embeds.0.fields.0.value"]
+        self.assertEqual(sorted(seen), sorted(expected),
+                         "every leaf is visited once and no leaf is invented")
+        for path in expected:
+            self.assertEqual(seen.count(path), 1,
+                             f"{path} must be visited exactly once")
+
+    def test_image_and_thumbnail_urls_resolve_once(self):
+        doc, used = self.resolve()
+        embed = doc["embeds"][0]
+        self.assertEqual(embed["image"]["url"], "https://x/VIP.png",
+                         "a token replacement is not reprocessed by a second visit")
+        self.assertEqual(embed["thumbnail"]["url"], "https://t/VIP.png")
+        self.assertEqual(
+            len([o for o in used if o["path"] == "embeds.0.image.url"]), 1)
+        self.assertEqual(
+            len([o for o in used if o["path"] == "embeds.0.thumbnail.url"]), 1)
+
+    def test_other_text_surfaces_are_unchanged(self):
+        doc, _used = self.resolve()
+        embed = doc["embeds"][0]
+        self.assertEqual(embed["title"], "T VIP")
+        self.assertEqual(embed["description"], "D VIP")
+        self.assertEqual(embed["url"], "https://e/VIP")
+        self.assertEqual(embed["author"]["name"], "A VIP")
+        self.assertEqual(embed["footer"]["text"], "F VIP")
+        self.assertEqual(embed["fields"][0]["name"], "N")
+        self.assertEqual(embed["fields"][0]["value"], "V VIP")
+
+    def test_unsupported_surface_warnings_are_not_duplicated(self):
+        embed = {
+            "title": "<:vip:123456789012345678> T",
+            "image": {"url": "https://x/i.png"},
+            "thumbnail": {"url": "https://x/t.png"},
+        }
+        sink = []
+        publisher.flag_plain_surface_custom_emoji([embed], sink)
+        paths = [warning["path"] for warning in sink]
+        self.assertEqual(paths, ["embeds.0.title"],
+                         "one warning per surface, and URLs without markup stay silent")
+        self.assertEqual(len(sink), 1)
+
+    def test_url_fields_report_markup_exactly_once(self):
+        embed = {"image": {"url": "https://x/<:vip:123456789012345678>.png"},
+                 "thumbnail": {"url": "https://x/<:vip:123456789012345678>.png"}}
+        sink = []
+        publisher.flag_plain_surface_custom_emoji([embed], sink)
+        paths = sorted(warning["path"] for warning in sink)
+        self.assertEqual(paths, ["embeds.0.image.url", "embeds.0.thumbnail.url"],
+                         "each URL is reported once, not twice")
+
+    def test_a_resolved_token_is_not_reinterpreted(self):
+        """A product NAME containing token syntax must survive one pass."""
+        product = self.product()
+        product["name"] = "{{product.price}}"
+        values = publisher.product_token_values(product, self.CURRENCY)
+        doc, _used = publisher.resolve_message(
+            {"content": "", "embeds": [{"image": {"url": "https://x/{{product.name}}"}}]},
+            values)
+        self.assertEqual(doc["embeds"][0]["image"]["url"],
+                         "https://x/{{product.price}}",
+                         "the substituted text is not resolved a second time")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

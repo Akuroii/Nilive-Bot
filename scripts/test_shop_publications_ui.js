@@ -29,8 +29,13 @@ const calls = [], deferred = [];
 // inline so the deferred queue still lines up with the list/action requests.
 win.fetch = withReadinessStub((url, init) => {
     calls.push({url, init});
-    return new Promise(resolve => deferred.push({url, resolve: (body, ok = true, status = 200) =>
-        resolve({ok, status, json: () => Promise.resolve(body)})}));
+    // `resolve(body, ok, status)` answers a request; `fail(error)` models a
+    // transport-level failure (no HTTP status at all), which is exactly the case
+    // that must stay UNCERTAIN.
+    return new Promise((resolve, reject) => deferred.push({url, reject,
+        resolve: (body, ok = true, status = 200) =>
+            resolve({ok, status, json: () => Promise.resolve(body)}),
+        fail: (error) => reject(error || new Error('network failure'))}));
 });
 const sandbox = {window: win, document: doc, fetch: win.fetch, Promise, Number, String, Object, Array, Error, console};
 vm.createContext(sandbox);
@@ -347,6 +352,144 @@ function assert(ok, label) { if (!ok) throw new Error('FAIL: ' + label); console
     await tick();
     assert(ids['sd-publication-status'].textContent === 'Publication confirmed.',
         'a confirmed publish still reports success');
+
+    // ── Acknowledged-retry lifecycle ───────────────────────────────────
+    // The retry used to run OUTSIDE the promise chain that releases
+    // publishInFlight, so a failed retry left the Publish button disabled for
+    // the rest of the page's life. Each case below drives the retry to a
+    // different ending and asserts the button is usable again afterwards.
+    const publishCount = () => calls.filter(c => c.url === publishUrl).length;
+    const lastPublishCall = () => calls.filter(c => c.url === publishUrl).slice(-1)[0];
+    const lastPublishBody = () => {
+        const call = lastPublishCall();
+        return call && call.init && JSON.parse(call.init.body || '{}');
+    };
+    // A fresh design + a channel with no duplicate/pending warnings, so the
+    // only confirmation in play is the warning acknowledgement.
+    async function armDesign(designId, channel) {
+        ids['sd-design-select'].value = designId;
+        ids['sd-design-select'].dispatch('change');
+        await tick();
+        // The list read is the request that releases Publish. Anything else
+        // still queued belongs to an earlier case, so it is dropped rather
+        // than answered out of order.
+        const wanted = '/designs/' + designId + '/publications';
+        const index = deferred.findIndex(d => String(d.url).indexOf(wanted) >= 0);
+        const listReq = index < 0 ? deferred.shift() : deferred.splice(index, 1)[0];
+        listReq.resolve({success: true, publications: []});
+        await tick(); await tick();
+        // Publish must be enabled before these cases mean anything.
+        if (ids['sd-publication-publish'].disabled) {
+            throw new Error('Publish did not unlock for ' + designId +
+                ' (status: ' + ids['sd-publication-status'].textContent + ')');
+        }
+        return {before: publishCount()};
+    }
+    // render() re-reads the list after every outcome, and Publish is (correctly)
+    // disabled while that refresh is in flight. Answering it isolates the thing
+    // under test: publishInFlight must have been released.
+    async function settleList(designId) {
+        for (let attempt = 0; attempt < 4; attempt += 1) {
+            await tick();
+            const index = deferred.findIndex(d =>
+                String(d.url).indexOf('/designs/' + designId + '/publications') >= 0);
+            if (index < 0) return;
+            deferred.splice(index, 1)[0].resolve({success: true, publications: []});
+        }
+    }
+    function warnAck(token) {
+        return {success: false, requires_warning_ack: true, code: 'publication_warnings',
+            warning_token: token,
+            warnings: [{code: 'product_disabled', message: 'Product VIP is disabled.'}]};
+    }
+
+    // (a) Warning accepted, retry SUCCEEDS -> confirmed + button released.
+    const a = await armDesign('R1', '200000000000000001');
+    confirmAccept = true;
+    ids['sd-publication-publish'].click();
+    deferred.filter(d => d.url === publishUrl).slice(-1)[0].resolve(warnAck('tok-a'));
+    await tick();
+    assert(lastPublishBody().warning_token === 'tok-a', 'a) retry carries the acknowledged token');
+    deferred.filter(d => d.url === publishUrl).slice(-1)[0].resolve(
+        {success: true, publication: {id: 101, channel_id: 200000000000000001,
+            status: 'published', message_id: 111}}, true, 201);
+    await settleList('R1');
+    assert(ids['sd-publication-status'].textContent === 'Publication confirmed.',
+        'a) a successful retry still reports the confirmed publication');
+    assert(ids['sd-publication-publish'].disabled === false,
+        'a) Publish is released after a successful retry');
+    assert(publishCount() === a.before + 2, 'a) exactly two publish requests were sent');
+
+    // (b) Warning accepted, retry returns an HTTP error -> message + released.
+    const b = await armDesign('R2', '200000000000000002');
+    confirmAccept = true;
+    ids['sd-publication-publish'].click();
+    deferred.filter(d => d.url === publishUrl).slice(-1)[0].resolve(warnAck('tok-b'));
+    await tick();
+    deferred.filter(d => d.url === publishUrl).slice(-1)[0].resolve(
+        {success: false, error: 'Discord rejected the message payload.'}, false, 400);
+    await settleList('R2');
+    assert(ids['sd-publication-status'].textContent.indexOf('Discord rejected') >= 0,
+        'b) an HTTP failure on the retry shows the server message (got: ' +
+        ids['sd-publication-status'].textContent + ')');
+    assert(ids['sd-publication-publish'].disabled === false,
+        'b) Publish is released after a failed retry');
+
+    // (c) Warning accepted, retry hits a NETWORK failure -> uncertain + released.
+    const c = await armDesign('R3', '200000000000000003');
+    confirmAccept = true;
+    ids['sd-publication-publish'].click();
+    deferred.filter(d => d.url === publishUrl).slice(-1)[0].resolve(warnAck('tok-c'));
+    await tick();
+    // A rejected fetch with no HTTP status = the request may have reached the
+    // server. This must stay protected as UNCERTAIN, never silently retried.
+    deferred.filter(d => d.url === publishUrl).slice(-1)[0].fail(new Error('socket hang up'));
+    await settleList('R3');
+    assert(ids['sd-publication-status'].textContent.indexOf('UNCERTAIN') === 0,
+        'c) a network failure on the retry stays UNCERTAIN (got: ' +
+        ids['sd-publication-status'].textContent + ')');
+    assert(ids['sd-publication-publish'].disabled === false,
+        'c) Publish is released after a network failure');
+    const beforeUncertainRetry = publishCount();
+    confirmAccept = false;
+    ids['sd-publication-publish'].click();
+    assert(publishCount() === beforeUncertainRetry,
+        'c) the uncertain outcome still guards the next attempt behind its confirmation');
+
+    // (d) Warning DECLINED -> nothing sent, released.
+    const d = await armDesign('R4', '200000000000000004');
+    confirmAccept = false;
+    ids['sd-publication-publish'].click();
+    deferred.filter(x => x.url === publishUrl).slice(-1)[0].resolve(warnAck('tok-d'));
+    await settleList('R4');
+    assert(ids['sd-publication-status'].textContent.indexOf('cancelled') >= 0,
+        'd) declining reports that nothing was sent');
+    assert(publishCount() === d.before + 1,
+        'd) declining sends no retry at all');
+    assert(ids['sd-publication-publish'].disabled === false,
+        'd) Publish is released after declining');
+
+    // (e) Design switched while the retry is pending -> the stale response
+    // must not touch the newly selected design's status, and Publish must
+    // still be usable for the new context.
+    const e = await armDesign('R5', '200000000000000005');
+    confirmAccept = true;
+    ids['sd-publication-publish'].click();
+    deferred.filter(x => x.url === publishUrl).slice(-1)[0].resolve(warnAck('tok-e'));
+    await tick();
+    const retryReq = deferred.filter(x => x.url === publishUrl).slice(-1)[0];
+    ids['sd-design-select'].value = 'R6';
+    ids['sd-design-select'].dispatch('change');
+    deferred.shift().resolve({success: true, publications: []});
+    await tick();
+    ids['sd-publication-status'].textContent = 'Current Design R6 status';
+    retryReq.resolve({success: true, publication: {id: 106,
+        channel_id: 200000000000000005, status: 'published', message_id: 116}}, true, 201);
+    await settleList('R6');
+    assert(ids['sd-publication-status'].textContent === 'Current Design R6 status',
+        'e) a retry completing after a design switch cannot overwrite the new status');
+    assert(ids['sd-publication-publish'].disabled === false,
+        'e) Publish is released after a design switch during the retry');
 
     console.log('All Publication UI regression checks passed.');
 }()).catch(error => { console.error(error); process.exitCode = 1; });

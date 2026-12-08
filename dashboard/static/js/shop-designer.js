@@ -785,6 +785,9 @@ window.NERO = window.NERO || {};
 
             function invalidatePreview(message) {
                 actionValidationSequence += 1;
+                // The resolved labels belong to the preview being cleared; a
+                // stale one must never be shown against an edited choice.
+                lastResolvedLabels = null;
                 clearPreviewOutput();
                 setDesignCheck('checking');
                 if (previewStatus) previewStatus.textContent = message || 'Draft changed — rechecking the design automatically.';
@@ -1424,6 +1427,11 @@ window.NERO = window.NERO || {};
                 return config;
             }
             var lastMenuOptionSource = null;
+            // Server-resolved option labels from the most recent successful
+            // Preview, keyed by "<product_id>:<entry index>". The Designer only
+            // ever DISPLAYS these; currency names/emoji and the 100-character
+            // limit are decided once, by the resolver that publication reuses.
+            var lastResolvedLabels = null;
             var menuOptionSource = null;
             var menuOptionSourceSequence = 0;
             var menuSourceStatus = '';
@@ -1502,29 +1510,28 @@ window.NERO = window.NERO || {};
                 }
                 return productById(id);
             }
-            // Mirrors utils/shop_publisher.display_price()/format_price() for
-            // the small preview line only. The figure the member sees is always
-            // resolved server-side from the product row, so this can never
-            // diverge from what is published — it just shows the author what the
-            // option will look like.
-            function labelPricePreview(entry) {
-                var product = productById(entry.product_id);
-                if (!product) return 'The price is resolved from the product when the message is built.';
-                var amount = (product.price_diamonds !== null && product.price_diamonds !== undefined)
-                    ? product.price_diamonds : product.price;
-                var isDiamond = product.price_diamonds !== null && product.price_diamonds !== undefined;
-                if (!amount || amount <= 0) {
-                    return 'Price appended as “Free”.';
+            // The inline-price preview NEVER formats currency itself.
+            //
+            // A guild can rename its currencies and pick its own emoji
+            // (utils/currency.get_currency_config()), and the catalog payload
+            // deliberately carries no currency at all, so any local formatter
+            // would be a second, drift-prone implementation — hardcoding
+            // "Coins"/"🪙" was exactly that bug. Instead we read the label the
+            // SERVER already resolved for this very choice via preview_design(),
+            // which is the same resolver publication uses, so the line the author
+            // reads is byte-for-byte the line members will see.
+            function resolvedPreviewLabel(entry, index) {
+                var map = lastResolvedLabels;
+                if (!map) return null;
+                var key = String(entry.product_id) + ':' + String(index);
+                return Object.prototype.hasOwnProperty.call(map, key) ? map[key] : null;
+            }
+            function labelPricePreview(entry, index) {
+                var resolved = resolvedPreviewLabel(entry, index);
+                if (resolved === null) {
+                    return 'The label is resolved by the server preview, so it always uses this server’s own currency names and emoji. Run Design Check to see the exact text.';
                 }
-                var name = isDiamond ? 'Diamonds' : 'Coins';
-                var text = Number(amount).toLocaleString('en-US') + ' ' + (isDiamond ? '💎' : '🪙') + ' ' + name;
-                var base = entry.label ? String(entry.label) : (product.name || '');
-                var combined = base ? base + ' — ' + text : text;
-                if (combined.length > 100) {
-                    return 'Showing the price would make this label ' + combined.length +
-                        ' characters. Discord allows 100, so the price is left out until the label is shorter.';
-                }
-                return 'Shown as “' + combined + '” (description unchanged).';
+                return 'Shown as “' + resolved + '” (description unchanged).';
             }
             function menuEntries(menuIndex) {
                 return (draft.action.entries || []).map(function (entry, index) {
@@ -2153,7 +2160,7 @@ window.NERO = window.NERO || {};
                     item.appendChild(priceRow);
                     if (priceInput.checked) {
                         item.appendChild(make(doc, 'div', 'sd-muted sd-action-price-preview',
-                            labelPricePreview(entry)));
+                            labelPricePreview(entry, index)));
                     }
                 }
 
@@ -2321,6 +2328,13 @@ window.NERO = window.NERO || {};
                         var built = { product_id: entry.product_id, label: entry.label || '', emoji: entry.emoji || '' };
                         if (selectMode) built.description = entry.description || '';
                         if (configuredMenus) built.menu_index = actionMenuIndex(entry);
+                        // Inline pricing must travel WITH the preview request,
+                        // otherwise the resolver never sees it and the Preview
+                        // shows a label without the price that publication will
+                        // add. Sent only for Select choices that opted in, only
+                        // as a real boolean, so every other design keeps its
+                        // exact previous payload.
+                        if (selectMode && entry.price_in_label === true) built.price_in_label = true;
                         return built;
                     }),
                 };
@@ -2361,7 +2375,20 @@ window.NERO = window.NERO || {};
                         if (previewStatus) previewStatus.textContent = message;
                         return;
                     }
+                    // Remember the authoritative labels for the inline-price
+                    // preview line BEFORE rendering, then refresh the choice
+                    // rows so the note reflects this resolution instead of the
+                    // placeholder it was rendered with. The key is
+                    // "<product_id>:<request entry index>", which is stable
+                    // because the resolver preserves entry order.
+                    lastResolvedLabels = {};
+                    ((data.preview.action || {}).entries || []).forEach(function (resolvedEntry, resolvedIndex) {
+                        if (!resolvedEntry) return;
+                        lastResolvedLabels[String(resolvedEntry.product_id) + ':' + String(resolvedIndex)] =
+                            typeof resolvedEntry.label === 'string' ? resolvedEntry.label : '';
+                    });
                     renderCompletePreview(data.preview);
+                    renderActionEntries();
                     var built = data.preview.action || {};
                     var entries = built.entries || [];
                     var warnings = data.preview.warnings || [];
