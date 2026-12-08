@@ -1,3 +1,4 @@
+import asyncio
 import discord
 from discord.ext import commands, tasks
 from discord import app_commands
@@ -92,14 +93,44 @@ class InventoryEquipView(discord.ui.View):
 
 
 async def process_purchase(interaction: discord.Interaction,
-                            item_id: int):
+                            item_id: int, *, confirmed: bool = False,
+                            expected_terms: tuple | None = None):
     """Run one purchase. Operations opened inside are live in this process.
 
     The reconciler never parks a live delivery as stranded, however slow it is;
     the scope releases them on every exit path, including cancellation.
+
+    Published Designs may require one purchase confirmation. The design is
+    resolved from the clicked message, not from the product id, so the same
+    product can be offered with different confirmation policies. Confirmation
+    only gates entry to the canonical executor; that executor reloads and
+    revalidates the product before any charge or delivery.
     """
+    if not confirmed:
+        policy = await _published_purchase_policy(interaction, item_id)
+        if policy is not None:
+            if policy["error"]:
+                await interaction.response.send_message(
+                    policy["error"], ephemeral=True)
+                return
+            if policy["requires_confirmation"]:
+                await _send_purchase_confirmation(interaction, policy["context"])
+                return
     with live_purchase_scope():
+        if confirmed:
+            return await _process_purchase(
+                interaction, item_id, confirmed=True, expected_terms=expected_terms)
         return await _process_purchase(interaction, item_id)
+
+
+async def _edit_prestige_response(interaction: discord.Interaction, **kwargs):
+    """Edit the ephemeral Prestige response before or after acknowledgement."""
+    if interaction.response.is_done():
+        edit = getattr(interaction, "edit_original_response", None)
+        if callable(edit):
+            await edit(**kwargs)
+            return
+    await interaction.response.edit_message(**kwargs)
 
 
 async def _complete_prestige_purchase(interaction: discord.Interaction, *,
@@ -119,7 +150,7 @@ async def _complete_prestige_purchase(interaction: discord.Interaction, *,
             display_name=interaction.user.display_name,
         )
     except PrestigeError as e:
-        await interaction.response.edit_message(content=str(e), embed=None, view=None)
+        await _edit_prestige_response(interaction, content=str(e), embed=None, view=None)
         return
 
     cur = await get_currency_config(guild_id)
@@ -139,7 +170,7 @@ async def _complete_prestige_purchase(interaction: discord.Interaction, *,
         value=(f"**Untouched** — your level, XP and "
                f"{cur['diamonds']['emoji']} {cur['diamonds']['name']} are safe."),
         inline=False)
-    await interaction.response.edit_message(content=None, embed=embed, view=None)
+    await _edit_prestige_response(interaction, content=None, embed=embed, view=None)
 
 
 class PrestigeConfirmView(discord.ui.View):
@@ -231,6 +262,367 @@ class PrestigeConfirmView(discord.ui.View):
         except Exception:
             try:
                 await interaction.followup.send("Purchase cancelled.", ephemeral=True)
+            except Exception:
+                pass
+
+
+_PURCHASE_TERM_FIELDS = (
+    "name", "price", "price_diamonds", "type", "prestige_tier", "option_of_id",
+    "role_id", "duration_hours", "required_level", "required_role_id",
+    "xp_boost_multiplier",
+)
+
+
+def _purchase_terms(item: dict) -> tuple:
+    return tuple(item.get(field) for field in _PURCHASE_TERM_FIELDS)
+
+
+def _design_entry_ids(design: dict) -> set[int]:
+    action = design.get("action") if isinstance(design, dict) else None
+    entries = action.get("entries") if isinstance(action, dict) else None
+    ids = set()
+    for entry in entries if isinstance(entries, list) else []:
+        value = entry.get("product_id") if isinstance(entry, dict) else None
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            ids.add(value)
+    return ids
+
+
+def _design_roster_ids(design: dict) -> set[int]:
+    products = design.get("products") if isinstance(design, dict) else None
+    return {
+        value for value in products if isinstance(value, int)
+        and not isinstance(value, bool) and value > 0
+    } if isinstance(products, list) else set()
+
+
+def _positive_id(value) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        result = int(value)
+    except (TypeError, ValueError):
+        return None
+    return result if result > 0 else None
+
+
+async def _published_design_context(guild_id, shop_message_id, item_id, *,
+                                     publication_id=None, design_id=None):
+    """Load the Publication, its current saved Design, and authoritative item.
+
+    Publication rows retain the public message id through update/replacement
+    states. The exact message id is therefore the runtime binding; legacy Shop
+    messages without a Publication keep their existing immediate behavior.
+    """
+    guild_id = _positive_id(guild_id)
+    shop_message_id = _positive_id(shop_message_id)
+    item_id = _positive_id(item_id)
+    publication_id = _positive_id(publication_id)
+    design_id = _positive_id(design_id)
+    if guild_id is None or shop_message_id is None or item_id is None:
+        return None
+
+    where = ["p.guild_id=?", "p.message_id=?"]
+    params = [item_id, guild_id, shop_message_id]
+    if publication_id is not None:
+        where.append("p.id=?")
+        params.append(publication_id)
+    if design_id is not None:
+        where.append("p.design_id=?")
+        params.append(design_id)
+
+    query = """
+        SELECT p.guild_id, p.id AS publication_id, p.design_id,
+               p.channel_id, p.message_id AS shop_message_id,
+               d.design_json,
+               i.id AS item_id, i.name, i.price, i.price_diamonds, i.type,
+               i.prestige_tier, i.option_of_id, i.role_id, i.duration_hours,
+               i.required_level, i.required_role_id, i.xp_boost_multiplier,
+               i.enabled AS item_enabled,
+               parent.id AS parent_id, parent.enabled AS parent_enabled,
+               parent.option_of_id AS parent_option_of_id
+        FROM shop_publications p
+        LEFT JOIN shop_designs d
+          ON d.id = p.design_id AND d.guild_id = p.guild_id
+        LEFT JOIN shop_items i
+          ON i.id = ? AND i.guild_id = p.guild_id
+        LEFT JOIN shop_items parent
+          ON parent.id = i.option_of_id AND parent.guild_id = i.guild_id
+        WHERE %s
+        ORDER BY p.id DESC LIMIT 1
+    """ % " AND ".join(where)
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cursor = await db.execute(query, params)
+        row = await cursor.fetchone()
+    if row is None:
+        return None
+    context = dict(row)
+    raw_design = context.pop("design_json", None)
+    try:
+        context["design"] = json.loads(raw_design) if raw_design else None
+    except (TypeError, ValueError):
+        context["design"] = None
+    return context
+
+
+def _published_policy_from_context(context: dict | None, item_id: int):
+    if context is None:
+        return None
+    design = context.get("design")
+    item_available = context.get("item_id") is not None and bool(context.get("item_enabled"))
+    error = None
+    if not isinstance(design, dict):
+        error = "This published Shop design is no longer available. Nothing was purchased."
+    elif not item_available:
+        error = "This item is no longer available. Nothing was purchased."
+    elif item_id not in _design_entry_ids(design):
+        error = "This purchase is not part of the published Shop design. Nothing was purchased."
+    elif context.get("option_of_id") is not None:
+        parent_ok = (
+            context.get("parent_id") is not None
+            and bool(context.get("parent_enabled"))
+            and context.get("parent_option_of_id") is None
+            and context.get("option_of_id") in _design_roster_ids(design)
+        )
+        if not parent_ok:
+            error = "This option is no longer available. Nothing was purchased."
+    elif item_id not in _design_roster_ids(design):
+        error = "This purchase is not part of the published Shop design. Nothing was purchased."
+    action = design.get("action") if isinstance(design, dict) else None
+    if (error is None and isinstance(action, dict)
+            and "require_confirmation" in action
+            and not isinstance(action.get("require_confirmation"), bool)):
+        error = "This published Shop design has an invalid confirmation setting. Nothing was purchased."
+    return {
+        "context": context,
+        "requires_confirmation": (
+            isinstance(action, dict) and action.get("require_confirmation") is True),
+        "error": error,
+    }
+
+
+async def _published_purchase_policy(interaction: discord.Interaction, item_id: int):
+    guild_id = _positive_id(getattr(interaction.guild, "id", None))
+    message = getattr(interaction, "message", None)
+    message_id = message.get("id") if isinstance(message, dict) else getattr(message, "id", None)
+    message_id = _positive_id(message_id)
+    if guild_id is None or message_id is None:
+        return None
+    context = await _published_design_context(guild_id, message_id, item_id)
+    return _published_policy_from_context(context, item_id)
+
+
+async def _send_purchase_confirmation(interaction: discord.Interaction,
+                                      context: dict):
+    cur = await get_currency_config(interaction.guild.id)
+    if context.get("price_diamonds"):
+        amount = int(context.get("price_diamonds") or 0)
+        unit = cur["diamonds"]
+        price_text = f"{unit['emoji']} **{amount:,} {unit['name']}**"
+    elif context.get("price"):
+        amount = int(context.get("price") or 0)
+        unit = cur["coins"]
+        price_text = f"{unit['emoji']} **{amount:,} {unit['name']}**"
+    else:
+        price_text = "**Free**"
+
+    item_id = int(context["item_id"])
+    description = (
+        f"Confirm purchasing **{context.get('name') or ('Product #' + str(item_id))}** "
+        f"for {price_text}.\n\nNothing has been charged. Confirm within 60 seconds, "
+        "or cancel to keep your balance and stock unchanged.")
+    if context.get("type") == "prestige" and context.get("prestige_tier") in (1, 2, 3, 4, 5):
+        coins, diamonds = cur["coins"], cur["diamonds"]
+        description += (
+            f"\n\nThis Prestige purchase resets your {coins['emoji']} **{coins['name']}** "
+            f"to **0**. Your level, XP, {diamonds['emoji']} {diamonds['name']}, "
+            "streak and daily claims are unchanged.")
+    embed = discord.Embed(
+        title="Confirm purchase", description=description, color=0xE67E22)
+    embed.set_footer(text="Cannot be undone · Confirm within 60 seconds")
+    view = PurchaseConfirmView(interaction.user.id, context)
+    await interaction.response.send_message(
+        embed=embed, ephemeral=True, view=view)
+    try:
+        view.message = await interaction.original_response()
+        view._message_binding_ready = _positive_id(getattr(view.message, "id", None)) is not None
+    except Exception:
+        pass
+
+
+class PurchaseConfirmView(discord.ui.View):
+    """One buyer-only, context-bound confirmation for a Design purchase."""
+
+    def __init__(self, user_id: int, context: dict):
+        super().__init__(timeout=60)
+        self.user_id = int(user_id)
+        self.guild_id = int(context["guild_id"])
+        self.publication_id = int(context["publication_id"])
+        self.design_id = int(context["design_id"])
+        self.channel_id = int(context["channel_id"])
+        self.shop_message_id = int(context["shop_message_id"])
+        self.item_id = int(context["item_id"])
+        self.terms = _purchase_terms(context)
+        self._used = False
+        self._lock = asyncio.Lock()
+        self._message_binding_ready = False
+        self.message: discord.Message | None = None
+
+    def _disable_controls(self):
+        for child in self.children:
+            child.disabled = True
+
+    async def _claim(self) -> bool:
+        # The lock makes the check-and-consume transition explicit. A second
+        # callback can wait here, but it can never observe an unused view after
+        # the first callback has claimed it.
+        async with self._lock:
+            if self._used:
+                return False
+            self._used = True
+            self._disable_controls()
+            self.stop()
+            return True
+
+    def _binding_error(self, interaction: discord.Interaction) -> str | None:
+        if interaction.user.id != self.user_id:
+            return "This confirmation belongs to someone else."
+        if _positive_id(getattr(interaction.guild, "id", None)) != self.guild_id:
+            return "This confirmation belongs to another server."
+        if not self._message_binding_ready:
+            return "This confirmation could not be verified."
+        if self.message is not None:
+            expected = _positive_id(getattr(self.message, "id", None))
+            actual = _positive_id(getattr(interaction.message, "id", None))
+            if expected is not None and actual != expected:
+                return "This confirmation is not the one that was issued."
+        channel_id = _positive_id(getattr(interaction, "channel_id", None))
+        if channel_id is not None and channel_id != self.channel_id:
+            return "This confirmation belongs to another channel."
+        return None
+
+    async def _reject(self, interaction: discord.Interaction, message: str):
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send(message, ephemeral=True)
+            else:
+                await interaction.response.send_message(message, ephemeral=True)
+        except Exception:
+            pass
+
+    async def _finish_with_error(self, interaction: discord.Interaction, message: str):
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send(message, ephemeral=True)
+            else:
+                await interaction.response.edit_message(
+                    content=message, embed=None, view=None)
+        except Exception:
+            pass
+
+    async def _remove_message_controls(self, interaction: discord.Interaction):
+        if not interaction.response.is_done():
+            return
+        edit = getattr(interaction, "edit_original_response", None)
+        if callable(edit):
+            try:
+                await edit(view=None)
+                return
+            except Exception:
+                pass
+        if self.message is not None:
+            try:
+                await self.message.edit(view=self)
+            except Exception:
+                pass
+
+    async def on_timeout(self):
+        if not await self._claim():
+            return
+        if self.message:
+            try:
+                await self.message.edit(
+                    content="This confirmation expired. Nothing was purchased.",
+                    embed=None, view=self)
+            except Exception:
+                pass
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        error = self._binding_error(interaction)
+        if error:
+            await self._reject(interaction, error)
+            return False
+        if self._used:
+            await self._reject(interaction, "Already processed.")
+            return False
+        return True
+
+    @discord.ui.button(label="Confirm purchase", style=discord.ButtonStyle.danger)
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
+        error = self._binding_error(interaction)
+        if error:
+            await self._reject(interaction, error)
+            return
+        if not await self._claim():
+            await self._reject(interaction, "Already processed.")
+            return
+        try:
+            context = await _published_design_context(
+                self.guild_id, self.shop_message_id, self.item_id,
+                publication_id=self.publication_id, design_id=self.design_id)
+            policy = _published_policy_from_context(context, self.item_id)
+            if policy is None or policy["error"]:
+                await self._finish_with_error(
+                    interaction,
+                    policy["error"] if policy and policy["error"] else
+                    "This confirmation is no longer valid. Nothing was charged.")
+                return
+            if _purchase_terms(context) != self.terms:
+                await self._finish_with_error(
+                    interaction,
+                    "The price or purchase details changed. Nothing was charged. "
+                    "Click the Shop purchase again to review the current price "
+                    "and confirm it.")
+                return
+            # The canonical executor reloads the item again and compares these
+            # approved terms before any defer, charge, stock claim, or reward.
+            await process_purchase(
+                interaction, self.item_id, confirmed=True,
+                expected_terms=self.terms)
+            await self._remove_message_controls(interaction)
+        except Exception as exc:
+            print(f"[SHOP] Design purchase confirm failed: {exc}")
+            await self._remove_message_controls(interaction)
+            try:
+                if interaction.response.is_done():
+                    await interaction.followup.send(
+                        "The confirmation could not be completed. Check your purchase "
+                        "history before trying again.", ephemeral=True)
+                else:
+                    await interaction.response.send_message(
+                        "The confirmation could not be completed. Check your purchase "
+                        "history before trying again.", ephemeral=True)
+            except Exception:
+                pass
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        error = self._binding_error(interaction)
+        if error:
+            await self._reject(interaction, error)
+            return
+        if not await self._claim():
+            await self._reject(interaction, "Already processed.")
+            return
+        try:
+            await interaction.response.edit_message(
+                content="Purchase cancelled. Nothing was charged.", embed=None, view=None)
+        except Exception:
+            try:
+                await interaction.followup.send(
+                    "Purchase cancelled. Nothing was charged.", ephemeral=True)
             except Exception:
                 pass
 
@@ -409,19 +801,24 @@ async def _check_role_purchase_block(interaction: discord.Interaction,
 
 
 async def _process_purchase(interaction: discord.Interaction,
-                            item_id: int):
+                            item_id: int, *, confirmed: bool = False,
+                            expected_terms: tuple | None = None):
     guild_id = interaction.guild.id
     user_id  = interaction.user.id
 
     async with aiosqlite.connect(DB_PATH) as db:
         cursor = await db.execute("""
-            SELECT id, name, price, type, role_id,
-                   duration_hours, required_level,
-                   required_role_id, enabled,
-                   price_diamonds,
-                   xp_boost_multiplier, prestige_tier
-            FROM shop_items
-            WHERE id = ? AND guild_id = ? AND enabled = 1
+            SELECT i.id, i.name, i.price, i.type, i.role_id,
+                   i.duration_hours, i.required_level,
+                   i.required_role_id, i.enabled,
+                   i.price_diamonds,
+                   i.xp_boost_multiplier, i.prestige_tier, i.option_of_id,
+                   parent.id AS parent_id, parent.enabled AS parent_enabled,
+                   parent.option_of_id AS parent_option_of_id
+            FROM shop_items i
+            LEFT JOIN shop_items parent
+              ON parent.id = i.option_of_id AND parent.guild_id = i.guild_id
+            WHERE i.id = ? AND i.guild_id = ? AND i.enabled = 1
         """, (item_id, guild_id))
         item = await cursor.fetchone()
 
@@ -432,7 +829,29 @@ async def _process_purchase(interaction: discord.Interaction,
 
     (iid, name, price, itype, role_id, duration_hours,
      req_level, req_role_id, enabled,
-     price_diamonds, xp_boost_multiplier, prestige_tier) = item
+     price_diamonds, xp_boost_multiplier, prestige_tier, option_of_id,
+     parent_id, parent_enabled, parent_option_of_id) = item
+
+    if option_of_id is not None and (
+            parent_id is None or not parent_enabled or parent_option_of_id is not None):
+        await interaction.response.send_message(
+            "This option is no longer available.", ephemeral=True)
+        return
+
+    current_terms = _purchase_terms({
+        "name": name, "price": price, "price_diamonds": price_diamonds,
+        "type": itype, "prestige_tier": prestige_tier,
+        "option_of_id": option_of_id, "role_id": role_id,
+        "duration_hours": duration_hours, "required_level": req_level,
+        "required_role_id": req_role_id,
+        "xp_boost_multiplier": xp_boost_multiplier,
+    })
+    if expected_terms is not None and current_terms != expected_terms:
+        await interaction.response.send_message(
+            "The price or purchase details changed. Nothing was charged. "
+            "Click the Shop purchase again to review the current price and confirm it.",
+            ephemeral=True)
+        return
 
     # ── Prestige VI: Booster-only shop tier ────────────────────
     # Never written to levels.prestige; activation lives in
@@ -583,7 +1002,16 @@ async def _process_purchase(interaction: discord.Interaction,
 
         # I-V reset Coins, so the member must confirm first. Nothing is
         # written until the Confirm button; the backend still enforces
-        # sequence/no-rebuy/balance when it runs.
+        # sequence/no-rebuy/balance when it runs. A Design-level confirmation
+        # already supplied that consent (including the reset warning), so do not
+        # ask a second time; legacy direct purchases keep PrestigeConfirmView.
+        if confirmed:
+            if not interaction.response.is_done():
+                await interaction.response.defer(ephemeral=True)
+            await _complete_prestige_purchase(
+                interaction, guild_id=guild_id, user_id=user_id,
+                item_id=iid, item_name=name, tier=int(prestige_tier), price=price)
+            return
         from utils.prestige import tier_label
         cur = await get_currency_config(guild_id)
         cc = cur["coins"]
@@ -1537,6 +1965,15 @@ async def _compensate_failed_purchase(interaction: discord.Interaction, *,
                                operations require manual admin review).
     """
     reason = delivery.get("error") or "Delivery failed."
+
+    async def _reply(*args, **kwargs):
+        # The canonical executor defers before delivery. Once acknowledged,
+        # the initial response is closed; compensation must use a followup.
+        if interaction.response.is_done():
+            await interaction.followup.send(*args, **kwargs)
+        else:
+            await interaction.response.send_message(*args, **kwargs)
+
     if delivery.get("uncertain"):
         await claim_purchase_transition(
             op_id,
@@ -1552,7 +1989,7 @@ async def _compensate_failed_purchase(interaction: discord.Interaction, *,
                          f"charged. Please contact an admin with this "
                          f"reference: `{op_id}`."),
             color=0xFAA61A)
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+        await _reply(embed=embed, ephemeral=True)
         return
 
     from utils.timed_ownership import get_purchase, PURCHASE_REFUNDED
@@ -1658,7 +2095,7 @@ async def _compensate_failed_purchase(interaction: discord.Interaction, *,
                        "automatically). Please contact an admin with reference: "
                        f"`{op_id}`"),
                 inline=False)
-    await interaction.response.send_message(embed=embed, ephemeral=True)
+    await _reply(embed=embed, ephemeral=True)
 
 
 # ─── /shop rendering ────────────────────────────────────────────────────

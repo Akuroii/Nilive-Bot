@@ -180,6 +180,7 @@ async function main() {
     assert(pendingPreviews.length === 1, 'the automatic check requests the existing complete-design preview once');
     assert(root.querySelector('#sd-preview-status').textContent.includes('Loading'), 'preview loading state is visible');
     assert(pendingPreviews[0].body.products.join(',') === '7' && pendingPreviews[0].body.presentation.content === templateDoc.content && pendingPreviews[0].body.action.kind === 'buttons', 'request carries products[], presentation, and Buttons action from current in-memory state');
+    assert(!Object.prototype.hasOwnProperty.call(pendingPreviews[0].body.action, 'require_confirmation'), 'legacy drafts omit the confirmation flag so false remains the default');
 
     const labelInput = root.querySelector('#sd-action-entries').querySelectorAll('input').find(input => input.getAttribute('data-action-field') === 'label');
     labelInput.value = 'New button label';
@@ -268,6 +269,25 @@ async function main() {
     await tick(); await tick();
     const optionPreviewText = deepText(root.querySelector('#sd-preview-purchase'));
     assert(optionPreviewText.includes('Choose duration') && optionPreviewText.includes('shop_buy_sel_42') && optionPreviewText.includes('shop_buy_8') && optionPreviewText.includes('shop_buy_10') && optionPreviewText.includes('7 Days') && optionPreviewText.includes('One week') && optionPreviewText.includes('⏳') && optionPreviewText.includes('30 Days') && optionPreviewText.includes('One month') && optionPreviewText.includes('📅'), 'existing Preview renderer displays the Option Select descriptor, ordered values, labels, descriptions, and emoji', optionPreviewText);
+
+    const confirmationToggle = root.querySelector('#sd-action-require-confirmation');
+    assert(confirmationToggle && confirmationToggle.checked === false, 'purchase confirmation starts off for a legacy draft');
+    confirmationToggle.checked = true;
+    confirmationToggle.dispatch('change');
+    await autoCheck();
+    assert(pendingPreviews.length === 5 && pendingPreviews[4].body.action.require_confirmation === true,
+        'enabling purchase confirmation is carried by the existing Preview request');
+    pendingPreviews[4].resolve({ success: false, error: 'The resolved design renders 11 embeds; a Discord message allows up to 10.',
+        problems: [{ code: 'presentation_limit', path: 'embeds', message: 'The resolved design renders 11 embeds; a Discord message allows up to 10.' }] });
+    await tick(); await tick();
+    assert(root.querySelector('#sd-design-check-status').getAttribute('data-check-state') === 'problems' &&
+        root.querySelector('#sd-preview-status').textContent.includes('11 embeds') &&
+        root.querySelector('#sd-preview-purchase').hidden === true &&
+        !deepText(root.querySelector('#sd-preview-purchase')).includes('shop_buy_'),
+        'a blocking Preview response is shown as a problem and never renders a sendable success',
+        JSON.stringify({ state: root.querySelector('#sd-design-check-status').getAttribute('data-check-state'),
+            status: root.querySelector('#sd-preview-status').textContent,
+            purchaseHidden: root.querySelector('#sd-preview-purchase').hidden }));
 
     pages['shop-designer'].destroy();
     assert(root.querySelector('#sd-preview-mount').children.length === 0, 'V2 preview renderer is released on page teardown');

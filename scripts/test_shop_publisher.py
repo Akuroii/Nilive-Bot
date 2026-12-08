@@ -277,6 +277,21 @@ def purchase_action_tests():
     check(action["entries"][0]["custom_id"].startswith("shop_buy_"),
           "custom_id is the family cogs/shop.py's on_interaction already dispatches")
 
+    confirmed_action = SP.build_purchase_action(
+        {"kind": "buttons", "require_confirmation": True,
+         "entries": [{"product_id": 12}]}, rows, CURRENCY)
+    check(confirmed_action["require_confirmation"] is True and
+          confirmed_action["entries"][0]["custom_id"] == "shop_buy_12",
+          "the confirmation flag rides beside the unchanged purchase handle")
+    check("require_confirmation" not in action,
+          "legacy actions without the flag keep their exact descriptor shape")
+    for invalid in (1, 0, "true", None):
+        problems = SP.validate_action_entries(
+            {"kind": "buttons", "require_confirmation": invalid,
+             "entries": [{"product_id": 12}]}, rows, {12})
+        check([problem["code"] for problem in problems] == ["invalid_action_confirmation"],
+              "confirmation rejects non-boolean %r" % (invalid,), str(problems))
+
     # Token labels resolve against the ENTRY's product.
     action = SP.build_purchase_action({
         "kind": "buttons",
@@ -578,6 +593,16 @@ def warning_tests():
     check(preview["warnings"][0]["path"] == "embeds.0.title",
           "limit warnings keep Discord's field path", str(preview["warnings"][0]))
 
+    oversized_doc = {"content": "x", "embeds": [{"title": str(i)} for i in range(11)]}
+    count_warnings = SP.collect_warnings([], [], oversized_doc)
+    check([warning["code"] for warning in count_warnings] == ["presentation_limit"] and
+          count_warnings[0]["path"] == "embeds" and "11 embeds" in count_warnings[0]["message"],
+          "rendered embed count has one dedicated warning independent of fan-out",
+          str(count_warnings))
+    boundary_doc = {"content": "x", "embeds": [{"title": str(i)} for i in range(10)]}
+    check(SP.collect_warnings([], [], boundary_doc) == [],
+          "exactly ten rendered embeds remain valid")
+
     # Fixed order: product state → occurrences → limits → payload validation.
     preview = SP.preview_message(
         {"content": "{{nope}}", "embeds": [{"title": "x" * 300}]},
@@ -815,6 +840,18 @@ def mode_tests():
           "presentation_limit" in [w["code"] for w in preview["warnings"]],
           "a fan-out past 10 embeds warns with presentation_limit",
           str([w["code"] for w in preview["warnings"]]))
+
+    static_embeds = [{"title": "Card %d" % index} for index in range(11)]
+    for mode, roster in (("frame", [101, 102]), ("per_product", [101])):
+        static_draft = {
+            "presentation": {"mode": mode, "content": "x", "embeds": static_embeds},
+            "products": roster,
+            "action": {"kind": "buttons", "entries": [{"product_id": 101}]},
+        }
+        static_preview = SP.preview_design(static_draft, rows, CURRENCY)
+        check([warning["code"] for warning in static_preview["warnings"]] == ["presentation_limit"],
+              "%s static presentation past 10 embeds uses the same rendered-count guard" % mode,
+              str(static_preview["warnings"]))
 
     # Unknown modes fall back deterministically to per_product.
     draft = {"presentation": {"mode": "carousel", "content": "", "embeds": []},

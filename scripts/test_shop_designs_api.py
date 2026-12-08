@@ -152,6 +152,35 @@ class ShopDesignsApiTests(unittest.TestCase):
         self.assertNotIn("warnings", saved["action"])
         self.assertIsNone(body["design"]["source_template_name"])
 
+    def test_purchase_confirmation_flag_round_trips_without_changing_legacy_shape(self):
+        item_id = seed_product()
+        for value in (True, False):
+            draft = draft_for(item_id)
+            draft["action"]["require_confirmation"] = value
+            response = self.post({"name": "Confirm %s" % value, "design": draft})
+            self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+            saved = response.get_json()["design"]["design"]
+            self.assertIs(saved["action"]["require_confirmation"], value)
+            self.assertEqual(set(saved), {"presentation", "products", "action"})
+            loaded = next(record for record in self.get().get_json()["designs"]
+                          if record["name"] == "Confirm %s" % value)
+            self.assertIs(loaded["design"]["action"]["require_confirmation"], value)
+
+        legacy = self.save(item_id=item_id, name="Legacy").get_json()["design"]["design"]
+        self.assertNotIn("require_confirmation", legacy["action"],
+                         "absent keeps the legacy false default and exact action shape")
+
+    def test_purchase_confirmation_flag_rejects_non_booleans(self):
+        item_id = seed_product()
+        for invalid in (1, 0, "true", None, [], {}):
+            draft = draft_for(item_id)
+            draft["action"]["require_confirmation"] = invalid
+            response = self.post({"name": "Invalid", "design": draft})
+            self.assertEqual(response.status_code, 400)
+            self.assertIn("invalid_action_confirmation",
+                          [problem["code"] for problem in response.get_json()["problems"]])
+        self.assertEqual(rows("SELECT name FROM shop_designs"), [])
+
     def test_product_select_action_round_trips_config_only(self):
         first = seed_product("Potion", "custom", 100)
         second = seed_product("Sword", "custom", 200)

@@ -94,6 +94,7 @@ window.NERO = window.NERO || {};
             var actionMenuCountLabel = root.querySelector('#sd-action-menu-count');
             var actionButtonRow = root.querySelector('#sd-action-button-row');
             var actionMenuHint = root.querySelector('#sd-action-menu-hint');
+            var actionRequireConfirmation = root.querySelector('#sd-action-require-confirmation');
             var actionEntryList = root.querySelector('#sd-action-entries');
             var actionValidationLine = root.querySelector('#sd-action-validation');
             var previewMount = root.querySelector('#sd-preview-mount');
@@ -257,6 +258,9 @@ window.NERO = window.NERO || {};
                     return saved;
                 });
                 var savedAction = { kind: action.kind || 'buttons', entries: entries };
+                if (Object.prototype.hasOwnProperty.call(action, 'require_confirmation')) {
+                    savedAction.require_confirmation = action.require_confirmation === true;
+                }
                 if (hasMenuLayout) {
                     // A menu's own choice source (option_of_id) is persisted with
                     // the menu so an option-based menu can reload with the SAME
@@ -295,6 +299,7 @@ window.NERO = window.NERO || {};
                     (presentation.mode && presentation.mode !== 'per_product') || presentation.content ||
                     (presentation.embeds && presentation.embeds.length) ||
                     (action.entries && action.entries.length) || action.placeholder ||
+                    action.require_confirmation === true ||
                     (action.menus && action.menus.length));
             }
 
@@ -1847,6 +1852,7 @@ window.NERO = window.NERO || {};
                 }
                 if (actionSourceLabel) actionSourceLabel.hidden = !isSelectAction();
                 if (actionSourceHint) actionSourceHint.hidden = !isSelectAction();
+                if (actionRequireConfirmation) actionRequireConfirmation.checked = draft.action.require_confirmation === true;
                 if (actionTitle) actionTitle.textContent = isSelectAction() ? 'Select Menu' : 'Purchase buttons';
                 if (actionHelp) actionHelp.textContent = optionSelectMode
                     ? 'Members get a dropdown of one product’s options. Add the options to each Select Menu; the product itself is never a choice, and every choice buys only itself through the existing Shop purchase.'
@@ -2230,6 +2236,9 @@ window.NERO = window.NERO || {};
                         return built;
                     }),
                 };
+                if (Object.prototype.hasOwnProperty.call(draft.action, 'require_confirmation')) {
+                    action.require_confirmation = draft.action.require_confirmation === true;
+                }
                 if (configuredMenus) {
                     action.menus = draft.action.menus.map(function (menu) {
                         return { placeholder: String(menu && menu.placeholder || '') };
@@ -2561,6 +2570,15 @@ window.NERO = window.NERO || {};
             }
             ctx.on(actionKindSelect, 'change', applyActionKindFromUi);
             ctx.on(actionSourceSelect, 'change', applyActionKindFromUi);
+            ctx.on(actionRequireConfirmation, 'change', function () {
+                draft.action.require_confirmation = !!actionRequireConfirmation.checked;
+                invalidatePreview();
+                if (actionValidationLine) {
+                    actionValidationLine.textContent = draft.action.require_confirmation
+                        ? 'Members will confirm this purchase privately before anything is charged.'
+                        : 'Purchases from this design will continue without an extra confirmation.';
+                }
+            });
             ctx.on(actionOptionRootSelect, 'change', function () {
                 var rawRootId = actionOptionRootSelect.value;
                 var selectedRoot = rawRootId ? parseInt(rawRootId, 10) : NaN;

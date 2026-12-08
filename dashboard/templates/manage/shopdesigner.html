@@ -156,6 +156,11 @@
                              Menus render one list per menu instead. -->
                         <ol id="sd-action-entries" class="sd-action-list" aria-label="Ordered purchase button entries"></ol>
                         <div class="sd-action-footer">
+                            <label class="sd-action-confirmation">
+                                <input id="sd-action-require-confirmation" type="checkbox">
+                                <span>Ask members to confirm before purchasing</span>
+                            </label>
+                            <p class="sd-muted">When enabled, this design’s published buttons and Select Menu choices show a private confirmation first. Nothing is charged until the member confirms; legacy designs without this setting keep purchasing immediately. Saving this setting also changes confirmation behavior for already-published messages using this Design; republishing is not required.</p>
                             <span class="sd-muted">Design Check re-runs automatically as you edit, using the same rules publication applies.</span>
                         </div>
                     </section>

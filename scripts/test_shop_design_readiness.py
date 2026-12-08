@@ -43,11 +43,13 @@ class FakeREST:
     """Records the payload that would be sent; never contacts Discord."""
 
     last_payload = None
+    create_calls = 0
 
     def validate_channel_and_permissions(self, guild_id, channel_id, operation):
         return {"id": str(channel_id)}
 
     def create_message(self, channel_id, payload):
+        FakeREST.create_calls += 1
         FakeREST.last_payload = payload
         return 999999999999999999
 
@@ -106,7 +108,7 @@ def main():
                            "action": action}}
         response = client.post("/api/shop-publisher/designs", json=body, headers=headers)
         check(response.status_code == 200, "a valid draft saves (200) for: " + name,
-              response.status_code)
+              json.dumps(response.get_json() or {})[:500])
         return response.get_json()
 
     def readiness(design_id):
@@ -153,6 +155,9 @@ def main():
     sent = ((FakeREST.last_payload or {}).get("components") or [{}])[0]
     check(len((sent.get("components") or [{}])[0].get("options") or []) == 20,
           "all twenty options reach the outgoing payload")
+    check(FakeREST.last_payload.get("content") == "Colour shop" and
+          not FakeREST.last_payload.get("embeds"),
+          "the static colour-shop banner and its child options still publish unchanged")
 
     # ── 2. Ten + ten across TWO Select Menus ──────────────────────────────
     print("== scenario 2: two Select Menus, 10 + 10 ==")
@@ -201,6 +206,69 @@ def main():
     check("embeds" in json.dumps(attempt.get_json() or {}),
           "the refusal names the embed limit in the server's own words",
           json.dumps(attempt.get_json())[:300])
+    preview = client.post("/api/shop-publisher/preview", json=cards["design"]["design"],
+                          headers=headers)
+    check(preview.status_code == 400 and "preview" not in (preview.get_json() or {}),
+          "Preview refuses the same oversized fan-out instead of reporting success",
+          json.dumps(preview.get_json() or {})[:300])
+
+    # Reported Product Cards shape: 41 roots, one direct child option each,
+    # one card embed per root. Children add purchase choices, not extra cards.
+    print("== scenario 3b: 41 product cards with child options ==")
+    roots41 = [seed_root("Card root %02d" % (i + 1), price=100) for i in range(41)]
+    children41 = [seed_option(root_id, i + 1) for i, root_id in enumerate(roots41)]
+    cards41 = save_design(
+        "Forty-one cards",
+        {"kind": "buttons", "entries": [{"product_id": pid} for pid in children41[:25]]},
+        roots41,
+        {"mode": "per_product", "content": "Card shop",
+         "embeds": [{"title": "{{product.name}}", "description": "{{product.price}}"}]})
+    prepared41 = pub.prepare_design(GUILD, cards41["design"]["id"])
+    problems41 = prepared41["blocking_errors"]
+    check(bool(problems41) and
+          [problem["code"] for problem in problems41] == ["presentation_limit"] and
+          "41 embeds" in problems41[0]["message"] and "10" in problems41[0]["message"] and
+          prepared41["payload"] is None,
+          "41 roots with one child each render 41 blocking embeds in one message",
+          json.dumps(problems41)[:300])
+    status, payload = readiness(cards41["design"]["id"])
+    check(status == 200 and payload.get("ready") is False and
+          [problem["code"] for problem in payload.get("blocking_errors") or []] ==
+          ["presentation_limit"],
+          "readiness reports the same 41-embed blocker", json.dumps(payload)[:300])
+    preview = client.post("/api/shop-publisher/preview", json=cards41["design"]["design"],
+                          headers=headers)
+    preview_body = preview.get_json() or {}
+    check(preview.status_code == 400 and
+          [problem["code"] for problem in preview_body.get("problems") or []] ==
+          ["presentation_limit"] and "41 embeds" in preview_body.get("error", ""),
+          "Preview returns the actual 41-count structured error", json.dumps(preview_body)[:300])
+    calls_before = FakeREST.create_calls
+    outcome = pub.post_publish(GUILD, cards41["design"]["id"], 111111111111111114,
+                               rest=FakeREST())
+    check(outcome["outcome"] == "blocked" and FakeREST.create_calls == calls_before,
+          "publication sends no partial or invalid one-message payload", outcome["outcome"])
+
+    # The rendered-count guard is universal: a static frame does not fan out,
+    # but eleven embeds are still one invalid Discord message.
+    static = save_design(
+        "Eleven static embeds",
+        {"kind": "buttons", "entries": [{"product_id": roots[0]}]},
+        [roots[0]],
+        {"mode": "frame", "content": "Shop",
+         "embeds": [{"title": "Card %d" % index} for index in range(11)]})
+    static_prepared = pub.prepare_design(GUILD, static["design"]["id"])
+    check([problem["code"] for problem in static_prepared["blocking_errors"]] ==
+          ["presentation_limit"] and static_prepared["payload"] is None,
+          "publish preparation rejects eleven static embeds without a payload",
+          json.dumps(static_prepared["blocking_errors"])[:300])
+    preview = client.post("/api/shop-publisher/preview", json=static["design"]["design"],
+                          headers=headers)
+    check(preview.status_code == 400 and
+          [problem["code"] for problem in (preview.get_json() or {}).get("problems") or []] ==
+          ["presentation_limit"],
+          "Preview applies the same rendered-count guard to static presentations",
+          json.dumps(preview.get_json() or {})[:300])
 
     # ── 4. A design that would send nothing ───────────────────────────────
     print("== scenario 4: no sendable content ==")

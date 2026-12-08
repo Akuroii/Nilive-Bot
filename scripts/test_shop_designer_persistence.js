@@ -358,6 +358,45 @@ async function deleteRaceChecks() {
     assert(unhandledRejections === 0, 'no promise rejection escaped the page during the Delete checks', unhandledRejections);
 }
 
+async function purchaseConfirmationChecks() {
+    console.log('\nPurchase confirmation setting persistence');
+    const options = { confirmMessages: [], confirmAnswers: [true], records: [{
+        id: 1, name: 'Confirmed shop', source_template_name: null,
+        design: { presentation: { mode: 'frame', content: 'Shop', embeds: [] },
+            products: [7], action: { kind: 'buttons', require_confirmation: true,
+                entries: [{ product_id: 7, label: 'Buy', emoji: '' }] } },
+    }] };
+    const app = await setup(options);
+    await settle();
+    app.root.querySelector('#sd-design-select').value = '1';
+    clickButton(app, '#sd-design-load');
+    await settle();
+    const toggle = app.root.querySelector('#sd-action-require-confirmation');
+    assert(toggle && toggle.checked === true, 'Load restores an enabled purchase confirmation');
+    await save(app);
+    assert(lastCall(app, 'POST', '/api/shop-publisher/designs').body.design.action.require_confirmation === true,
+        'Save persists the enabled confirmation on the design action');
+
+    toggle.checked = false;
+    toggle.dispatch('change');
+    assert(app.root.querySelector('#sd-dirty').hidden === false, 'changing confirmation marks the draft dirty');
+    await save(app);
+    assert(lastCall(app, 'POST', '/api/shop-publisher/designs').body.design.action.require_confirmation === false,
+        'Save persists an explicitly disabled confirmation');
+
+    toggle.checked = true;
+    toggle.dispatch('change');
+    await save(app);
+    assert(app.records[0].design.action.require_confirmation === true,
+        'the stored record returns to confirmation enabled');
+    clickButton(app, '#sd-design-delete');
+    await settle();
+    assert(app.root.querySelector('#sd-action-require-confirmation').checked === false,
+        'returning to a new design clears the confirmation control');
+    assert(unhandledRejections === 0, 'no promise rejection escaped the confirmation checks', unhandledRejections);
+    app.page.destroy();
+}
+
 async function main() {
     const empty = await setup({ confirmMessages: [], confirmAnswers: [] });
     assert(empty.initialDesignStatus.includes('Loading'), 'saved-design list loading state is shown before the request resolves');
@@ -551,6 +590,7 @@ async function main() {
     assert(!app.calls.some(call => /\/publish(?:\/|$)|\/purchase(?:\/|$)|shop_buy/.test(call.url)), 'persistence integration adds no Publication or purchase calls');
     app.page.destroy();
 
+    await purchaseConfirmationChecks();
     await deleteRaceChecks();
 
     console.log('\n' + pass + '/' + (pass + fail) + ' checks passed.');
