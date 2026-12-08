@@ -31,7 +31,8 @@ THE DESIGN DRAFT (Step 0 contract) is what preview_design() consumes:
       "id":            int | 0,            # optional, seeds select custom_ids
       "presentation":  {"mode", "content", "embeds"},
       "products":      [root_product_id, ...],   # THE ROSTER — ROOTS ONLY
-      "action":        {"kind", "entries", ...}, # see build_purchase_action
+      "action":        {"kind", "entries", "require_confirmation"?, ...},
+                             # see build_purchase_action; absent flag = false
     }
 
 Locked roster / purchase-option invariants (option_of_id on shop_items rows;
@@ -86,6 +87,7 @@ from utils.discord_limits import (
     BUTTON_LABEL_MAX,
     COMPONENT_ROWS_MAX,
     CUSTOM_ID_MAX,
+    MESSAGE_EMBEDS_MAX,
     SELECT_OPTION_DESCRIPTION_MAX,
     SELECT_OPTION_LABEL_MAX,
     SELECT_OPTIONS_MIN,
@@ -716,6 +718,8 @@ def build_purchase_action(action_cfg: dict, rows_by_id: dict, currency: dict,
         entries_out.append(built)
 
     action = {"kind": kind, "entries": entries_out}
+    if "require_confirmation" in cfg:
+        action["require_confirmation"] = cfg.get("require_confirmation") is True
     if kind == "buttons":
         action["style"] = "green"   # /shop's existing button convention
     elif multi_menu:
@@ -755,7 +759,7 @@ def validate_action_entries(action_cfg: dict, rows_by_id: dict,
       action_menu_entry_count, invalid_menu_index, invalid_product_ref,
       unknown_product, duplicate_entry, option_outside_roster,
       entry_not_in_roster, option_in_product_select, orphan_option,
-      option_chain, option_select_multi_family.
+      option_chain, option_select_multi_family, invalid_action_confirmation.
 
     roster_ids (the Design's products[]) enforces the locked roster rule: an
     entry's ROOT product must be in the roster. Pass None to skip that rule.
@@ -776,6 +780,13 @@ def validate_action_entries(action_cfg: dict, rows_by_id: dict,
         return [{"code": "unknown_action_kind", "path": "action.kind",
                  "message": (f"Unknown purchase action kind {kind!r} — "
                              f"expected one of {', '.join(ACTION_KINDS)}.")}]
+
+    if "require_confirmation" in cfg and not isinstance(cfg.get("require_confirmation"), bool):
+        problems.append({
+            "code": "invalid_action_confirmation",
+            "path": "action.require_confirmation",
+            "message": "action.require_confirmation must be a boolean.",
+        })
 
     menus_present = "menus" in cfg
     menus = cfg.get("menus")
@@ -1121,13 +1132,28 @@ def collect_warnings(state_rows: list, used: list, resolved_doc: dict,
     warnings = []
     warnings.extend(_state_warnings(state_rows))
     warnings.extend(_occurrence_warnings(used))
-    if extra_limits:
-        warnings.extend(extra_limits)
+    limits = list(extra_limits or [])
+    embeds = (resolved_doc or {}).get("embeds")
+    embed_count_invalid = isinstance(embeds, list) and len(embeds) > MESSAGE_EMBEDS_MAX
+    if embed_count_invalid and not any(
+            warning.get("code") == "presentation_limit"
+            and warning.get("path") == "embeds" for warning in limits):
+        limits.insert(0, {
+            "code": "presentation_limit", "path": "embeds",
+            "message": (f"The resolved design renders {len(embeds)} embeds; a Discord "
+                        f"message allows up to {MESSAGE_EMBEDS_MAX}."),
+        })
+    warnings.extend(limits)
     if action:
         warnings.extend(_action_limit_warnings(action))
 
     _ok, errors = validate_message(resolved_doc, [])
     for error in errors:
+        # The dedicated rendered-count warning above is the authoritative,
+        # mode-independent diagnosis. Do not bury it under the generic payload
+        # error for the same condition.
+        if embed_count_invalid and error.get("path") == "embeds":
+            continue
         warnings.append({
             "code": "validation", "path": error.get("path") or "",
             "message": error.get("message") or "Invalid message payload.",
@@ -1192,12 +1218,6 @@ def preview_design(design: dict, rows_by_id: dict, currency: dict) -> dict:
                 occurrence["path"] = f"products.{i}." + occurrence["path"]
             used.extend(card_used)
             embeds.extend(card["embeds"])
-        if len(embeds) > 10:
-            extra_limits.append({
-                "code": "presentation_limit", "path": "embeds",
-                "message": (f"The fan-out renders {len(embeds)} embeds; a Discord "
-                            "message allows up to 10."),
-            })
 
     action = build_purchase_action(
         design.get("action"), rows_by_id, currency,

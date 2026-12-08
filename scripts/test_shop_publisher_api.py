@@ -256,6 +256,50 @@ class ShopPublisherApiTests(unittest.TestCase):
                          ["product_disabled", "product_out_of_stock",
                           "unknown_token", "empty_value"])
 
+    def test_preview_rejects_static_and_fanned_out_rendered_embed_counts(self):
+        first = seed_product("First", kind="custom", price=10)
+        static = draft_for(first, template={
+            "mode": "frame", "content": "Shop",
+            "embeds": [{"title": "Card %d" % index} for index in range(11)],
+        })
+        response = self.preview(static)
+        self.assertEqual(response.status_code, 400)
+        body = response.get_json()
+        self.assertIs(body["success"], False)
+        self.assertNotIn("preview", body)
+        self.assertEqual([problem["code"] for problem in body["problems"]],
+                         ["presentation_limit"])
+        self.assertIn("11 embeds", body["error"])
+
+        product_ids = [seed_product("Root %02d" % index, kind="custom", price=10)
+                       for index in range(11)]
+        fanned = draft_for(first, template={
+            "mode": "per_product", "content": "Shop",
+            "embeds": [{"title": "{{product.name}}"}],
+        }, products=product_ids, action={
+            "kind": "buttons",
+            "entries": [{"product_id": product_id} for product_id in product_ids],
+        })
+        response = self.preview(fanned)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual([problem["code"] for problem in response.get_json()["problems"]],
+                         ["presentation_limit"])
+        self.assertIn("11 embeds", response.get_json()["error"])
+
+    def test_preview_carries_confirmation_flag_and_rejects_non_boolean(self):
+        item_id = seed_product()
+        draft = draft_for(item_id)
+        draft["action"]["require_confirmation"] = True
+        response = self.preview(draft)
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        self.assertIs(response.get_json()["preview"]["action"]["require_confirmation"], True)
+        for invalid in (1, "true", None):
+            draft["action"]["require_confirmation"] = invalid
+            response = self.preview(draft)
+            self.assertEqual(response.status_code, 400)
+            self.assertIn("invalid_action_confirmation",
+                          [problem["code"] for problem in response.get_json()["problems"]])
+
     def test_product_select_root_roster_and_entry_count_contract(self):
         roots = [seed_product(f"Root {i}", kind="custom", price=100 + i)
                  for i in range(26)]
@@ -264,6 +308,7 @@ class ShopPublisherApiTests(unittest.TestCase):
             chosen = ids[0] if ids else roots[0]
             return draft_for(
                 chosen,
+                template={"mode": "frame", "content": "Choose", "embeds": []},
                 products=roots if roster is None else roster,
                 action={"kind": "product_select",
                         "placeholder": "Choose a product",

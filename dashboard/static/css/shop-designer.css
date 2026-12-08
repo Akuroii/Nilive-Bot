@@ -56,6 +56,9 @@
 .sd-action { display: grid; gap: 12px; }
 .sd-action h2 { margin: 0; font-size: 17px; }
 .sd-action-add-row, .sd-action-footer { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.sd-action-footer { align-items: flex-start; }
+.sd-action-confirmation { display: inline-flex; align-items: center; gap: 8px; font-weight: 600; }
+.sd-action-footer > .sd-muted { flex-basis: 100%; }
 /* M3: non-forced workflow continuation affordance. */
 .sd-workflow-continue { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 8px 0 12px; }
 /* M4: compact category management inside the Product Catalog card. */

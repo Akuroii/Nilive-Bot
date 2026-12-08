@@ -14,12 +14,17 @@ THE PREVIEW CONTRACT (Step 0, locked):
       "presentation": {"mode": "per_product" | "frame", "content", "embeds"},
       "products":  [root_product_id, ...],      # ROOT-PRODUCT roster
       "action":    {"kind": "buttons" | "product_select" | "option_select",
-                    "entries": [{"product_id", "label", ...}, ...]}
+                    "entries": [{"product_id", "label", ...}, ...],
+                    "require_confirmation": bool}  # optional; absent = false
     }
 
     -> {"success": true, "preview": {mode, content, embeds, action, warnings,
                                      tokens}}
     -> 400 {"success": false, "error", "problems": [{code, path, message}]}
+
+A resolved payload that would block publication (including more than ten
+rendered embeds) is a 400 problem, never a successful preview. Non-blocking
+warnings remain in the normal preview response.
 
 products[] is the Design's explicit ROOT-PRODUCT roster: only rows with
 option_of_id IS NULL may appear there. An action entry may reference a
@@ -60,6 +65,7 @@ from dashboard.api import api_bp
 import utils.shop_publisher as SP
 from utils.currency import get_currency_config
 from utils.shop_emoji import attach_prepared_emojis
+from utils.shop_publication import readiness_blocking_errors
 
 # shop_items columns the preview needs: identity, the price line, every
 # token/state field, and the persisted one-level option relationship used by
@@ -270,5 +276,16 @@ def api_shop_publisher_preview():
 
     currency = run_async(get_currency_config(guild_id))
     preview = SP.preview_design(design, rows_by_id, currency)
+    blocking = readiness_blocking_errors(preview.get("warnings") or [])
+    if blocking:
+        # Preview must not claim a sendable success for a payload the publish
+        # gate refuses. Non-blocking warnings remain available in the normal
+        # preview response; blockers use the same structured 400 contract as
+        # design-validation failures.
+        return jsonify({
+            "success": False,
+            "error": blocking[0]["message"],
+            "problems": blocking,
+        }), 400
 
     return jsonify({"success": True, "preview": preview})

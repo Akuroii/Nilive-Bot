@@ -327,7 +327,7 @@ def api_shop_designs_save():
         "kind": action.get("kind"),
         "entries": stored_entries,
     }
-    for key in ("placeholder",):
+    for key in ("placeholder", "require_confirmation"):
         if key in action:
             stored_action[key] = action[key]
     if "menus" in action:
