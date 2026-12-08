@@ -299,5 +299,54 @@ function assert(ok, label) { if (!ok) throw new Error('FAIL: ' + label); console
         calls.filter(c => c.url === '/api/shop-publisher/publications/publish').length === publishCountBeforePending,
         'the pending-duplication warning still fires for a snowflake channel');
     confirmAccept = true;
+
+    // ── Warning acknowledgement (M-4) ──────────────────────────────────
+    // The server answers warnings with HTTP 200 + requires_warning_ack, which
+    // this UI used to treat as success and silently drop. It must now be an
+    // explicit confirmation, and declining must send nothing at all.
+    ids['sd-design-select'].value = 'W';
+    ids['sd-design-select'].dispatch('change');
+    const reqW = deferred.shift();
+    reqW.resolve({success: true, publications: []});
+    await tick();
+    ids['sd-publication-channel'].value = SNOWFLAKE;
+    const publishUrl = '/api/shop-publisher/publications/publish';
+    const publishesBefore = calls.filter(c => c.url === publishUrl).length;
+    confirmAccept = false;
+    ids['sd-publication-publish'].click();
+    const ackReq = deferred.filter(d => d.url === publishUrl).slice(-1)[0];
+    ackReq.resolve({success: false, requires_warning_ack: true, code: 'publication_warnings',
+        warning_token: 'token-1',
+        warnings: [{code: 'product_disabled', message: 'Product VIP is disabled.'}]});
+    await tick();
+    const confirmMessages = confirmations.slice(-1);
+    assert(confirmMessages.length === 1 && confirmMessages[0].indexOf('Product VIP is disabled.') !== -1,
+        'warnings are shown to the user verbatim before anything is sent');
+    assert(calls.filter(c => c.url === publishUrl).length === publishesBefore + 1,
+        'declining the acknowledgement sends no second request');
+    assert(ids['sd-publication-status'].textContent.indexOf('cancelled') >= 0,
+        'declining reports that nothing was sent (got: ' + ids['sd-publication-status'].textContent + ')');
+
+    confirmAccept = true;
+    const publishesBeforeAck = calls.filter(c => c.url === publishUrl).length;
+    ids['sd-publication-publish'].click();
+    const ackReq2 = deferred.filter(d => d.url === publishUrl).slice(-1)[0];
+    ackReq2.resolve({success: false, requires_warning_ack: true, code: 'publication_warnings',
+        warning_token: 'token-2',
+        warnings: [{code: 'product_disabled', message: 'Product VIP is disabled.'}]});
+    await tick();
+    const retried = calls.filter(c => c.url === publishUrl).slice(-1)[0];
+    const retriedBody = retried && retried.init && JSON.parse(retried.init.body || '{}');
+    assert(retriedBody && retriedBody.warning_token === 'token-2',
+        'accepting resubmits with the exact token the server issued');
+    assert(calls.filter(c => c.url === publishUrl).length === publishesBeforeAck + 2,
+        'exactly one resubmission follows an accepted acknowledgement');
+    const finalReq = deferred.filter(d => d.url === publishUrl).slice(-1)[0];
+    finalReq.resolve({success: true, publication: {id: 90, channel_id: Number(SNOWFLAKE),
+        status: 'published', message_id: 900}}, true, 201);
+    await tick();
+    assert(ids['sd-publication-status'].textContent === 'Publication confirmed.',
+        'a confirmed publish still reports success');
+
     console.log('All Publication UI regression checks passed.');
 }()).catch(error => { console.error(error); process.exitCode = 1; });

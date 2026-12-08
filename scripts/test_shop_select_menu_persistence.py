@@ -1,0 +1,463 @@
+#!/usr/bin/env python3
+"""Select Menu persistence, option emoji, inline pricing and warning-ack.
+
+Four defects, each locked down here with a REAL round trip through the Flask
+save API and a scratch SQLite database. The echo-stub transport used by the JS
+harness validated the client serializer against itself, which is exactly how
+these escaped, so nothing here echoes the request back.
+
+What is locked down
+  1.  H-1 — a Select Menu's choice source (`option_of_id`) survives
+      save -> API -> design_json -> reload -> restore. Multiple menus of the
+      SAME product family keep their source; a source that is invalid, unknown
+      or not a root is reported; a legacy design saved before the field
+      existed still loads, saves and publishes unchanged.
+  2.  M-1 — a custom emoji typed into a Select option's label becomes the
+      component `emoji` property (button parity) instead of literal markup,
+      and a malformed token is reported instead of shipped.
+  3.  Inline pricing — "Show price in label" appends the authoritative price
+      to the LABEL only, never truncates, and leaves the description alone.
+  4.  M-2 — custom-emoji markup on a surface Discord renders literally (embed
+      title/author/footer/field name) is reported instead of silently
+      published as text.
+  5.  M-4 — the warning acknowledgement contract: warnings, token, explicit
+      resubmission, stale-token refusal, and no bypass.
+
+Every check states what it proves. No Discord call is made: the REST layer is
+mocked, so anything needing a real Discord round trip is marked UNVERIFIED in
+the report, not claimed here.
+
+Run:  python3 scripts/test_shop_select_menu_persistence.py
+"""
+
+import asyncio
+import time
+import unittest
+
+from phase1_support import GUILD, USER, execute, reset_database
+import dashboard.app as dashboard
+from utils import shop_publication as publication
+from utils import shop_publisher as publisher
+
+app = dashboard.app
+app.config.update(TESTING=True, PROPAGATE_EXCEPTIONS=False)
+
+
+def seed_product(name, kind="color", price=200, option_of_id=None, **over):
+    columns = {
+        "description": f"{name} description.", "price_diamonds": None,
+        "role_id": 4242, "duration_hours": None, "max_stock": None,
+        "current_stock": None, "required_level": None, "rarity": "common",
+        "icon_url": None, "prestige_tier": None, "enabled": 1, "featured": 0,
+        "xp_boost_multiplier": None,
+    }
+    columns.update(over)
+    return execute(
+        "INSERT INTO shop_items (guild_id, name, type, price, description, "
+        "price_diamonds, role_id, duration_hours, max_stock, current_stock, "
+        "required_level, rarity, icon_url, prestige_tier, enabled, featured, "
+        "xp_boost_multiplier, option_of_id) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (GUILD, name, kind, price, columns["description"],
+         columns["price_diamonds"], columns["role_id"], columns["duration_hours"],
+         columns["max_stock"], columns["current_stock"], columns["required_level"],
+         columns["rarity"], columns["icon_url"], columns["prestige_tier"],
+         columns["enabled"], columns["featured"], columns["xp_boost_multiplier"],
+         option_of_id))
+
+
+class SelectMenuPersistenceTests(unittest.TestCase):
+    def setUp(self):
+        asyncio.run(reset_database())
+        execute("INSERT INTO dashboard_users (guild_id,user_id,permission_level,enabled) "
+                "VALUES (?,?,'owner',1)", (GUILD, USER))
+        self.client = app.test_client()
+        with self.client.session_transaction() as session:
+            session.update(user={"id": USER, "username": "Menu", "avatar": None},
+                           guild_id=GUILD, expires_at=time.time() + 7200,
+                           csrf_token="menu-csrf")
+        # One option family: a root product with three purchase options.
+        self.root = seed_product("Skin", kind="item", price=0)
+        self.options = [seed_product(f"Colour {index}", option_of_id=self.root)
+                        for index in ("Black", "White", "Teal")]
+
+    def save(self, design, name="Menu design"):
+        return self.client.post("/api/shop-publisher/designs",
+                                json={"name": name, "design": design},
+                                headers={"X-CSRF-Token": "menu-csrf"})
+
+    def reload(self, design_id):
+        """Re-read exactly what the Designer gets on boot: the designs LIST.
+
+        A saved design is served by GET /api/shop-publisher/designs (there is no
+        single-design GET), which is the payload restore_saved_design() consumes.
+        """
+        response = self.client.get("/api/shop-publisher/designs")
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        for record in response.get_json()["designs"]:
+            if record["id"] == design_id:
+                return record["design"]
+        self.fail(f"design {design_id} missing from the reload payload")
+
+    def preview(self, design):
+        return self.client.post("/api/shop-publisher/preview", json=design,
+                                headers={"X-CSRF-Token": "menu-csrf"})
+
+    def option_design(self, menus, entries=None):
+        return {
+            "presentation": {"mode": "frame", "content": "Pick a colour", "embeds": []},
+            "products": [self.root],
+            "action": {
+                "kind": "option_select",
+                "menus": menus,
+                "entries": entries if entries is not None else [
+                    {"product_id": product_id, "menu_index": 0,
+                     "label": "{{product.name}}"}
+                    for product_id in self.options],
+            },
+        }
+
+    # ── H-1: the choice source round-trips through the real API ──────────
+    def test_option_source_survives_save_reload_and_restore(self):
+        design = self.option_design(
+            [{"placeholder": "Colours", "option_of_id": self.root}])
+        response = self.save(design)
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        design_id = response.get_json()["design"]["id"]
+
+        stored = self.reload(design_id)
+        self.assertEqual(stored["action"]["menus"][0]["option_of_id"], self.root,
+                         "the menu's choice source is persisted, not silently dropped")
+        self.assertEqual(self.client.get("/api/shop-publisher/designs")
+                         .get_json()["designs"][0]["design"], stored,
+                         "the list read restores the same source")
+
+        # A real save -> preview -> prepare cycle must not report a problem.
+        preview = self.preview({**design, "id": design_id})
+        self.assertEqual(preview.status_code, 200, preview.get_data(as_text=True))
+        prepared = publication.prepare_design(GUILD, design_id)
+        self.assertEqual(prepared["blocking_errors"], [])
+        self.assertEqual(prepared["warnings"], [],
+                         "a valid option-sourced menu publishes with no warning")
+
+    def test_two_menus_of_the_same_family_keep_both_sources(self):
+        entries = [
+            {"product_id": self.options[0], "menu_index": 0, "label": "Black"},
+            {"product_id": self.options[1], "menu_index": 0, "label": "White"},
+            {"product_id": self.options[2], "menu_index": 1, "label": "Teal"},
+        ]
+        design = self.option_design(
+            [{"placeholder": "First", "option_of_id": self.root},
+             {"placeholder": "Second", "option_of_id": self.root}], entries)
+        response = self.save(design)
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        design_id = response.get_json()["design"]["id"]
+        stored = self.reload(design_id)
+        self.assertEqual([menu["option_of_id"] for menu in stored["action"]["menus"]],
+                         [self.root, self.root],
+                         "both menus of the permitted family keep their own source")
+        self.assertEqual([menu["placeholder"] for menu in stored["action"]["menus"]],
+                         ["First", "Second"])
+        prepared = publication.prepare_design(GUILD, design_id)
+        self.assertEqual(prepared["blocking_errors"], [])
+
+    def test_unknown_source_is_reported_not_discarded(self):
+        design = self.option_design(
+            [{"placeholder": "Colours", "option_of_id": 987654321}])
+        response = self.save(design)
+        self.assertEqual(response.status_code, 400,
+                         "a source that is not in the roster is refused, not dropped")
+        codes = {problem["code"] for problem in response.get_json()["problems"]}
+        self.assertIn("menu_option_source_not_in_roster", codes)
+
+    def test_source_that_is_not_a_root_product_is_reported(self):
+        design = self.option_design(
+            [{"placeholder": "Colours", "option_of_id": self.options[0]}],
+            [{"product_id": self.options[1], "menu_index": 0, "label": "White"}])
+        rows = {
+            self.root: {"id": self.root, "option_of_id": None, "name": "Skin"},
+            self.options[0]: {"id": self.options[0], "option_of_id": self.root,
+                              "name": "Black"},
+            self.options[1]: {"id": self.options[1], "option_of_id": self.root,
+                              "name": "White"},
+        }
+        codes = {problem["code"] for problem in
+                 publisher.validate_design(design, rows)}
+        self.assertIn("menu_option_source_not_root", codes,
+                      "only a root product may be an option source")
+
+    def test_source_mismatch_is_reported(self):
+        """A stale/hand-edited source cannot silently change what a menu
+        offers: the menu's own choices must come from the product it names.
+        Both products are in the roster, so only the family rule can object."""
+        other_root = seed_product("Frame", kind="item", price=0)
+        rows = {
+            self.root: {"id": self.root, "option_of_id": None, "name": "Skin"},
+            other_root: {"id": other_root, "option_of_id": None, "name": "Frame"},
+            self.options[0]: {"id": self.options[0], "option_of_id": self.root,
+                              "name": "Black"},
+        }
+        design = self.option_design(
+            [{"placeholder": "Colours", "option_of_id": other_root}],
+            [{"product_id": self.options[0], "menu_index": 0, "label": "Black"}])
+        design["products"] = [self.root, other_root]
+        codes = [problem["code"]
+                 for problem in publisher.validate_design(design, rows)]
+        self.assertIn("menu_option_source_mismatch", codes,
+                      "a menu cannot claim a source its choices do not come from")
+
+    # ── M-1: option emoji is a component property, not label text ────────
+    def test_custom_emoji_in_an_option_label_becomes_the_option_emoji(self):
+        design = self.option_design(
+            [{"placeholder": "Colours", "option_of_id": self.root}],
+            [{"product_id": self.options[0], "menu_index": 0,
+              "label": "<:vip:123456789012345678> Black"},
+             {"product_id": self.options[1], "menu_index": 0, "label": "White"},
+             {"product_id": self.options[2], "menu_index": 0, "label": "Teal"}])
+        response = self.save(design)
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        design_id = response.get_json()["design"]["id"]
+        prepared = publication.prepare_design(GUILD, design_id)
+        first_option = prepared["payload"]["components"][0]["components"][0]["options"][0]
+        self.assertEqual(first_option["label"], "Black",
+                         "the label keeps only its own text")
+        self.assertEqual(first_option["emoji"],
+                         {"id": "123456789012345678", "name": "vip"},
+                         "the token is carried by the emoji property Discord renders")
+        self.assertNotIn("<:", first_option["label"],
+                         "no literal markup is published as text")
+
+    def test_unicode_emoji_in_an_option_label_survives_untouched(self):
+        design = self.option_design(
+            [{"placeholder": "Colours", "option_of_id": self.root}],
+            [{"product_id": self.options[0], "menu_index": 0, "label": "🪙 Black"},
+             {"product_id": self.options[1], "menu_index": 0, "label": "White"},
+             {"product_id": self.options[2], "menu_index": 0, "label": "Teal"}])
+        response = self.save(design)
+        design_id = response.get_json()["design"]["id"]
+        prepared = publication.prepare_design(GUILD, design_id)
+        first_option = prepared["payload"]["components"][0]["components"][0]["options"][0]
+        self.assertEqual(first_option["label"], "🪙 Black",
+                         "a Unicode emoji already renders inside the label: keep it")
+
+    def test_malformed_label_token_is_reported(self):
+        design = self.option_design(
+            [{"placeholder": "Colours", "option_of_id": self.root}],
+            [{"product_id": self.options[0], "menu_index": 0,
+              "label": "<:broken:notanid> Black"},
+             {"product_id": self.options[1], "menu_index": 0, "label": "White"},
+             {"product_id": self.options[2], "menu_index": 0, "label": "Teal"}])
+        resolved = publisher.preview_design(
+            {**design, "id": 0},
+            self._rows(),
+            {"coins": {"name": "Coins", "emoji": "🪙"}, "diamonds": {"name": "Diamonds", "emoji": "💎"}})
+        codes = {warning["code"] for warning in resolved["warnings"]}
+        self.assertIn("invalid_select_emoji", codes,
+                      "a broken token is reported instead of published")
+
+    def _rows(self):
+        return {
+            self.root: {"id": self.root, "name": "Skin", "option_of_id": None,
+                        "price": 0, "price_diamonds": None, "enabled": 1},
+            **{product_id: {"id": product_id, "name": name, "option_of_id": self.root,
+                            "price": 200, "price_diamonds": None, "enabled": 1}
+               for product_id, name in zip(self.options, ("Black", "White", "Teal"))},
+        }
+
+    # ── inline pricing: label only, never truncated ──────────────────────
+    def test_price_in_label_appends_without_touching_the_description(self):
+        design = self.option_design(
+            [{"placeholder": "Colours", "option_of_id": self.root}],
+            [{"product_id": self.options[0], "menu_index": 0, "label": "Black",
+              "description": "Matte black", "price_in_label": True},
+             {"product_id": self.options[1], "menu_index": 0, "label": "White"},
+             {"product_id": self.options[2], "menu_index": 0, "label": "Teal"}])
+        response = self.save(design)
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        design_id = response.get_json()["design"]["id"]
+        stored = self.reload(design_id)
+        self.assertIs(stored["action"]["entries"][0]["price_in_label"], True,
+                      "the opt-in setting survives a save/reload")
+        self.assertNotIn("price_in_label", stored["action"]["entries"][1],
+                         "a choice that never enabled it stores nothing extra")
+
+        prepared = publication.prepare_design(GUILD, design_id)
+        options = prepared["payload"]["components"][0]["components"][0]["options"]
+        self.assertEqual(options[0]["label"], "Black — 200 🪙 Coins")
+        self.assertEqual(options[0]["description"], "Matte black",
+                         "the description is user text and is never rewritten")
+        self.assertEqual(options[1]["label"], "White",
+                         "other choices are unchanged")
+
+    def test_price_in_label_never_truncates_the_label(self):
+        long_label = "B" * 100
+        design = self.option_design(
+            [{"placeholder": "Colours", "option_of_id": self.root}],
+            [{"product_id": self.options[0], "menu_index": 0, "label": long_label,
+              "price_in_label": True},
+             {"product_id": self.options[1], "menu_index": 0, "label": "White"},
+             {"product_id": self.options[2], "menu_index": 0, "label": "Teal"}])
+        resolved = publisher.preview_design(
+            {**design, "id": 0}, self._rows(),
+            {"coins": {"name": "Coins", "emoji": "🪙"}, "diamonds": {"name": "Diamonds", "emoji": "💎"}})
+        built = resolved["action"]["entries"][0]
+        self.assertEqual(built["label"], long_label,
+                         "the author's label is kept intact rather than cut")
+        self.assertNotIn("price_in_label", built,
+                         "the flag is dropped when the price could not be shown")
+        self.assertIn("price_label_overflow",
+                      {warning["code"] for warning in resolved["warnings"]},
+                      "the overflow is reported, never silent")
+
+    # ── M-2: unsupported embed surfaces are reported ─────────────────────
+    def test_custom_emoji_in_an_unsupported_embed_surface_is_reported(self):
+        design = self.option_design(
+            [{"placeholder": "Colours", "option_of_id": self.root}])
+        design["presentation"] = {
+            "mode": "frame", "content": "<:vip:123456789012345678> content",
+            "embeds": [{"title": "<:vip:123456789012345678> Title",
+                        "description": "<:vip:123456789012345678> Description",
+                        "author": {"name": "<:vip:123456789012345678> Author"},
+                        "footer": {"text": "<:vip:123456789012345678> Footer"}}],
+        }
+        resolved = publisher.preview_design(
+            {**design, "id": 0}, self._rows(),
+            {"coins": {"name": "Coins", "emoji": "🪙"}, "diamonds": {"name": "Diamonds", "emoji": "💎"}})
+        paths = {warning["path"] for warning in resolved["warnings"]
+                 if warning["code"] == "custom_emoji_not_rendered"}
+        self.assertEqual(paths, {"embeds.0.title", "embeds.0.author.name",
+                                 "embeds.0.footer.text"},
+                         "only the surfaces Discord renders literally are reported; "
+                         "content and description are left alone")
+
+    # ── M-4: warning acknowledgement is explicit and single-use ──────────
+    def test_warning_acknowledgement_is_explicit_and_stale_tokens_are_refused(self):
+        disabled = seed_product("Disabled", kind="item", price=100, enabled=0)
+        design = {
+            "presentation": {"mode": "frame", "content": "Buy", "embeds": []},
+            "products": [disabled],
+            "action": {"kind": "buttons", "entries": [{"product_id": disabled}]},
+        }
+        response = self.save(design, name="Warned")
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        design_id = response.get_json()["design"]["id"]
+
+        prepared = publication.prepare_design(GUILD, design_id)
+        self.assertEqual(prepared["blocking_errors"], [])
+        self.assertTrue(prepared["warnings"], "a disabled product is a warning")
+        token = prepared["warning_token"]
+        self.assertTrue(isinstance(token, str) and token)
+
+        self.assertFalse(publication.require_warning_ack(prepared, None),
+                         "no token means no acknowledgement")
+        self.assertFalse(publication.require_warning_ack(prepared, "stale"),
+                         "a stale or forged token is refused")
+        self.assertTrue(publication.require_warning_ack(prepared, token),
+                        "the exact current token acknowledges the current warnings")
+
+        # The token is bound to the design's fingerprint: any change produces a
+        # DIFFERENT token, so an old acknowledgement can never authorise a
+        # different payload, and a cleared warning needs no acknowledgement.
+        empty = {"warnings": [], "warning_token": ""}
+        self.assertTrue(publication.require_warning_ack(empty, token),
+                        "with no warnings there is nothing to acknowledge")
+        execute("UPDATE shop_items SET enabled=1 WHERE id=?", (disabled,))
+        fresh = publication.prepare_design(GUILD, design_id)
+        self.assertEqual(fresh["warnings"], [], "fixing the design clears the warning")
+        self.assertTrue(publication.require_warning_ack(fresh, None),
+                        "a repaired design publishes without any token")
+
+
+class WarningAckPublishFlowTests(unittest.TestCase):
+    """The HTTP contract the Publication UI depends on (M-4).
+
+    The UI used to receive `requires_warning_ack` with HTTP 200, treat it as a
+    success and silently do nothing. The repair makes that payload a tagged
+    error the UI must confirm explicitly; these tests lock the SERVER half:
+    a warning publishes only when the exact current token is echoed back, and a
+    stale token is refused rather than silently accepted.
+    """
+
+    def setUp(self):
+        asyncio.run(reset_database())
+        execute("INSERT INTO dashboard_users (guild_id,user_id,permission_level,enabled) "
+                "VALUES (?,?,'owner',1)", (GUILD, USER))
+        self.client = app.test_client()
+        with self.client.session_transaction() as session:
+            session.update(user={"id": USER, "username": "Ack", "avatar": None},
+                           guild_id=GUILD, expires_at=time.time() + 7200,
+                           csrf_token="ack-csrf")
+        self.product = seed_product("Disabled", kind="role", price=100, enabled=0)
+        design = {
+            "presentation": {"mode": "per_product", "content": "Buy",
+                             "embeds": [{"title": "{{product.name}}"}]},
+            "products": [self.product],
+            "action": {"kind": "buttons", "entries": [{"product_id": self.product}]},
+        }
+        response = self.client.post("/api/shop-publisher/designs",
+                                    json={"name": "Warned", "design": design},
+                                    headers={"X-CSRF-Token": "ack-csrf"})
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        self.design_id = response.get_json()["design"]["id"]
+
+    def publish(self, body):
+        """POST publish with Discord mocked: no message is really created."""
+        from unittest import mock
+        import dashboard.api.shop_publications as api
+
+        class FakeRest:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def validate_channel_and_permissions(self, *args, **kwargs):
+                return {"id": "123"}
+
+            def create_message(self, *args, **kwargs):
+                return 999999999999999999
+
+        with mock.patch.object(api, "DiscordREST", FakeRest):
+            response = self.client.post("/api/shop-publisher/publications/publish",
+                                        json=body, headers={"X-CSRF-Token": "ack-csrf"})
+        return response.status_code, response.get_json()
+
+    def test_publish_demands_and_accepts_the_current_warning_token(self):
+        channel = "123456789012345678"
+        status, body = self.publish({"design_id": self.design_id, "channel_id": channel})
+        self.assertEqual(status, 200)
+        self.assertTrue(body["requires_warning_ack"],
+                        "warnings are reported before anything is sent")
+        self.assertIn("product_disabled",
+                      {warning["code"] for warning in body["warnings"]})
+        self.assertNotIn("publication", body, "the first attempt sends nothing")
+        token = body["warning_token"]
+        self.assertTrue(token)
+
+        status, body = self.publish({"design_id": self.design_id,
+                                     "channel_id": channel, "warning_token": "stale"})
+        self.assertEqual(status, 200)
+        self.assertTrue(body["requires_warning_ack"],
+                        "a stale/forged token never bypasses the acknowledgement")
+
+        status, body = self.publish({"design_id": self.design_id,
+                                     "channel_id": channel, "warning_token": token})
+        self.assertEqual(status, 201, body)
+        self.assertEqual(body["publication"]["status"], "published",
+                         "the exact current token is the only thing that publishes")
+
+    def test_the_token_is_bound_to_the_design_it_acknowledged(self):
+        channel = "123456789012345678"
+        status, first = self.publish({"design_id": self.design_id, "channel_id": channel})
+        self.assertTrue(first["requires_warning_ack"])
+        token = first["warning_token"]
+        # Any change to the design invalidates the acknowledgement.
+        execute("UPDATE shop_items SET price=900 WHERE id=?", (self.product,))
+        status, body = self.publish({"design_id": self.design_id,
+                                     "channel_id": channel, "warning_token": token})
+        self.assertEqual(status, 200)
+        self.assertTrue(body["requires_warning_ack"],
+                        "an acknowledgement cannot authorise a changed payload")
+        self.assertNotEqual(body["warning_token"], token)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

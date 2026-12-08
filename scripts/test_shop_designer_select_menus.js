@@ -446,6 +446,50 @@ async function main() {
         saveCall.body.design.action.entries.length === 20,
         'the 10 + 10 split saves through the existing Design endpoint');
 
+    // ── Emoji and inline-price controls on a choice ──────────────────────
+    // Discord renders an option's icon ONLY from its separate `emoji`
+    // property, so the field must exist, be labelled, and be editable —
+    // and the optional price must be an explicit, per-choice opt-in that
+    // never rewrites the description.
+    const firstChoice = entryRow(COLORS[0].id);
+    const emojiField = firstChoice.querySelectorAll('input').find(input =>
+        input.getAttribute('data-action-field') === 'emoji');
+    assert(emojiField && emojiField.title && emojiField.title.indexOf('<:name:id>') !== -1,
+        'each choice has its own Emoji field that explains the custom-emoji token form');
+    emojiField.value = '<:vip:123456789012345678>';
+    root.querySelector('#sd-action-menus').dispatch('input', { target: emojiField });
+    await autoCheck();
+    const emojiCall = calls.filter(call => call.url === '/api/shop-publisher/preview').slice(-1)[0];
+    assert(emojiCall && emojiCall.body.action.entries.some(entry =>
+        entry.product_id === COLORS[0].id && entry.emoji === '<:vip:123456789012345678>'),
+        'the option emoji is sent on the choice, not appended to its label text');
+
+    const priceToggle = firstChoice.querySelectorAll('input').find(input =>
+        input.getAttribute('data-action-field') === 'price_in_label');
+    assert(priceToggle && priceToggle.type === 'checkbox' && priceToggle.checked === false,
+        'inline pricing is off by default so existing designs are unchanged');
+    const descriptionField = firstChoice.querySelectorAll('input').find(input =>
+        input.getAttribute('data-action-field') === 'description');
+    const descriptionBefore = descriptionField.value;
+    priceToggle.checked = true;
+    root.querySelector('#sd-action-menus').dispatch('input', { target: priceToggle });
+    await settle();
+    const pricedChoice = entryRow(COLORS[0].id);
+    const pricedDescription = pricedChoice.querySelectorAll('input').find(input =>
+        input.getAttribute('data-action-field') === 'description');
+    assert(pricedDescription.value === descriptionBefore,
+        'turning on inline pricing leaves the author-written description untouched');
+
+    root.querySelector('#sd-design-save').dispatch('click');
+    await settle();
+    saveCall = calls.filter(call => call.url === '/api/shop-publisher/designs' && call.method === 'POST').slice(-1)[0];
+    const savedFirst = saveCall && saveCall.body.design.action.entries.find(entry =>
+        entry.product_id === COLORS[0].id);
+    assert(savedFirst && savedFirst.price_in_label === true,
+        'the inline-price opt-in is saved as a real boolean');
+    assert(saveCall.body.design.action.entries.filter(entry => entry.price_in_label).length === 1,
+        'only the choice that was switched on carries the flag');
+
     pages['shop-designer'].destroy();
     console.log('\n' + pass + '/' + (pass + fail) + ' checks passed.');
     if (fail) process.exitCode = 1;

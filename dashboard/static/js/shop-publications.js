@@ -321,6 +321,20 @@
                 'Content-Type': 'application/json', 'X-CSRF-Token': csrf
             }, body: body ? JSON.stringify(body) : undefined}).then(function (r) {
                 return r.json().then(function (data) {
+                    // A warning acknowledgement is NOT an error and NOT a retry:
+                    // the server (dashboard/api/shop_publications.py) answers
+                    // HTTP 200 with requires_warning_ack:true plus a
+                    // single-use token bound to the design's exact fingerprint.
+                    // It is surfaced as a tagged Error so every caller — Publish
+                    // and the per-row Update — must go through confirmWarningAck()
+                    // explicitly. It can never resolve as a success, and it can
+                    // never be swallowed into a silent no-op again.
+                    if (r.ok && data && data.requires_warning_ack === true) {
+                        var ack = new Error(data.message || 'Review these warnings and confirm.');
+                        ack.status = r.status;
+                        ack.warningAck = data;
+                        throw ack;
+                    }
                     if (!r.ok && r.status !== 202) {
                         var text = data.error || 'Request failed';
                         // A blocked Update lists every validation problem; show them all, not just the first.
@@ -334,6 +348,22 @@
                     return data;
                 });
             });
+        }
+        // Explicit, user-consented acknowledgement of the server's CURRENT
+        // warnings. Nothing is auto-accepted: a declined confirmation leaves
+        // the design and any Discord message untouched, and the token is
+        // single-use (the server revalidates design + fingerprint on the
+        // resubmission and refuses a stale or tampered one).
+        function confirmWarningAck(error, verb) {
+            var ack = error && error.warningAck;
+            if (!ack) return false;
+            var lines = (ack.warnings || []).map(function (warning) {
+                return '• ' + (warning.message || warning.code || 'warning');
+            });
+            var text = 'This design has warnings you must accept before ' + verb + ':\n\n' +
+                (lines.length ? lines.join('\n') : '• (no detail provided)') +
+                '\n\nNothing has been sent yet. Continue with ' + verb + ' anyway?';
+            return ack.warning_token && window.confirm(text) ? ack.warning_token : false;
         }
         function render() {
             var designId = select.value;
@@ -420,14 +450,10 @@
                                 function run(token) {
                                     if (!isCurrentContext(designId, generation)) return Promise.resolve();
                                     return request(url, label === 'Update' ? 'POST' : 'DELETE', token ? {warning_token: token} : {}).then(function (result) {
+                                        // A completion that lands after the user
+                                        // selected another Design must not
+                                        // overwrite that Design's status.
                                         if (!isCurrentContext(designId, generation)) return;
-                                        if (result.requires_warning_ack) {
-                                            var warnings = (result.warnings || []).map(function (w) { return w.message || w.code; }).join('\n');
-                                            if (window.confirm('Review these current warnings and continue?\n\n' + warnings)) return run(result.warning_token);
-                                            status.textContent = 'Update cancelled; no change was sent.';
-                                            releaseRowActions();
-                                            return;
-                                        }
                                         status.textContent = result.error || (label === 'Unpublish' && result.channel_deleted
                                             ? 'The channel no longer exists; the Publication record was cleared.'
                                             : label === 'Unpublish' && result.already_missing
@@ -438,6 +464,20 @@
                                 }
                                 run(null).catch(function (e) {
                                     if (!isCurrentContext(designId, generation)) return;
+                                    var token = confirmWarningAck(e, label === 'Update' ? 'updating the message' : 'removing the publication');
+                                    if (token) {
+                                        status.textContent = 'Warnings acknowledged; ' + label.toLowerCase() + ' in progress…';
+                                        return run(token).catch(function (again) {
+                                            if (!isCurrentContext(designId, generation)) return;
+                                            status.textContent = again.message;
+                                            releaseRowActions();
+                                        });
+                                    }
+                                    if (e.warningAck) {
+                                        status.textContent = label + ' cancelled; no change was sent.';
+                                        releaseRowActions();
+                                        return;
+                                    }
                                     status.textContent = e.message;
                                     render();
                                 });
@@ -565,11 +605,6 @@
                         delete uncertainPublishContexts[contextKey];
                     }
                     if (!isCurrentContext(designId, requestGeneration)) return;
-                    if (result.requires_warning_ack) {
-                        var warnings = (result.warnings || []).map(function (w) { return w.message || w.code; }).join('\n');
-                        if (window.confirm('Review these current warnings and publish anyway?\n\n' + warnings)) return publish(result.warning_token);
-                        status.textContent = 'Publish cancelled; no message was sent.'; return;
-                    }
                     if (result.uncertain) {
                         status.textContent = 'UNCERTAIN — Publication remains pending. Do not retry unless you deliberately accept possible duplication.';
                     } else if (result.publication && result.publication.status === 'published') {
@@ -581,6 +616,18 @@
                 });
             }
             publish(null).catch(function (e) {
+                // Warnings first: nothing has been sent, so this is not an
+                // uncertain outcome — it becomes a publish only if the user
+                // explicitly accepts the exact warnings the server just listed.
+                if (e.warningAck && isCurrentContext(designId, requestGeneration)) {
+                    var ackToken = confirmWarningAck(e, 'publishing');
+                    if (!ackToken) {
+                        status.textContent = 'Publish cancelled; no message was sent.';
+                        return;
+                    }
+                    status.textContent = 'Warnings acknowledged; publishing…';
+                    return publish(ackToken);
+                }
                 // A browser-level failure may occur after the server sent; keep
                 // that uncertainty with the initiating Design/channel only.
                 if (!e.status) uncertainPublishContexts[contextKey] = true;
