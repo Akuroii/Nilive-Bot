@@ -663,6 +663,17 @@ window.NERO = window.NERO || {};
             function renderSavedDesigns() {
                 if (!designSelect) return;
                 var selected = designSelect.value;
+                // The selection the DOM actually showed before this rebuild.
+                // The remembered preselect below can promote `selected` while
+                // the select is still empty (first load, or a list reload that
+                // cleared it), and setDesignSelection must announce THAT
+                // transition as a real change: comparing against the promoted
+                // id would mask it, so dependents (the Publication panel) would
+                // never learn a Design is selected and its Publish gate would
+                // stay closed with "Waiting for this design's publication
+                // list to load." forever. A rebuild that keeps the same Design
+                // still compares equal and reloads nothing.
+                var previousSelection = selected;
                 if (!selected) {
                     var remembered = lastDesignId();
                     if (remembered && (savedDesigns || []).some(function (record) {
@@ -682,7 +693,7 @@ window.NERO = window.NERO || {};
                     designSelect.appendChild(option);
                 });
                 var found = savedDesigns.some(function (record) { return String(record.id) === selected; });
-                setDesignSelection(found ? selected : '', selected);
+                setDesignSelection(found ? selected : '', previousSelection);
                 if (found && selected && !designListLoadAnnounced) {
                     // Say what was preselected, so the selection is never a
                     // mystery and nobody assumes it is already open.
