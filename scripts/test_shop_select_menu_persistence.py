@@ -736,5 +736,85 @@ class EmbedLeafTraversalTests(unittest.TestCase):
                          "the substituted text is not resolved a second time")
 
 
+class InlinePriceNeverDoublesTests(unittest.TestCase):
+    """Enabling inline pricing must never make a label show the price twice.
+
+    The default option_select label is "{{product.name}} — {{product.price}}
+    {{product.currency}}" — it already carries the price. A choice left blank
+    therefore had the price appended to a label that was itself the price
+    template, producing "Red — 200 Coins — 200 🪙 Coins", and a free row
+    produced "Blue — 0 Coins — 𝐅𝐫𝐞𝐞". Neither warned, so the author had no
+    signal. This locks the single-price rule for both the paid and free
+    templates, and proves the legacy (toggle off) output is untouched.
+    """
+
+    CURRENCY = {"coins": {"key": "coins", "name": "Coins", "emoji": "🪙"},
+                "diamonds": {"key": "diamonds", "name": "Diamonds", "emoji": "💎"}}
+
+    PAID = {"id": 7, "name": "Red", "price": 200, "price_diamonds": None,
+            "stock": 5, "role_id": None, "description": "", "emoji": "",
+            "category_id": None, "enabled": 1, "current_stock": None,
+            "max_stock": None, "option_of_id": None}
+    FREE = {"id": 8, "name": "Blue", "price": None, "price_diamonds": None,
+            "stock": None, "role_id": None, "description": "", "emoji": "",
+            "category_id": None, "enabled": 1, "current_stock": None,
+            "max_stock": None, "option_of_id": None}
+
+    def build(self, entry, row):
+        warnings = []
+        action = publisher.build_purchase_action(
+            {"kind": "option_select", "entries": [entry]},
+            {row["id"]: row}, self.CURRENCY, 0, None, warnings)
+        return action["entries"][0], warnings
+
+    def assert_single_price(self, built, price_text):
+        self.assertEqual(
+            built["label"].count(price_text), 1,
+            f"the price appears more than once in {built['label']!r}")
+
+    def test_blank_paid_label_shows_the_price_once(self):
+        built, warnings = self.build({"product_id": 7, "price_in_label": True},
+                                     self.PAID)
+        self.assertEqual(built["label"], "Red — 200 Coins")
+        self.assert_single_price(built, "200 Coins")
+        self.assertEqual(warnings, [], "the ordinary case must not warn")
+
+    def test_blank_free_label_shows_Free_once_and_no_zero_price(self):
+        built, warnings = self.build({"product_id": 8, "price_in_label": True},
+                                     self.FREE)
+        self.assertEqual(built["label"], "Blue — 0 Coins",
+                         "the price-bearing default is kept exactly as-is")
+        self.assertNotIn(
+            publisher.FREE_LABEL, built["label"][len("Blue — 0 Coins"):],
+            "a free blank choice must not gain a second Free marker")
+        self.assertEqual(warnings, [])
+
+    def test_authored_label_still_gets_exactly_one_price(self):
+        built, warnings = self.build(
+            {"product_id": 7, "label": "Red", "price_in_label": True}, self.PAID)
+        self.assertEqual(built["label"], "Red — 200 🪙 Coins")
+        self.assert_single_price(built, "200 🪙 Coins")
+        self.assertEqual(warnings, [])
+
+    def test_author_who_wrote_the_price_token_gets_no_second_copy(self):
+        built, warnings = self.build(
+            {"product_id": 7, "label": "Red {{product.price_display}}",
+             "price_in_label": True}, self.PAID)
+        self.assertEqual(built["label"], "Red 200 🪙 Coins")
+        self.assert_single_price(built, "200 🪙 Coins")
+        self.assertEqual(warnings, [])
+
+    def test_toggle_off_keeps_the_legacy_blank_label(self):
+        built, warnings = self.build({"product_id": 7}, self.PAID)
+        self.assertEqual(built["label"], "Red — 200 Coins")
+        self.assertNotIn("price_in_label", built)
+        self.assertEqual(warnings, [])
+
+    def test_toggle_off_free_label_is_unchanged(self):
+        built, _warnings = self.build({"product_id": 8}, self.FREE)
+        self.assertEqual(built["label"], "Blue — 0 Coins")
+        self.assertNotIn("price_in_label", built)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

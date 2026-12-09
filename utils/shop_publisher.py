@@ -665,17 +665,35 @@ PRICE_LABEL_SEPARATOR = " — "
 
 
 def _select_label_price(entry_label: str, values: dict, free: bool,
-                        warning_sink: list, index: int) -> tuple[str, bool]:
+                        warning_sink: list, index: int,
+                        label_was_defaulted: bool = False) -> tuple[str, bool]:
     """Append the authoritative price line to a Select option label.
 
     Returns (label, price_was_shown). The price is only ever APPENDED to the
     text the author wrote — nothing is truncated and no character is replaced,
     so a label that would break Discord's limit keeps the author's text and
     reports the problem instead.
+
+    Two guards keep the price from appearing twice, because the default
+    option_select label already renders "{{product.name}} — {{product.price}}
+    {{product.currency}}":
+
+    * label_was_defaulted — the author left the label blank, so the label above
+      is that price-bearing default. Appending again produced "Red — 200 Coins
+      — 200 🪙 Coins" (and "Blue — 0 Coins — 𝐅𝐫𝐞𝐞" for a free row).
+    * the resolved label text already carries this row's price display — covers
+      an author who typed the price token into their own label by hand.
+
+    Neither case is an error, so neither warns: the choice simply already shows
+    the price the toggle asks for, which is what the author asked to see.
     """
     price_text = values.get("product.price_display") or (FREE_LABEL if free else "")
     if not price_text:
         return entry_label, False
+    if label_was_defaulted or price_text in entry_label:
+        # The label already shows this price; report it as shown so the
+        # descriptor keeps agreeing with the label the member will see.
+        return entry_label, True
     candidate = f"{entry_label}{PRICE_LABEL_SEPARATOR}{price_text}" if entry_label \
         else price_text
     if len(candidate) > SELECT_OPTION_LABEL_MAX:
@@ -823,6 +841,13 @@ def build_purchase_action(action_cfg: dict, rows_by_id: dict, currency: dict,
         has_label = bool(raw_label)
         # Inline pricing is computed once below; buttons never show it.
         built_price_in_label = False
+        # True when the author left the label blank and we substituted a
+        # DEFAULT_ENTRY_LABELS template. Those templates already contain the
+        # product's price token (option_select ships "name — price currency"),
+        # so inline pricing must not append a second copy. Tracked here because
+        # only this point knows the difference between an authored label and a
+        # synthesized one.
+        label_was_defaulted = False
         label_tpl = str(raw_label) if has_label else ""
         raw_emoji = str(entry.get("emoji") or "")
         raw_emoji, invalid_field_emoji = _button_emoji_field(raw_emoji)
@@ -856,8 +881,10 @@ def build_purchase_action(action_cfg: dict, rows_by_id: dict, currency: dict,
             # emoji-only button; do not synthesize the normal Buy label.
             if not has_label or (not label_tpl and not raw_emoji):
                 label_tpl = FREE_LABEL if free else DEFAULT_ENTRY_LABELS[kind]
+                label_was_defaulted = True
         elif not label_tpl:
             label_tpl = DEFAULT_ENTRY_LABELS[kind]
+            label_was_defaulted = True
 
         desc_tpl = entry.get("description") or ""
         if not desc_tpl and free and kind != "buttons":
@@ -882,7 +909,8 @@ def build_purchase_action(action_cfg: dict, rows_by_id: dict, currency: dict,
             # byte-identical to what it was before this feature existed.
             if entry.get("price_in_label") is True:
                 label, built_price_in_label = _select_label_price(
-                    label, values, free, warning_sink, i)
+                    label, values, free, warning_sink, i,
+                    label_was_defaulted=label_was_defaulted)
 
         if used is not None:
             _detect_raw_product_emoji(
