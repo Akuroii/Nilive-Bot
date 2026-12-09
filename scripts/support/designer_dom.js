@@ -202,6 +202,16 @@ function setField(root, productId, name, value) {
     return true;
 }
 
+/** Toggle a choice's checkbox (for example inline pricing), routed to the
+ *  list that owns the row so the delegated handler sees the right entry. */
+function setChoiceChecked(root, productId, name, checked) {
+    const input = field(root, productId, name);
+    if (!input) return false;
+    input.checked = checked === true;
+    listenerContainer(root, input).dispatch('input', { target: input });
+    return true;
+}
+
 /** Press one of a choice row's own controls (up / down / remove). */
 function pressOperation(root, productId, operation) {
     const row = choiceRow(root, productId);
@@ -223,5 +233,5 @@ module.exports = {
     pressOperation, entryIds,
     menuList, menuItem, menuChoices, choiceRow, choiceControls, menuPicker,
     addChoice, addAllChoices, menuPickerValues, menuCount, menuNumbering,
-    allChoices, buttonRow,
+    allChoices, buttonRow, setChoiceChecked, setField,
 };

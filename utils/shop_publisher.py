@@ -384,20 +384,29 @@ def product_token_values(product: dict, currency: dict) -> dict:
 # never wander into an unknown key and quietly start interpreting editor data.
 
 def _embed_text_leaves(embed: dict, prefix: str, visit) -> None:
+    """Visit EVERY string leaf of one embed exactly once.
+
+    Single-visit is a correctness requirement, not an optimisation: both
+    callers act per visit. resolve_message() substitutes tokens into the leaf
+    it is handed, so visiting a leaf twice would resolve its own output a second
+    time (and record the token twice); flag_plain_surface_custom_emoji() would
+    report the same surface twice. Each leaf therefore appears in exactly one
+    traversal below — the grouped pass owns image.url / thumbnail.url, and the
+    separate image/thumbnail loop that used to repeat them is gone.
+    """
     for key in ("title", "description", "url", "timestamp"):
         if isinstance(embed.get(key), str):
             visit(embed, key, f"{prefix}.{key}")
     for group, keys in (("author", ("name", "url", "icon_url")),
-                        ("footer", ("text", "icon_url"))):
+                        ("footer", ("text", "icon_url")),
+                        ("provider", ("name",)),
+                        ("image", ("url",)),
+                        ("thumbnail", ("url",))):
         node = embed.get(group)
         if isinstance(node, dict):
             for key in keys:
                 if isinstance(node.get(key), str):
                     visit(node, key, f"{prefix}.{group}.{key}")
-    for key in ("image", "thumbnail"):
-        node = embed.get(key)
-        if isinstance(node, dict) and isinstance(node.get("url"), str):
-            visit(node, "url", f"{prefix}.{key}.url")
     fields = embed.get("fields")
     if isinstance(fields, list):
         for i, field in enumerate(fields):
@@ -418,6 +427,84 @@ def _product_emoji_surface_supported(path: str) -> bool:
         or (len(parts) == 5 and parts[0] == "embeds" and parts[1].isdigit()
             and parts[2] == "fields" and parts[3].isdigit() and parts[4] == "value")
     )
+
+
+# Discord renders custom-emoji markup (`<:name:id>`) in MESSAGE CONTENT, embed
+# DESCRIPTIONS and embed FIELD VALUES. It does not render it in an embed TITLE,
+# AUTHOR name, or FOOTER text — those surfaces show the markup literally. This
+# is a documented Discord restriction, not a library limitation, so the only
+# honest behaviour is to warn instead of publishing text the author reasonably
+# expects to become an image.
+_CUSTOM_EMOJI_MARKUP_RE = re.compile(r"<a?:[A-Za-z0-9_]{2,32}:[0-9]+>")
+_CUSTOM_EMOJI_PLAIN_SURFACES = {
+    "title": "an embed title",
+    "author.name": "an embed author name",
+    "footer.text": "an embed footer",
+    "provider.name": "an embed provider name",
+    # URLs never render an emoji; markup there is a paste mistake, and it would
+    # silently produce a broken link.
+    "author.url": "an embed author URL",
+    "author.icon_url": "an embed author icon URL",
+    "footer.icon_url": "an embed footer icon URL",
+    "image.url": "an embed image URL",
+    "thumbnail.url": "an embed thumbnail URL",
+}
+
+
+def _plain_surface_from_path(path: str):
+    """Map an embed leaf path to the custom-emoji-unfriendly surface it is on.
+
+    Returns (surface_key, human_name), or (None, None) when the surface CAN
+    render custom emoji (message content, an embed description, a field value).
+    Paths look like ``embeds.0.title``, ``embeds.0.author.name``,
+    ``embeds.0.footer.text`` or ``embeds.0.fields.2.name``, so the decision is
+    made on the segments AFTER ``embeds.<index>``.
+    """
+    parts = path.split(".")
+    if len(parts) < 3 or parts[0] != "embeds" or not parts[1].isdigit():
+        return None, None
+    tail = ".".join(parts[2:])
+    if tail in _CUSTOM_EMOJI_PLAIN_SURFACES:
+        return tail, _CUSTOM_EMOJI_PLAIN_SURFACES[tail]
+    if tail.startswith("fields.") and tail.endswith(".name"):
+        return "fields.name", "an embed field name"
+    return None, None
+
+
+def flag_plain_surface_custom_emoji(embeds, warning_sink: list) -> None:
+    """Report custom-emoji markup on surfaces Discord renders literally.
+
+    Purely additive reporting: the text is left exactly as authored (it is the
+    user's content), but the design can no longer claim it is publish-clean, so
+    the publish gate can ask for an explicit acknowledgement or refuse.
+    """
+    if not isinstance(embeds, list):
+        return
+    for index, embed in enumerate(embeds):
+        if not isinstance(embed, dict):
+            continue
+
+        def visit(node, key, path):
+            value = node.get(key)
+            if not isinstance(value, str):
+                return
+            if "<:" not in value and "<a:" not in value:
+                return
+            surface_key, human = _plain_surface_from_path(path)
+            if surface_key is None:
+                return
+            for match in _CUSTOM_EMOJI_MARKUP_RE.finditer(value):
+                warning_sink.append({
+                    "code": "custom_emoji_not_rendered",
+                    "path": path,
+                    "message": (
+                        f"{match.group(0)} at {path} will be shown as literal text: "
+                        f"Discord does not render custom emoji in {human}. Use message "
+                        "content, an embed description or a field value instead, or "
+                        "remove the markup."),
+                })
+
+        _embed_text_leaves(embed, f"embeds.{index}", visit)
 
 
 def resolve_string(text: str, path: str, values: dict, used: list) -> str:
@@ -568,6 +655,107 @@ def _button_emoji_field(raw: str) -> tuple[str, str]:
     return "", raw
 
 
+# Optional inline pricing for Select options. When `price_in_label` is true the
+# resolved price line is appended to the option LABEL ("Black — 200 🪙 Coins")
+# so a member sees cost without opening the choice. The price itself always
+# comes from product_token_values()/display_price() — the same authority the
+# {{product.price_display}} token uses — so a label can never disagree with the
+# price the purchase gate charges.
+PRICE_LABEL_SEPARATOR = " — "
+
+
+def _select_label_price(entry_label: str, values: dict, free: bool,
+                        warning_sink: list, index: int,
+                        label_was_defaulted: bool = False) -> tuple[str, bool]:
+    """Append the authoritative price line to a Select option label.
+
+    Returns (label, price_was_shown). The price is only ever APPENDED to the
+    text the author wrote — nothing is truncated and no character is replaced,
+    so a label that would break Discord's limit keeps the author's text and
+    reports the problem instead.
+
+    Two guards keep the price from appearing twice, because the default
+    option_select label already renders "{{product.name}} — {{product.price}}
+    {{product.currency}}":
+
+    * label_was_defaulted — the author left the label blank, so the label above
+      is that price-bearing default. Appending again produced "Red — 200 Coins
+      — 200 🪙 Coins" (and "Blue — 0 Coins — 𝐅𝐫𝐞𝐞" for a free row).
+    * the resolved label text already carries this row's price display — covers
+      an author who typed the price token into their own label by hand.
+
+    Neither case is an error, so neither warns: the choice simply already shows
+    the price the toggle asks for, which is what the author asked to see.
+    """
+    price_text = values.get("product.price_display") or (FREE_LABEL if free else "")
+    if not price_text:
+        return entry_label, False
+    if label_was_defaulted or price_text in entry_label:
+        # The label already shows this price; report it as shown so the
+        # descriptor keeps agreeing with the label the member will see.
+        return entry_label, True
+    candidate = f"{entry_label}{PRICE_LABEL_SEPARATOR}{price_text}" if entry_label \
+        else price_text
+    if len(candidate) > SELECT_OPTION_LABEL_MAX:
+        warning_sink.append({
+            "code": "price_label_overflow",
+            "path": f"action.entries.{index}.label",
+            "message": (f"Showing the price in the label would make it "
+                        f"{len(candidate)} characters; Discord's limit is "
+                        f"{SELECT_OPTION_LABEL_MAX}. The label was left unchanged — "
+                        "shorten it, or turn off “Show price in label”."),
+        })
+        return entry_label, False
+    return candidate, True
+
+
+def _select_label_emoji(entry_label: str, entry_emoji: str,
+                        warning_sink: list, index: int) -> tuple[str, str, str]:
+    """Decide the (label, emoji) pair for ONE Select option.
+
+    Discord String Select options carry `label`, `description` and `emoji` as
+    separate properties: custom-emoji markup left inside `label` is rendered as
+    literal text, never as an image. Buttons have the same problem and it is
+    already solved by `_button_label_emoji()` — moving the token into the
+    component `emoji` field — so Select options reuse that exact parser here
+    instead of shipping literal markup to Discord.
+
+    Precedence mirrors the Button rule: the dedicated Emoji field wins, then a
+    token written in the label. Whichever loses is reported, never silently
+    dropped.
+
+    `entry_label` is the already token-resolved label; `entry_emoji` is the
+    already-normalized Emoji field (a validated Unicode emoji, a validated
+    custom token, or "").
+    """
+    field_emoji = str(entry_emoji or "")
+    parsed_label, label_emoji, label_issues = _button_label_emoji(
+        str(entry_label or ""))
+
+    emoji = field_emoji
+    label = parsed_label
+    for issue in label_issues:
+        warning_sink.append({
+            "code": "invalid_select_emoji",
+            "path": f"action.entries.{index}.label",
+            "message": f"{issue['message']} ({issue['token']}).",
+        })
+
+    if label_emoji:
+        if field_emoji:
+            warning_sink.append({
+                "code": "invalid_select_emoji",
+                "path": f"action.entries.{index}.emoji",
+                "message": ("The Select option label and Emoji field both specify "
+                            "an emoji. The Emoji field was kept and the markup was "
+                            "removed from the label."),
+            })
+            emoji = field_emoji
+        else:
+            emoji = label_emoji
+    return label, emoji
+
+
 def root_of(row: dict) -> int:
     """The root product id of a row: its parent when it is a purchase-option
     row (option_of_id set), else its own id. The field is synthetic until the
@@ -651,6 +839,15 @@ def build_purchase_action(action_cfg: dict, rows_by_id: dict, currency: dict,
 
         raw_label = entry.get("label") or ""
         has_label = bool(raw_label)
+        # Inline pricing is computed once below; buttons never show it.
+        built_price_in_label = False
+        # True when the author left the label blank and we substituted a
+        # DEFAULT_ENTRY_LABELS template. Those templates already contain the
+        # product's price token (option_select ships "name — price currency"),
+        # so inline pricing must not append a second copy. Tracked here because
+        # only this point knows the difference between an authored label and a
+        # synthesized one.
+        label_was_defaulted = False
         label_tpl = str(raw_label) if has_label else ""
         raw_emoji = str(entry.get("emoji") or "")
         raw_emoji, invalid_field_emoji = _button_emoji_field(raw_emoji)
@@ -684,8 +881,10 @@ def build_purchase_action(action_cfg: dict, rows_by_id: dict, currency: dict,
             # emoji-only button; do not synthesize the normal Buy label.
             if not has_label or (not label_tpl and not raw_emoji):
                 label_tpl = FREE_LABEL if free else DEFAULT_ENTRY_LABELS[kind]
+                label_was_defaulted = True
         elif not label_tpl:
             label_tpl = DEFAULT_ENTRY_LABELS[kind]
+            label_was_defaulted = True
 
         desc_tpl = entry.get("description") or ""
         if not desc_tpl and free and kind != "buttons":
@@ -696,6 +895,23 @@ def build_purchase_action(action_cfg: dict, rows_by_id: dict, currency: dict,
         description = resolve_string(
             desc_tpl, f"action.entries.{i}.description", values,
             used if used is not None else [])
+        if kind != "buttons":
+            # Select options carry the same `emoji` property a Button does, and
+            # Discord renders custom-emoji markup left in `label` as literal
+            # text. Move a token written in the label into the emoji property so
+            # the two component types behave the same. Description stays
+            # user-authored text: it has no emoji property of its own.
+            label, raw_emoji = _select_label_emoji(
+                label, raw_emoji, warning_sink, i)
+            if not label and not raw_emoji:
+                label = FREE_LABEL if free else DEFAULT_ENTRY_LABELS[kind]
+            # Inline pricing is its own opt-in setting; when off, the label is
+            # byte-identical to what it was before this feature existed.
+            if entry.get("price_in_label") is True:
+                label, built_price_in_label = _select_label_price(
+                    label, values, free, warning_sink, i,
+                    label_was_defaulted=label_was_defaulted)
+
         if used is not None:
             _detect_raw_product_emoji(
                 str(entry.get("emoji") or ""), f"action.entries.{i}.emoji", used)
@@ -709,6 +925,10 @@ def build_purchase_action(action_cfg: dict, rows_by_id: dict, currency: dict,
             "style": str(entry.get("style") or ("green" if kind == "buttons" else "")),
             "free": free,
         }
+        if built_price_in_label:
+            # Only present when the choice actually asked for inline pricing, so
+            # the descriptor of an existing design stays byte-identical.
+            built["price_in_label"] = True
         if multi_menu:
             raw_menu_index = entry.get("menu_index")
             menu_index = (raw_menu_index if type(raw_menu_index) is int
@@ -759,7 +979,10 @@ def validate_action_entries(action_cfg: dict, rows_by_id: dict,
       action_menu_entry_count, invalid_menu_index, invalid_product_ref,
       unknown_product, duplicate_entry, option_outside_roster,
       entry_not_in_roster, option_in_product_select, orphan_option,
-      option_chain, option_select_multi_family, invalid_action_confirmation.
+      option_chain, option_select_multi_family, invalid_action_confirmation,
+      invalid_menu_option_source, menu_option_source_not_root,
+      menu_option_source_not_in_roster, menu_option_source_unknown,
+      menu_option_source_mismatch (a Select Menu's recorded choice source).
 
     roster_ids (the Design's products[]) enforces the locked roster rule: an
     entry's ROOT product must be in the roster. Pass None to skip that rule.
@@ -790,6 +1013,8 @@ def validate_action_entries(action_cfg: dict, rows_by_id: dict,
 
     menus_present = "menus" in cfg
     menus = cfg.get("menus")
+    # Select Menu choice sources, validated once the entries are known.
+    pending_sources = []
     entries = cfg.get("entries")
     if not isinstance(entries, list):
         entries = []
@@ -867,6 +1092,12 @@ def validate_action_entries(action_cfg: dict, rows_by_id: dict,
                                  "path": path + ".placeholder",
                                  "message": (f"A Select Menu placeholder must be at most "
                                              f"{SELECT_PLACEHOLDER_MAX} characters.")})
+            # The choice SOURCE is validated after the entries are known (a
+            # menu's family is proven by its entries), so collect it here.
+            pending_sources.append((menu_index, path,
+                                    ((placeholder[:60] + "…")
+                                     if len(placeholder) > 60 else placeholder) or "unnamed",
+                                    "option_of_id" in menu, menu.get("option_of_id")))
             count = menu_counts[menu_index]
             count_message = (f"Select Menu {menu_index + 1} must have "
                              f"{SELECT_OPTIONS_MIN}–{SELECT_OPTIONS_MAX} "
@@ -945,14 +1176,105 @@ def validate_action_entries(action_cfg: dict, rows_by_id: dict,
 
     if kind == "option_select" and family_roots:
         first = family_roots[0]
+        distinct = []
+        for root in family_roots:
+            if root not in distinct:
+                distinct.append(root)
         for i, root in enumerate(family_roots):
             if root != first:
                 problems.append({
                     "code": "option_select_multi_family",
                     "path": f"action.entries.{i}",
-                    "message": (f"option_select entries must all belong to ONE product "
-                                f"family (root {first}); entry {i} resolves to root {root}."),
+                    "message": (f"Choices from different products cannot share one Select "
+                                f"action: every choice must be an option of the SAME "
+                                f"product. Entry {i} is an option of product {root}, while "
+                                f"earlier choices belong to product {first}"
+                                + (f" ({len(distinct)} products are mixed here)"
+                                   if len(distinct) > 2 else "")
+                                + ". Move it to its own Select action, or keep one "
+                                  "product per Select Menu."),
                 })
+
+    # ── Select Menu choice sources (`option_of_id`) ────────────────────────
+    # A menu's source is the ROOT product whose options it offers. It must be
+    # a live root product, and — because a single Select action may only offer
+    # one product family — it must be the family the menu's OWN entries resolve
+    # to. Checking against the entries (not just products[]) means a stale or
+    # hand-edited source is reported instead of silently changing which
+    # products the menu offers. The supported multi-menu shape is therefore N
+    # menus over ONE family, which is what the designer produces.
+    entry_family = {}
+    for i, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            continue
+        product_id = entry.get("product_id")
+        if isinstance(product_id, bool) or not isinstance(product_id, int):
+            continue
+        row = rows_by_id.get(product_id)
+        if row is None:
+            continue
+        entry_family[i] = root_of(row)
+
+    for menu_index, path, note, has_source, source in pending_sources:
+        if not has_source:
+            # A menu with no recorded source is REPAIRABLE, not lost: every
+            # option_select choice in the action resolves to the same family
+            # (enforced by option_select_multi_family above), so the source is
+            # implied by the choices. Designs saved before this field was
+            # persisted are exactly this case, and their published message is
+            # unchanged because option_of_id never reaches Discord — it only
+            # tells the Designer which product's options to list. So this is
+            # not a publication blocker; the Designer re-derives it on restore
+            # and writes it back on the next save.
+            continue
+        if isinstance(source, bool) or not isinstance(source, int):
+            problems.append({
+                "code": "invalid_menu_option_source", "path": path + ".option_of_id",
+                "message": (f"Select Menu {menu_index + 1} (“{note}”) has an invalid option "
+                            "source: option_of_id must be a product id (an integer)."),
+            })
+            continue
+        source_row = rows_by_id.get(source)
+        # A row that is not a ROOT product is categorically unfit as a source,
+        # whatever products[] says — report that first so the message names the
+        # real mistake instead of a roster symptom.
+        if source_row is not None and is_option_row(source_row):
+            problems.append({
+                "code": "menu_option_source_not_root", "path": path + ".option_of_id",
+                "message": (f"Select Menu {menu_index + 1} (“{note}”) offers the options of "
+                            f"product {source}, which is itself an option of product "
+                            f"{root_of(source_row)}. Only a root product can be an option "
+                            "source."),
+            })
+            continue
+        if roster_ids is not None and source not in roster_ids:
+            problems.append({
+                "code": "menu_option_source_not_in_roster", "path": path + ".option_of_id",
+                "message": (f"Select Menu {menu_index + 1} (“{note}”) offers the options of "
+                            f"product {source}, which is not in this design’s products[]. "
+                            "Add that product to the design first."),
+            })
+            continue
+        if source_row is None:
+            problems.append({
+                "code": "menu_option_source_unknown", "path": path + ".option_of_id",
+                "message": (f"Select Menu {menu_index + 1} (“{note}”) offers the options of "
+                            f"product {source}, which no longer exists in this server."),
+            })
+            continue
+        mine = [family for index, family in entry_family.items()
+                if isinstance(entries[index], dict)
+                and entries[index].get("menu_index") == menu_index]
+        mismatched = sorted({family for family in mine if family != source})
+        if mismatched:
+            problems.append({
+                "code": "menu_option_source_mismatch", "path": path + ".option_of_id",
+                "message": (f"Select Menu {menu_index + 1} (“{note}”) says it offers the "
+                            f"options of product {source}, but its choices belong to "
+                            f"product {mismatched[0]}. Point the menu at the product its "
+                            "choices come from (a Select action may only offer one product "
+                            "family)."),
+            })
     return problems
 
 
@@ -1146,6 +1468,13 @@ def collect_warnings(state_rows: list, used: list, resolved_doc: dict,
     warnings.extend(limits)
     if action:
         warnings.extend(_action_limit_warnings(action))
+
+    # Custom-emoji markup on a surface Discord renders literally (embed title,
+    # author, footer, field name). Reported AFTER the deterministic limit order
+    # above so existing warning order is unchanged for every other design.
+    plain_surface_sink = []
+    flag_plain_surface_custom_emoji(embeds, plain_surface_sink)
+    warnings.extend(plain_surface_sink)
 
     _ok, errors = validate_message(resolved_doc, [])
     for error in errors:

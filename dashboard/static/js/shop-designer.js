@@ -255,6 +255,9 @@ window.NERO = window.NERO || {};
                     if (hasMenuLayout && Object.prototype.hasOwnProperty.call(entry, 'menu_index')) {
                         saved.menu_index = cloneJson(entry.menu_index);
                     }
+                    // Inline pricing is opt-in and saved as a real boolean, so
+                    // a choice that never enabled it keeps its previous shape.
+                    if (entry.price_in_label === true) saved.price_in_label = true;
                     return saved;
                 });
                 var savedAction = { kind: action.kind || 'buttons', entries: entries };
@@ -782,6 +785,9 @@ window.NERO = window.NERO || {};
 
             function invalidatePreview(message) {
                 actionValidationSequence += 1;
+                // The resolved labels belong to the preview being cleared; a
+                // stale one must never be shown against an edited choice.
+                lastResolvedLabels = null;
                 clearPreviewOutput();
                 setDesignCheck('checking');
                 if (previewStatus) previewStatus.textContent = message || 'Draft changed — rechecking the design automatically.';
@@ -1421,6 +1427,11 @@ window.NERO = window.NERO || {};
                 return config;
             }
             var lastMenuOptionSource = null;
+            // Server-resolved option labels from the most recent successful
+            // Preview, keyed by "<product_id>:<entry index>". The Designer only
+            // ever DISPLAYS these; currency names/emoji and the 100-character
+            // limit are decided once, by the resolver that publication reuses.
+            var lastResolvedLabels = null;
             var menuOptionSource = null;
             var menuOptionSourceSequence = 0;
             var menuSourceStatus = '';
@@ -1498,6 +1509,29 @@ window.NERO = window.NERO || {};
                     }
                 }
                 return productById(id);
+            }
+            // The inline-price preview NEVER formats currency itself.
+            //
+            // A guild can rename its currencies and pick its own emoji
+            // (utils/currency.get_currency_config()), and the catalog payload
+            // deliberately carries no currency at all, so any local formatter
+            // would be a second, drift-prone implementation — hardcoding
+            // "Coins"/"🪙" was exactly that bug. Instead we read the label the
+            // SERVER already resolved for this very choice via preview_design(),
+            // which is the same resolver publication uses, so the line the author
+            // reads is byte-for-byte the line members will see.
+            function resolvedPreviewLabel(entry, index) {
+                var map = lastResolvedLabels;
+                if (!map) return null;
+                var key = String(entry.product_id) + ':' + String(index);
+                return Object.prototype.hasOwnProperty.call(map, key) ? map[key] : null;
+            }
+            function labelPricePreview(entry, index) {
+                var resolved = resolvedPreviewLabel(entry, index);
+                if (resolved === null) {
+                    return 'The label is resolved by the server preview, so it always uses this server’s own currency names and emoji. Run Design Check to see the exact text.';
+                }
+                return 'Shown as “' + resolved + '” (description unchanged).';
             }
             function menuEntries(menuIndex) {
                 return (draft.action.entries || []).map(function (entry, index) {
@@ -1624,7 +1658,13 @@ window.NERO = window.NERO || {};
                 if (actionMenuHint) actionMenuHint.textContent =
                     'Every Select Menu has its own choice list, its own numbering and its own Add choice action. ' +
                     'Discord allows ' + selectOptionsMinimum() + '–' + maxOptions + ' choices per menu and up to ' +
-                    maxMenus + ' menus per message.';
+                    maxMenus + ' menus per message.' +
+                    (isOptionSelect()
+                        ? ' A Select Menu of product options can only offer ONE product family, so every menu here ' +
+                          'offers the options of the product chosen under “Options of”. Adding a menu adds another ' +
+                          'menu for that same product’s options (for example a second row for a long option list); ' +
+                          'options from a different product family cannot be mixed into one Select action.'
+                        : '');
 
                 menus.forEach(function (menu, index) {
                     actionMenuSettingsList.appendChild(renderMenuGroup(menu, index, counts, maxOptions, menus, maxMenus));
@@ -1645,6 +1685,15 @@ window.NERO = window.NERO || {};
                         'Choices: ' + (menuName ? (menuName.name || ('#' + source.rootId)) : ('product #' + source.rootId)) + ' options'));
                 }
                 item.appendChild(heading);
+                if (isOptionSelect() && source.type !== 'options') {
+                    // Never leave a menu implying it knows its source when it does
+                    // not. This is repairable, not fatal: choosing the product
+                    // under “Options of” records it for the next save.
+                    item.appendChild(make(doc, 'div', 'sd-action-menu-warning',
+                        'This menu does not record which product’s options it offers yet. ' +
+                        'Choose the product under “Options of” and save to record it. ' +
+                        'The choices themselves are kept either way.'));
+                }
 
                 var placeholderLabel = make(doc, 'label', 'sd-action-field-label', 'Placeholder');
                 var placeholder = make(doc, 'input', 'form-input sd-action-input');
@@ -1783,7 +1832,13 @@ window.NERO = window.NERO || {};
                 if (actionMenuHint) actionMenuHint.textContent =
                     'Every Select Menu has its own choice list, its own numbering and its own Add choice action. ' +
                     'Discord allows ' + selectOptionsMinimum() + '–' + maxOptions + ' choices per menu and up to ' +
-                    maxMenus + ' menus per message.';
+                    maxMenus + ' menus per message.' +
+                    (isOptionSelect()
+                        ? ' A Select Menu of product options can only offer ONE product family, so every menu here ' +
+                          'offers the options of the product chosen under “Options of”. Adding a menu adds another ' +
+                          'menu for that same product’s options (for example a second row for a long option list); ' +
+                          'options from a different product family cannot be mixed into one Select action.'
+                        : '');
                 menus.forEach(function (menu, index) {
                     var item = actionMenuSettingsList.children[index];
                     if (!item) return;
@@ -2075,10 +2130,39 @@ window.NERO = window.NERO || {};
                 var emojiLabel = make(doc, 'label', 'sd-action-field-label', 'Emoji (optional)');
                 var emojiInput = make(doc, 'input', 'form-input sd-action-input');
                 emojiInput.type = 'text'; emojiInput.value = entry.emoji || '';
-                emojiInput.placeholder = 'Emoji';
+                emojiInput.placeholder = isSelectAction() ? '🪙  or  <:name:id>' : 'Emoji';
                 emojiInput.setAttribute('data-action-field', 'emoji');
+                // Discord renders an option's icon from this SEPARATE `emoji`
+                // property. Emoji typed into the label or the description is
+                // only ever text there, which is why they must be kept apart.
+                emojiInput.title = isSelectAction()
+                    ? 'This is the icon Discord shows next to the choice. Paste a Unicode emoji (🪙) or a custom emoji token (<:name:id> / <a:name:id>). Emoji typed into the label are moved here automatically; emoji in the description are shown as plain text.'
+                    : 'This is the icon Discord shows on the button. Paste a Unicode emoji (🪙) or a custom emoji token (<:name:id> / <a:name:id>).';
                 emojiInput.setAttribute('aria-label', (isSelectAction() ? 'Select emoji for ' : 'Button emoji for ') + (product ? product.name : ('product ' + entry.product_id)));
                 emojiLabel.appendChild(emojiInput); item.appendChild(emojiLabel);
+                if (isSelectAction()) {
+                    item.appendChild(make(doc, 'div', 'sd-muted sd-action-emoji-hint',
+                        'The Emoji field is what Discord renders. A custom emoji token left in the label is moved here automatically; a description has no icon of its own, so emoji typed there are shown as text.'));
+
+                    // Optional inline price: appends the authoritative price
+                    // line to THIS choice's label. The description is never
+                    // touched, and a label that would exceed Discord's limit is
+                    // reported instead of being truncated.
+                    var priceRow = make(doc, 'label', 'sd-action-checkbox sd-action-price-toggle');
+                    var priceInput = make(doc, 'input');
+                    priceInput.type = 'checkbox';
+                    priceInput.checked = entry.price_in_label === true;
+                    priceInput.setAttribute('data-action-field', 'price_in_label');
+                    priceInput.setAttribute('aria-label', 'Show the price in this choice’s label');
+                    priceRow.appendChild(priceInput);
+                    priceRow.appendChild(doc.createTextNode(' Show price in label'));
+                    priceRow.title = 'Adds the product price to the choice label, for example “Black — 200 🪙 Coins”. The description stays exactly as you wrote it.';
+                    item.appendChild(priceRow);
+                    if (priceInput.checked) {
+                        item.appendChild(make(doc, 'div', 'sd-muted sd-action-price-preview',
+                            labelPricePreview(entry, index)));
+                    }
+                }
 
                 var controls = make(doc, 'div', 'sd-action-controls');
                 [
@@ -2244,6 +2328,13 @@ window.NERO = window.NERO || {};
                         var built = { product_id: entry.product_id, label: entry.label || '', emoji: entry.emoji || '' };
                         if (selectMode) built.description = entry.description || '';
                         if (configuredMenus) built.menu_index = actionMenuIndex(entry);
+                        // Inline pricing must travel WITH the preview request,
+                        // otherwise the resolver never sees it and the Preview
+                        // shows a label without the price that publication will
+                        // add. Sent only for Select choices that opted in, only
+                        // as a real boolean, so every other design keeps its
+                        // exact previous payload.
+                        if (selectMode && entry.price_in_label === true) built.price_in_label = true;
                         return built;
                     }),
                 };
@@ -2284,7 +2375,20 @@ window.NERO = window.NERO || {};
                         if (previewStatus) previewStatus.textContent = message;
                         return;
                     }
+                    // Remember the authoritative labels for the inline-price
+                    // preview line BEFORE rendering, then refresh the choice
+                    // rows so the note reflects this resolution instead of the
+                    // placeholder it was rendered with. The key is
+                    // "<product_id>:<request entry index>", which is stable
+                    // because the resolver preserves entry order.
+                    lastResolvedLabels = {};
+                    ((data.preview.action || {}).entries || []).forEach(function (resolvedEntry, resolvedIndex) {
+                        if (!resolvedEntry) return;
+                        lastResolvedLabels[String(resolvedEntry.product_id) + ':' + String(resolvedIndex)] =
+                            typeof resolvedEntry.label === 'string' ? resolvedEntry.label : '';
+                    });
                     renderCompletePreview(data.preview);
+                    renderActionEntries();
                     var built = data.preview.action || {};
                     var entries = built.entries || [];
                     var warnings = data.preview.warnings || [];
@@ -2703,20 +2807,34 @@ window.NERO = window.NERO || {};
                 var input = event.target;
                 if (!input || !input.getAttribute) return;
                 var field = input.getAttribute('data-action-field');
-                if (field !== 'label' && field !== 'description' && field !== 'emoji') return;
+                var isPriceToggle = field === 'price_in_label';
+                if (field !== 'label' && field !== 'description' && field !== 'emoji' && !isPriceToggle) return;
                 var parent = input.parentNode;
                 while (parent && parent !== container && !parent.hasAttribute('data-action-entry')) parent = parent.parentNode;
                 if (!parent || parent === container) return;
                 var index = parseInt(parent.getAttribute('data-action-entry'), 10);
                 if (!isFinite(index) || !draft.action.entries[index]) return;
-                draft.action.entries[index][field] = input.value;
+                if (isPriceToggle) {
+                    // Stored only as a real boolean; unchecking removes the key
+                    // so a design that never used inline pricing stays exactly
+                    // as it was.
+                    if (input.checked === true) draft.action.entries[index].price_in_label = true;
+                    else delete draft.action.entries[index].price_in_label;
+                } else {
+                    draft.action.entries[index][field] = input.value;
+                }
                 showActionContext(index);
                 invalidatePreview();
                 if (actionValidationLine) actionValidationLine.textContent = isOptionSelect()
-                    ? 'Select Menu configuration changed.'
+                    ? (isPriceToggle
+                        ? (input.checked === true
+                            ? 'Price will be shown in this choice’s label. The price comes from the product and the description is unchanged.'
+                            : 'Price removed from this choice’s label.')
+                        : 'Select Menu configuration changed.')
                     : (isProductSelect()
                         ? 'Select Menu configuration changed.'
                         : 'Button configuration changed.');
+                if (isPriceToggle) renderActionEntries();
             }
             ctx.on(actionEntryList, 'input', function (event) { onActionEntryInput(actionEntryList, event); });
             ctx.on(actionMenuSettingsList, 'input', function (event) {

@@ -107,6 +107,16 @@
 .sd-action-menu-add-row { grid-column: 1 / -1; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .sd-action-menu-add-row select { flex: 1 1 200px; min-width: 0; max-width: 340px; }
 .sd-action-full-note { grid-column: 1 / -1; color: var(--warning, #d29922); font-size: 12px; }
+/* A Select Menu whose choice source is not recorded yet. Same warning voice as
+   the "menu is full" note so it is visible, never silent. */
+.sd-action-menu-warning { grid-column: 1 / -1; color: var(--warning, #d29922); font-size: 12px; }
+/* Discord renders an option's icon ONLY from its separate `emoji` property, so
+   the Emoji field explains itself right next to the label/description fields. */
+.sd-action-emoji-hint { grid-column: 1 / -1; color: var(--text3); font-size: 11px; line-height: 1.4; }
+/* Optional inline pricing: a plain checkbox row plus the exact label preview. */
+.sd-action-checkbox { grid-column: 1 / -1; display: flex; align-items: center; gap: 6px; color: var(--text2); font-size: 12px; }
+.sd-action-price-toggle { cursor: pointer; }
+.sd-action-price-preview { grid-column: 1 / -1; color: var(--text3); font-size: 11px; line-height: 1.4; }
 .sd-action-entry { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr)); gap: 10px; align-items: end; border: 1px solid var(--border); border-radius: 8px; padding: 12px; background: var(--bg2); }
 .sd-action-entry-heading { display: grid; grid-template-columns: 24px 1fr; gap: 2px 8px; align-items: center; min-width: 0; }
 .sd-action-index { color: var(--text3); }

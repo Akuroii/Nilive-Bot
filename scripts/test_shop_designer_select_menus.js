@@ -92,6 +92,10 @@ async function main() {
     let root = newRoot(dom);
     const calls = [];
 
+    // The harness pretends the guild renamed its currency, so any client-side
+    // formatter would produce the wrong text. Only the server-resolved label can
+    // show up in the Designer.
+    const STUB_CURRENCY = '1,234 \u{1F9EA} Pearls';
     function previewFor(body) {
         const menuConfigs = Array.isArray(body.action.menus) && body.action.menus.length
             ? body.action.menus : null;
@@ -101,7 +105,9 @@ async function main() {
             const built = {
                 product_id: entry.product_id,
                 custom_id: 'shop_buy_' + entry.product_id,
-                label: entry.label || product.name,
+                label: (entry.price_in_label === true
+                    ? (entry.label || product.name) + ' \u2014 ' + STUB_CURRENCY
+                    : (entry.label || product.name)),
                 description: entry.description || 'Price ' + product.price,
                 emoji: entry.emoji || '',
                 free: false,
@@ -446,7 +452,131 @@ async function main() {
         saveCall.body.design.action.entries.length === 20,
         'the 10 + 10 split saves through the existing Design endpoint');
 
+    // ── Emoji and inline-price controls on a choice ──────────────────────
+    // Discord renders an option's icon ONLY from its separate `emoji`
+    // property, so the field must exist, be labelled, and be editable —
+    // and the optional price must be an explicit, per-choice opt-in that
+    // never rewrites the description.
+    const firstChoice = entryRow(COLORS[0].id);
+    const emojiField = firstChoice.querySelectorAll('input').find(input =>
+        input.getAttribute('data-action-field') === 'emoji');
+    assert(emojiField && emojiField.title && emojiField.title.indexOf('<:name:id>') !== -1,
+        'each choice has its own Emoji field that explains the custom-emoji token form');
+    emojiField.value = '<:vip:123456789012345678>';
+    root.querySelector('#sd-action-menus').dispatch('input', { target: emojiField });
+    await autoCheck();
+    const emojiCall = calls.filter(call => call.url === '/api/shop-publisher/preview').slice(-1)[0];
+    assert(emojiCall && emojiCall.body.action.entries.some(entry =>
+        entry.product_id === COLORS[0].id && entry.emoji === '<:vip:123456789012345678>'),
+        'the option emoji is sent on the choice, not appended to its label text');
+
+    const priceToggle = firstChoice.querySelectorAll('input').find(input =>
+        input.getAttribute('data-action-field') === 'price_in_label');
+    assert(priceToggle && priceToggle.type === 'checkbox' && priceToggle.checked === false,
+        'inline pricing is off by default so existing designs are unchanged');
+    const descriptionField = firstChoice.querySelectorAll('input').find(input =>
+        input.getAttribute('data-action-field') === 'description');
+    const descriptionBefore = descriptionField.value;
+    priceToggle.checked = true;
+    root.querySelector('#sd-action-menus').dispatch('input', { target: priceToggle });
+    await settle();
+    const pricedChoice = entryRow(COLORS[0].id);
+    const pricedDescription = pricedChoice.querySelectorAll('input').find(input =>
+        input.getAttribute('data-action-field') === 'description');
+    assert(pricedDescription.value === descriptionBefore,
+        'turning on inline pricing leaves the author-written description untouched');
+
+    root.querySelector('#sd-design-save').dispatch('click');
+    await settle();
+    saveCall = calls.filter(call => call.url === '/api/shop-publisher/designs' && call.method === 'POST').slice(-1)[0];
+    const savedFirst = saveCall && saveCall.body.design.action.entries.find(entry =>
+        entry.product_id === COLORS[0].id);
+    assert(savedFirst && savedFirst.price_in_label === true,
+        'the inline-price opt-in is saved as a real boolean');
+    assert(saveCall.body.design.action.entries.filter(entry => entry.price_in_label).length === 1,
+        'only the choice that was switched on carries the flag');
+
     pages['shop-designer'].destroy();
+    // ── Inline pricing must travel WITH the Preview request ──────────────
+    // validateActionDraft() rebuilt action.entries and dropped the flag, so the
+    // resolver never applied the price and the Preview omitted a label that
+    // publication would send. Both directions are asserted here: the flag is
+    // sent, and the Designer displays the SERVER's label (with this guild's
+    // renamed currency) instead of formatting anything itself.
+    //
+    // The save above re-ran restoreSavedDesign() and earlier sections replaced
+    // the page instance, so this section starts from a FRESH instance with the
+    // saved design loaded — the same pattern the reload sections use. Without
+    // this the old instance is `destroyed` and never re-previews.
+    pages['shop-designer'].destroy();
+    dom = createDom();
+    root = newRoot(dom);
+    pages['shop-designer'].init(root, ctx);
+    await settle();
+    loadSavedDesign();
+    await settle();
+    await autoCheck();
+
+    const pricedId = COLORS[0].id;
+    const fieldOf = (name) => {
+        const row = entryRow(pricedId);
+        return row && row.querySelectorAll('input').find(input =>
+            input.getAttribute('data-action-field') === name);
+    };
+    const previewCount = () => calls.filter(c => c.url === '/api/shop-publisher/preview').length;
+    const latestPreview = () => calls.filter(c => c.url === '/api/shop-publisher/preview').slice(-1)[0];
+    const pricedIn = (call) => call.body.action.entries.find(entry =>
+        entry.product_id === pricedId);
+
+    // 0. The reloaded design kept the inline-price opt-in from the save above.
+    assert(fieldOf('price_in_label') && fieldOf('price_in_label').checked === true,
+        'the reloaded design restores the saved inline-price opt-in');
+
+    // 1. Clearing it must produce a Preview request WITHOUT the flag, i.e. the
+    //    exact payload shape that existed before this feature.
+    const onOff = fieldOf('price_in_label');
+    onOff.checked = false;
+    root.querySelector('#sd-action-menus').dispatch('input', { target: onOff });
+    await autoCheck();
+    const legacyCall = latestPreview();
+    assert(pricedIn(legacyCall) && !('price_in_label' in pricedIn(legacyCall)),
+        'a choice that never opted in sends no flag at all (legacy payload)');
+
+    // 2. Enabling it must appear in the very next Preview request.
+    const before = previewCount();
+    const toggleOn = fieldOf('price_in_label');
+    toggleOn.checked = true;
+    root.querySelector('#sd-action-menus').dispatch('input', { target: toggleOn });
+    await autoCheck();
+    const priceCall = latestPreview();
+    assert(pricedIn(priceCall).price_in_label === true,
+        'the Preview request carries price_in_label for the enabled choice');
+    assert(priceCall.body.action.entries.filter(entry => entry.price_in_label === true).length === 1,
+        'only the opted-in choice carries the flag into the Preview request');
+
+    // 3. The Designer displays the SERVER-resolved label. The stub answers with
+    //    a renamed currency ("1,234 🧪 Pearls"), so any client-side formatter
+    //    would show Coins/Diamonds instead.
+    await settle();
+    const noteNode = entryRow(pricedId).querySelector('.sd-action-price-preview');
+    const noteText = noteNode ? String(noteNode._text || '') : '';
+    assert(noteText.indexOf('Pearls') !== -1,
+        'the Designer shows the server-resolved currency name (got: ' + noteText + ')');
+    assert(noteText.indexOf('1,234') !== -1,
+        'the amount formatting also comes from the server, not from the client');
+    assert(noteText.indexOf('Coins') === -1 && noteText.indexOf('Diamonds') === -1,
+        'no hardcoded Coins/Diamonds text survives in the inline-price line');
+
+    // 4. Turning it back off restores the legacy payload shape.
+    const afterOn = previewCount();
+    const offAgain = fieldOf('price_in_label');
+    offAgain.checked = false;
+    root.querySelector('#sd-action-menus').dispatch('input', { target: offAgain });
+    await autoCheck();
+    assert(previewCount() > afterOn, 'disabling it triggers a fresh Preview request too');
+    assert(!('price_in_label' in pricedIn(latestPreview())),
+        'turning the option off returns the Preview payload to its legacy shape');
+
     console.log('\n' + pass + '/' + (pass + fail) + ' checks passed.');
     if (fail) process.exitCode = 1;
 }

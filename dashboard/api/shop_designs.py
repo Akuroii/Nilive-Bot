@@ -315,12 +315,20 @@ def api_shop_designs_save():
     # warnings, generated custom_ids, rendered output, or publication data.
     entries = action.get("entries")
     if isinstance(entries, list):
-        stored_entries = [
-            ({key: entry[key] for key in ("product_id", "label", "description",
-                                          "emoji", "style", "menu_index") if key in entry}
-             if isinstance(entry, dict) else entry)
-            for entry in entries
-        ]
+        stored_entries = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                stored_entries.append(entry)
+                continue
+            stored = {key: entry[key]
+                      for key in ("product_id", "label", "description",
+                                  "emoji", "style", "menu_index") if key in entry}
+            # Optional inline pricing ("Show price in label"). Stored only when
+            # the designer sent it, and only as a real boolean, so a design that
+            # never enabled it reloads exactly as before.
+            if entry.get("price_in_label") is True:
+                stored["price_in_label"] = True
+            stored_entries.append(stored)
     else:
         stored_entries = entries
     stored_action = {
@@ -330,11 +338,22 @@ def api_shop_designs_save():
     for key in ("placeholder", "require_confirmation"):
         if key in action:
             stored_action[key] = action[key]
+
     if "menus" in action:
         menus = action.get("menus")
         if isinstance(menus, list):
+            # `option_of_id` is the menu's CHOICE SOURCE: which product's options
+            # that Select Menu offers. The designer writes it on every save and
+            # depends on it to restore an option-sourced menu (static/js
+            # /shop-designer.js currentDesignConfig()/menuSourceOf()). Dropping
+            # it silently turned an option menu into a product menu on reload,
+            # so it is persisted here and validated by the shared design
+            # contract (validate_action_entries) rather than trusted blindly.
+            # Unknown keys are still ignored: this is configuration, never a
+            # commerce snapshot.
             stored_action["menus"] = [
-                ({key: menu[key] for key in ("placeholder",) if key in menu}
+                ({key: menu[key]
+                  for key in ("placeholder", "option_of_id") if key in menu}
                  if isinstance(menu, dict) else menu)
                 for menu in menus
             ]
