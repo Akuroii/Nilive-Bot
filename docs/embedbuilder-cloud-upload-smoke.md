@@ -1,0 +1,12 @@
+# Private Embed Builder Cloud Upload smoke test
+
+This is a manual, opt-in test. It creates a Discord message; do not run it in a public or production channel. It must use an authorized test deployment of the actual `/embed-builder` and Nero's existing bot token. Never copy the token or signed upload URLs into screenshots, logs, or reports.
+
+Prerequisites: a private Level 3 test guild and private text channel accessible to the bot and tester; an administrator session in that guild; a valid decodable image with a unique filename and size greater than 25 MiB and at most 100 MiB. For a near-limit check, use a separate valid image close to, but not exceeding, 104,857,600 bytes. Record each file's actual byte size locally. The operator must confirm channel privacy and bot permissions before proceeding. Do not deploy solely for this test without authorization.
+
+1. Open `/embed-builder` in the test deployment, select the test guild and channel, and confirm the attachment counter reports 100 MiB per file. Upload the image to the builder, and set an embed's image to `attachment://` followed by its exact filename. Send once.
+2. Confirm the dashboard reports success and that a **single** message appears in the private channel with the attachment. Open the message in Discord and visually confirm the image renders *inside the embed*, not merely as a separate attachment. Record the message ID and the observed result without credentials.
+3. Using the authorized bot's normal tooling, fetch that message from Discord; verify the message ID, attachment filename and byte size, and embed image metadata. Discord may normalize the image URL to a CDN URL, so distinguish the submitted `attachment://` input from returned metadata. Record API creation, attachment size and visual rendering as separate observations.
+4. Repeat with the near-limit image if the operator authorizes the additional message. Delete the test messages after recording evidence, and verify their deletion where possible. If any request times out, first inspect the private channel for an existing message; do not assume failure or delete potentially used cloud uploads.
+
+A successful dashboard test alone does not establish bot compatibility unless this deployment contains the Cloud Uploads implementation and the operation was observed. Never disclose signed storage URLs. If any step cannot be verified, report it as blocked rather than passed.

@@ -136,7 +136,8 @@ def api_embedbuilder_upload_limit():
 def _cleanup_uploads(uploads, token):
     for item in uploads:
         name = item.get("upload_filename") if isinstance(item, dict) else None
-        if not isinstance(name, str) or not name or len(name) > 2048:
+        if (not isinstance(name, str) or not name or len(name) > 2048
+                or any(part in ("", ".", "..") for part in name.split("/"))):
             continue
         try:
             _req.delete("https://discord.com/api/v10/attachments/" + quote(name, safe="/"),
@@ -202,9 +203,10 @@ def api_embedbuilder_send():
         f.stream.seek(0)
         file_info.append((f, name, size))
     for embed in embeds:
-        for field in ("image", "thumbnail"):
+        for field, key in (("image", "url"), ("thumbnail", "url"),
+                           ("author", "icon_url"), ("footer", "icon_url")):
             value = embed.get(field)
-            url = value.get("url") if isinstance(value, dict) else None
+            url = value.get(key) if isinstance(value, dict) else None
             if isinstance(url, str) and url.startswith("attachment://") and url[len("attachment://"):] not in names:
                 return jsonify({"success": False, "error": "An embed references an attachment that is not present."}), 400
 
@@ -468,11 +470,21 @@ def api_embedbuilder_send():
         return jsonify({"success": False, "error": f"Discord API error {resp.status_code}: {detail}"}), 400
 
     try:
-        msg_id = resp.json().get("id")
+        message_result = resp.json()
+        msg_id = message_result.get("id")
     except Exception:
         msg_id = None
     if not msg_id or not str(msg_id).isdigit():
         return jsonify({"success": False, "uncertain": True, "error": "Discord did not confirm a message ID; the message may have been sent. Retry unchanged with the same nonce."}), 502
+    # Only delete a retry's newly uploaded files if Discord explicitly returned
+    # cloud filenames for every attachment. Ordinary Message objects often omit
+    # these; their CDN URLs are not proof of cloud-upload identity.
+    returned = message_result.get("attachments")
+    if uploads and isinstance(returned, list) and returned and all(
+            isinstance(a, dict) and isinstance(a.get("uploaded_filename"), str)
+            and a["uploaded_filename"] for a in returned):
+        used = {a["uploaded_filename"] for a in returned}
+        _cleanup_uploads([u for u in uploads if u["upload_filename"] not in used], bot_token)
     msg_snowflake = int(msg_id) if msg_id and str(msg_id).isdigit() else None
 
     has_rr = bool(buttons or select_menus)

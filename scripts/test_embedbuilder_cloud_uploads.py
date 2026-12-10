@@ -38,6 +38,9 @@ class CloudUploads(unittest.TestCase):
         self.tier, self.calls, self.deletes = 3, [], []
         self.put_status, self.message_status, self.url_status = 200, 200, 200
         self.bad_url, self.timeout = False, False
+        self.slot_mismatch = False
+        self.upload_streams = []
+        self.returned_attachments = None
         self.patchers = [patch('dashboard.api.embedbuilder._req.get', side_effect=self.get),
                          patch('dashboard.api.embedbuilder._req.post', side_effect=self.post),
                          patch('dashboard.api.embedbuilder._req.put', side_effect=self.put),
@@ -54,13 +57,16 @@ class CloudUploads(unittest.TestCase):
             uploads = [{'id': f['id'], 'upload_filename': 'uuid/' + f['filename'],
                         'upload_url': ('https://evil.test/secret' if self.bad_url else 'https://discord-attachments-uploads-prd.storage.googleapis.com/file?secret=abc')}
                        for f in kwargs['json']['files']]
-            return Response(self.url_status, {'attachments': uploads})
+            return Response(self.url_status, {'attachments': uploads[:-1] if self.slot_mismatch else uploads})
         if self.timeout: raise TimeoutError('do not leak signed URL')
-        return Response(self.message_status, {'id': '123456789', 'message': 'rejected'})
+        body = {'id': '123456789', 'message': 'rejected'}
+        if self.returned_attachments is not None: body['attachments'] = self.returned_attachments
+        return Response(self.message_status, body)
 
     def put(self, url, **kwargs):
         self.calls.append((url, kwargs))
         self.assertTrue(hasattr(kwargs['data'], 'read'))
+        self.upload_streams.append(kwargs['data'])
         self.assertNotIn('Authorization', kwargs['headers'])
         self.assertFalse(kwargs['allow_redirects'])
         return Response(self.put_status, {})
@@ -77,7 +83,9 @@ class CloudUploads(unittest.TestCase):
             files.append((f, name, 'image/png'))
         data = {'channel_id': '123', 'payload_json': json.dumps(payload or {'content': 'hello', 'nonce': 'test-nonce'}), 'files': files}
         try:
-            return self.client.post('/api/embedbuilder/send', data=data, headers={'X-CSRF-Token': 'test-csrf'})
+            response = self.client.post('/api/embedbuilder/send', data=data, headers={'X-CSRF-Token': 'test-csrf'})
+            response.request.environ['wsgi.input'].close()
+            return response
         finally:
             for stream, _, _ in files:
                 stream.close()
@@ -95,7 +103,7 @@ class CloudUploads(unittest.TestCase):
         self.assertEqual(len([x for x in self.calls if 'storage.googleapis.com' in x[0]]), 2)
 
     def test_file_limits_and_large_ingress(self):
-        for tier, size, success in [(2, 50*1024*1024, True), (2, 50*1024*1024+1, False), (3, 100*1024*1024, True), (3, 100*1024*1024+1, False)]:
+        for tier, size, success in [(0, 20*1024*1024, True), (0, 20*1024*1024+1, False), (1, 20*1024*1024, True), (1, 20*1024*1024+1, False), (2, 50*1024*1024, True), (2, 50*1024*1024+1, False), (3, 100*1024*1024, True), (3, 100*1024*1024+1, False)]:
             with self.subTest(tier=tier, size=size):
                 self.tier = tier
                 response = self.send([('large.png', size)])
@@ -147,6 +155,46 @@ class CloudUploads(unittest.TestCase):
         self.assertTrue(self.send([('a.png', 1)]).json['success'])
         messages = [c[1]['json'] for c in self.calls if c[0].endswith('/messages')]
         self.assertEqual(messages[-1]['nonce'], messages[-2]['nonce'])
+
+    def test_spooled_stream_and_prepared_request(self):
+        import requests
+        self.assertTrue(self.send([('large.png', 26*1024*1024)]).json['success'])
+        stream = self.upload_streams[-1]
+        self.assertTrue(stream.closed)  # Flask closes the parsed upload at teardown
+        # requests must preserve a seekable file object, not pre-read its body.
+        with tempfile.TemporaryFile() as f:
+            f.truncate(26*1024*1024); f.seek(0)
+            prepared = requests.Request('PUT', 'https://example.invalid', data=f).prepare()
+            self.assertIs(prepared.body, f)
+            self.assertEqual(prepared.headers['Content-Length'], str(26*1024*1024))
+
+    def test_slot_count_mismatch_cleanup(self):
+        self.slot_mismatch = True
+        response = self.send([('a.png', 1), ('b.png', 1)])
+        self.assertFalse(response.json['success'])
+        self.assertEqual(self.deletes, ['https://discord.com/api/v10/attachments/uuid/a.png'])
+        self.assertFalse(any(url.endswith('/messages') for url, _ in self.calls))
+
+    def test_retry_cleanup_requires_explicit_cloud_identity(self):
+        self.returned_attachments = [{'uploaded_filename': 'old/a.png'}]
+        self.assertTrue(self.send([('a.png', 1)]).json['success'])
+        self.assertEqual(self.deletes, ['https://discord.com/api/v10/attachments/uuid/a.png'])
+        self.deletes.clear()
+        self.returned_attachments = [{'uploaded_filename': 'uuid/a.png'}]
+        self.assertTrue(self.send([('a.png', 1)]).json['success'])
+        self.assertFalse(self.deletes)
+        self.returned_attachments = [{'filename': 'a.png'}]
+        self.assertTrue(self.send([('a.png', 1)]).json['success'])
+        self.assertFalse(self.deletes)
+
+    def test_icon_references_and_cleanup_path_validation(self):
+        from dashboard.api.embedbuilder import _cleanup_uploads
+        payload = {'embeds': [{'author': {'name': 'a', 'icon_url': 'attachment://a.png'},
+                               'footer': {'text': 'b', 'icon_url': 'attachment://b.png'}}]}
+        self.assertTrue(self.send([('a.png', 1), ('b.png', 1)], payload).json['success'])
+        self.assertFalse(self.send([('a.png', 1)], payload).json['success'])
+        _cleanup_uploads([{'upload_filename': '../messages/123'}, {'upload_filename': '/oops'}], 'token')
+        self.assertFalse(self.deletes)
 
     def test_unverified_limit_is_conservative(self):
         self.tier = None
