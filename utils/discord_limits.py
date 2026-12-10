@@ -62,6 +62,9 @@ MESSAGE_REQUEST_ENVELOPE_BYTES = 64 * 1024
 
 # ── Attachments ────────────────────────────────────────────────────────
 ATTACHMENTS_MAX = 10
+# V1 cloud-upload resource budget; request overhead is separate from file bytes.
+CLOUD_ATTACHMENT_TOTAL_BYTES_MAX = 100 * 1024 * 1024
+CLOUD_UPLOAD_REQUEST_BYTES_MAX = CLOUD_ATTACHMENT_TOTAL_BYTES_MAX + 1024 * 1024
 # Advisory only (see module docstring): the free/non-boosted per-file cap
 # since Discord's August 2026 change (10 MiB -> 20 MiB). Boosted servers and
 # Nitro accounts allow more, so exceeding this NEVER blocks a send — the UI
@@ -94,6 +97,19 @@ SELECT_OPTION_LABEL_MAX = 100
 SELECT_OPTION_VALUE_MAX = 100
 SELECT_OPTION_DESCRIPTION_MAX = 100
 SELECT_PLACEHOLDER_MAX = 150
+
+
+def guild_attachment_file_bytes(premium_tier) -> int:
+    """Conservative bot upload ceiling for a verified guild boost tier.
+
+    Experimental server perks are intentionally not inferred from the tier.
+    Discord remains the final authority.
+    """
+    if type(premium_tier) is int and premium_tier == 3:
+        return 100 * 1024 * 1024
+    if type(premium_tier) is int and premium_tier == 2:
+        return 50 * 1024 * 1024
+    return 20 * 1024 * 1024
 
 
 def attachment_max_file_bytes() -> int:

@@ -1051,24 +1051,39 @@ class TestDashboardStabilizationAudit(unittest.TestCase):
         )
         mock_discord_ch_get = MagicMock(status_code=200)
         mock_discord_ch_get.json.return_value = {"id": str(SNOWFLAKE_CHAN_A), "guild_id": str(SNOWFLAKE_GUILD), "type": 0}
-        mock_discord_post = MagicMock(status_code=200)
-        mock_discord_post.json.return_value = {"id": "1088248319982006777", "channel_id": str(SNOWFLAKE_CHAN_A)}
+        def fake_post(url, **kwargs):
+            if url.endswith("/attachments"):
+                self.assertEqual(kwargs["json"]["files"][0]["file_size"], len(png_1x1))
+                return _mock_resp(200, {"attachments": [{"id": "0", "upload_filename": "uuid/banner.png",
+                    "upload_url": "https://discord-attachments-uploads-prd.storage.googleapis.com/file"}]})
+            self.assertTrue(url.endswith("/messages"))
+            self.assertEqual(kwargs["json"]["embeds"][0]["image"]["url"], "attachment://banner.png")
+            self.assertEqual(kwargs["json"]["attachments"][0]["uploaded_filename"], "uuid/banner.png")
+            return _mock_resp(200, {"id": "1088248319982006777", "channel_id": str(SNOWFLAKE_CHAN_A)})
+
+        def fake_put(url, **kwargs):
+            self.assertEqual(kwargs["data"].read(), png_1x1)
+            self.assertNotIn("Authorization", kwargs["headers"])
+            return _mock_resp(200)
+
         with patch.dict(os.environ, {"DISCORD_TOKEN": "test_bot_token"}, clear=False):
             with patch("requests.get", return_value=mock_discord_ch_get), \
-                 patch("requests.post", return_value=mock_discord_post) as posted:
+                 patch("requests.post", side_effect=fake_post) as posted, \
+                 patch("requests.put", side_effect=fake_put) as uploaded:
                 up_res = self.client.post(
                     "/api/embedbuilder/send",
                     headers=headers_a,
                     data={
                         "channel_id": str(SNOWFLAKE_CHAN_A),
-                        "payload_json": json.dumps({"content": "Hello with PNG", "embeds": []}),
+                        "payload_json": json.dumps({"content": "Hello with PNG", "embeds": [{"image": {"url": "attachment://banner.png"}}]}),
                         "files": (io.BytesIO(png_1x1), "banner.png"),
                     },
                     content_type="multipart/form-data",
                 )
                 self.assertEqual(up_res.status_code, 200, up_res.get_data(as_text=True))
                 self.assertTrue(up_res.get_json().get("success"))
-                self.assertTrue(posted.called)
+                self.assertEqual(posted.call_count, 2)
+                self.assertEqual(uploaded.call_count, 1)
 
         # 4. Multi-guild server-context switch isolation: Guild B does NOT see Guild A's custom currency or shop items
         cur_b = self.client.get("/api/economy/currency", headers=headers_b).get_json()

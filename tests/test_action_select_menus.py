@@ -438,7 +438,7 @@ class TestActionSelectMenusAcceptance(unittest.IsolatedAsyncioTestCase):
         posted_payloads = []
         patched_payloads = []
 
-        def _fake_post(url, headers=None, json=None, data=None, files=None, timeout=None):
+        def _fake_post(url, headers=None, json=None, data=None, files=None, timeout=None, allow_redirects=None):
             payload = json if json is not None else __import__("json").loads(data["payload_json"])
             posted_payloads.append(payload)
             resp = MagicMock()
@@ -510,7 +510,7 @@ class TestActionSelectMenusAcceptance(unittest.IsolatedAsyncioTestCase):
 
         patched = []
 
-        def _fake_post(url, headers=None, json=None, data=None, files=None, timeout=None):
+        def _fake_post(url, headers=None, json=None, data=None, files=None, timeout=None, allow_redirects=None):
             resp = MagicMock()
             resp.status_code = 200
             resp.json.return_value = {"id": "70007", "channel_id": "50001"}
@@ -590,7 +590,7 @@ class TestActionSelectMenusAcceptance(unittest.IsolatedAsyncioTestCase):
             "actions": [{"type": "send_message", "message": "Still alive after restart!", "public": False, "allow_role_mentions": False}],
         })
 
-        def _fake_post(url, headers=None, json=None, data=None, files=None, timeout=None):
+        def _fake_post(url, headers=None, json=None, data=None, files=None, timeout=None, allow_redirects=None):
             resp = MagicMock()
             resp.status_code = 200
             resp.json.return_value = {"id": "70008", "channel_id": "50001"}
@@ -669,7 +669,7 @@ class TestActionSelectMenusAcceptance(unittest.IsolatedAsyncioTestCase):
         # Rollback when DB binding write fails during publish of a new message: Discord message is deleted
         deleted_urls = []
 
-        def _fake_post_new(url, headers=None, json=None, data=None, files=None, timeout=None):
+        def _fake_post_new(url, headers=None, json=None, data=None, files=None, timeout=None, allow_redirects=None):
             resp = MagicMock()
             resp.status_code = 200
             resp.json.return_value = {"id": "70088", "channel_id": "50001"}
