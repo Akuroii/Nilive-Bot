@@ -35,7 +35,6 @@ from dashboard.auth import (
 )
 import aiosqlite
 from database import DB_PATH
-from scripts.support.installed_guilds import seed_installed_guilds
 
 
 class TestWorkstream1(unittest.TestCase):
@@ -60,7 +59,6 @@ class TestWorkstream1(unittest.TestCase):
                 """, (self.guild_a, self.guild_b))
                 await db.commit()
         run_async(seed())
-        seed_installed_guilds(self.guild_a, self.guild_b)
 
     def _login(self, client, active_guild=None):
         with client.session_transaction() as sess:

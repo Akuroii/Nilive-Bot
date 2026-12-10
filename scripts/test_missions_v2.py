@@ -1137,10 +1137,6 @@ def api_tests():
 # ═══════════════════════════════════════════════════════════════════
 async def main():
     await init_db()
-    from database import sync_bot_guilds, restore_bot_sync_state
-    await sync_bot_guilds([{"guild_id": GUILD, "name": "Missions"},
-                           {"guild_id": 3300, "name": "Missions API"}], authoritative=False)
-    await restore_bot_sync_state()
     await me.ensure_tables()
     await engine_tests()
     cog_tests()

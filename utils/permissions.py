@@ -1,5 +1,5 @@
 import aiosqlite
-from database import DB_PATH, TRUSTED_DISCORD_IDS
+from database import DB_PATH
 
 LEVEL_OWNER     = "owner"
 LEVEL_ADMIN     = "admin"
@@ -12,31 +12,14 @@ LEVEL_RANK = {
 }
 
 
-async def get_user_permission_level(guild_id: int, user_id: int,
-                                   db_path: str | None = None) -> str | None:
-    """Resolve one guild grant, including the live-owner provenance check.
-
-    This is deliberately shared with the Dashboard. Auto-synchronized owner
-    rows are derived data: if Discord ownership has moved, an old enabled row
-    is not authority. Manually delegated owners/admins remain valid, and the
-    configured bot-wide trusted owners keep their guild-blind bypass.
-    """
-    if user_id in TRUSTED_DISCORD_IDS:
-        return LEVEL_OWNER
-    async with aiosqlite.connect(db_path or DB_PATH) as db:
+async def get_user_permission_level(guild_id: int, user_id: int) -> str | None:
+    async with aiosqlite.connect(DB_PATH) as db:
         cursor = await db.execute("""
-            SELECT u.permission_level, u.added_by_name, g.owner_id
-            FROM dashboard_users AS u
-            LEFT JOIN bot_guilds AS g ON g.guild_id = u.guild_id
-            WHERE u.guild_id = ? AND u.user_id = ? AND u.enabled = 1
+            SELECT permission_level FROM dashboard_users
+            WHERE guild_id = ? AND user_id = ? AND enabled = 1
         """, (guild_id, user_id))
         row = await cursor.fetchone()
-    if not row:
-        return None
-    if (row[0] == LEVEL_OWNER and row[1] == "guild-owner-sync"
-            and int(row[2] or 0) != user_id):
-        return None
-    return row[0]
+    return row[0] if row else None
 
 
 async def is_owner(guild_id: int, user_id: int) -> bool:
@@ -173,7 +156,7 @@ PAGE_PERMISSIONS = {
     "audit_log":          LEVEL_ADMIN,
 
     "moderation_view":    LEVEL_MODERATOR,
-    "moderation_action":  LEVEL_ADMIN,
+    "moderation_action":  LEVEL_MODERATOR,
     "moderation_edit":    LEVEL_ADMIN,
     "moderation_delete":  LEVEL_OWNER,
     "tickets":            LEVEL_MODERATOR,

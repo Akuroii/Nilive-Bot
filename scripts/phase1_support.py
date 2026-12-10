@@ -46,13 +46,6 @@ async def reset_database():
     for suffix in ("", "-wal", "-shm"):
         Path(str(DB_FILE) + suffix).unlink(missing_ok=True)
     await init_db()
-    # Dashboard authorization now requires a freshly synchronized installed
-    # guild. This scratch bot is installed by definition; do not let the
-    # unrelated Dashboard regressions depend on a Gateway connection.
-    from database import sync_bot_guilds, restore_bot_sync_state
-    await sync_bot_guilds(
-        [{"guild_id": GUILD, "name": "Scratch Guild"}], authoritative=False)
-    await restore_bot_sync_state()
 
 
 def seed_member(user=USER, guild=GUILD, balance=9000, tier=3):

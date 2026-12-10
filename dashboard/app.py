@@ -612,10 +612,25 @@ def select_guild(guild_id: int):
 
     user_id = current_user_id()
 
-    # Use the same fail-closed authorization path as every page/API. A direct
-    # dashboard_users lookup here previously allowed stale/former-owner grants
-    # and ordinary users in guilds where the bot was absent.
-    level = run_async(_get_permission_level(guild_id, user_id))
+    async def check():
+        async with aiosqlite.connect(DB_PATH) as db:
+            cursor = await db.execute("""
+                SELECT permission_level FROM dashboard_users
+                WHERE guild_id = ? AND user_id = ? AND enabled = 1
+            """, (guild_id, user_id))
+            return await cursor.fetchone()
+
+    row = run_async(check())
+    level = row[0] if row else None
+
+    # Developer bypass — never writes a dashboard_users row, so the
+    # developer never appears in Current Access. bot_is_in_guild is
+    # still checked so a guessed/typo'd guild_id the bot isn't
+    # actually in still 403s instead of silently "succeeding".
+    if not level and is_trusted_super_admin(user_id):
+        from dashboard.auth import bot_is_in_guild
+        if bot_is_in_guild(guild_id):
+            level = LEVEL_OWNER
 
     if not level:
         abort(403)
@@ -1072,30 +1087,6 @@ def reports():
 
 
 # ── Health (P1 #17) ─────────────────────────────────────────────────────────
-
-@app.route("/healthz")
-def healthz():
-    """Unauthenticated container liveness: DB reachable and bot heartbeat fresh."""
-    async def probe():
-        async with aiosqlite.connect(DB_PATH, timeout=3) as db:
-            await db.execute("SELECT 1")
-            cursor = await db.execute(
-                "SELECT last_heartbeat FROM bot_status WHERE id = 1")
-            row = await cursor.fetchone()
-        return row[0] if row else None
-
-    try:
-        heartbeat = run_async(probe())
-        last = datetime.fromisoformat(str(heartbeat).replace("Z", "+00:00"))
-        if last.tzinfo is None:
-            last = last.replace(tzinfo=timezone.utc)
-        age = (datetime.now(timezone.utc) - last).total_seconds()
-        if not -5 <= age <= 90:
-            return jsonify({"status": "unhealthy", "reason": "stale_bot_heartbeat"}), 503
-        return jsonify({"status": "ok"})
-    except Exception:
-        return jsonify({"status": "unhealthy", "reason": "database_or_heartbeat_unavailable"}), 503
-
 
 @app.route("/health")
 @require_page("health")
@@ -4956,6 +4947,5 @@ import os
 
 if __name__ == "__main__":
     enforce_startup_encryption_config()
-    raise SystemExit(
-        "Dashboard must be served by Gunicorn (start.sh or "
-        "`python3 -m gunicorn dashboard.app:app`); the Flask development server is disabled.")
+    port = int(os.getenv('PORT', 5000))
+    app.run(host="0.0.0.0", port=port, debug=False)

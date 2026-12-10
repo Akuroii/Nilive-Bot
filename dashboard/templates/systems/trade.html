@@ -42,14 +42,13 @@ var __neroGlobal = (typeof window !== 'undefined') ? window : globalThis;
 __neroGlobal.summarizeOffer = summarizeOffer;
 __neroGlobal.loadTrades = loadTrades;
 
-const _tradeEsc = (s) => String(s == null ? '' : s)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-
 function summarizeOffer(offer) {
+    const _tradeEsc = (s) => String(s == null ? '' : s)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
     const parts = [];
     if (offer.coins) parts.push(currencyAmount('coins', offer.coins));
     if (offer.diamonds) parts.push(currencyAmount('diamonds', offer.diamonds));
@@ -99,7 +98,7 @@ async function loadTrades() {
         const bName = b.display_name || b.username;
         return `
         <tr>
-            <td><strong>#${_tradeEsc(t.id)}</strong></td>
+            <td><strong>#${t.id}</strong></td>
             <td>
                 <div style="display:flex;flex-direction:column;gap:6px;">
                     ${userIdentityHtml(t.user_a, aName, a.avatar_url, false)}
@@ -112,7 +111,7 @@ async function loadTrades() {
                     <span class="text-muted text-sm">gave ${summarizeOffer(t.offer_b)}</span>
                 </div>
             </td>
-            <td class="text-muted">${_tradeEsc(t.created_at ? t.created_at.slice(0,16) : '—')}</td>
+            <td class="text-muted">${t.created_at ? t.created_at.slice(0,16) : '—'}</td>
         </tr>`;
     }).join('');
 }

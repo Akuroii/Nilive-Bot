@@ -74,7 +74,6 @@ os.environ.setdefault("SECRET_KEY", "testsecretkey0123456789abcdef0123456789")
 
 import database  # noqa: E402
 from database import DB_PATH  # noqa: E402
-from scripts.support.installed_guilds import seed_installed_guilds  # noqa: E402
 
 GUILD = 6600
 USER = 600
@@ -637,7 +636,6 @@ def seed():
 
 def main():
     asyncio.run(database.init_db())
-    seed_installed_guilds(GUILD)
     seed()
 
     # The Discord user resolver would hit the network; the surfaces under

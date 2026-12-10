@@ -15,17 +15,23 @@ from utils.permissions import (
 
 
 async def _get_permission_level(guild_id: int, user_id: int) -> str | None:
-    # Preserve the Dashboard's established trusted-developer bypass (including
-    # its public, patchable predicate) and fail closed outside installed guilds.
+    # Trusted developer / super admin: developer bypass is scoped strictly to
+    # guilds where the bot is currently installed. Evaluated atomically via
+    # check_bot_guild_access_atomic to ensure synchronization validity.
     if is_trusted_super_admin(user_id):
-        if await check_bot_guild_access_atomic(guild_id) == GuildAccessState.INSTALLED:
+        access_state = await check_bot_guild_access_atomic(guild_id)
+        if access_state == GuildAccessState.INSTALLED:
             return LEVEL_OWNER
+        # Fail closed on CONFIRMED_NO_ACCESS or INDETERMINATE (returns None -> 403 Forbidden)
         return None
-    # Persisted grants use the same stale synchronized-owner rules as Discord.
-    if await check_bot_guild_access_atomic(guild_id) != GuildAccessState.INSTALLED:
-        return None
-    from utils.permissions import get_user_permission_level
-    return await get_user_permission_level(guild_id, user_id, db_path=DB_PATH)
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute("""
+            SELECT permission_level FROM dashboard_users
+            WHERE guild_id = ? AND user_id = ? AND enabled = 1
+        """, (guild_id, user_id))
+        row = await cursor.fetchone()
+    return row[0] if row else None
 
 
 async def _log_audit(guild_id: int, user_id: int, display_name: str,

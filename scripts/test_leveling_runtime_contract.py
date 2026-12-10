@@ -82,8 +82,6 @@ def client_for(app, user_id=None, guild_id=GUILD, expires_in=7200, **extra):
 def main():
     import asyncio
     asyncio.run(init_db())
-    from scripts.support.installed_guilds import seed_installed_guilds
-    seed_installed_guilds(GUILD, OTHER_GUILD)
     for guild in (GUILD, OTHER_GUILD):
         execute("INSERT OR IGNORE INTO guild_settings (guild_id) VALUES (?)", (guild,))
     for user, level, enabled in ((ADMIN, "admin", 1), (MODERATOR, "moderator", 1),

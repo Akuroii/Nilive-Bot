@@ -80,9 +80,11 @@ def _try_reserve_backup_slot():
     the daily automated backup (which runs in the separate bot process
     and never touches this endpoint) correctly doesn't count against it.
 
-    The Dashboard runs under Gunicorn with one worker and multiple threads,
-    so this lock is required for concurrent requests. It remains correct
-    without relying on Flask's former single-threaded development server.
+    Lock isn't exploitable today — dashboard/app.py's app.run() doesn't
+    pass threaded=True, so requests are handled one at a time under the
+    Flask dev server it currently runs on — but costs nothing and stays
+    correct if that changes (threaded=True, or a real multi-worker WSGI
+    server later).
     """
     global _last_backup_trigger_at
     with _backup_trigger_lock:

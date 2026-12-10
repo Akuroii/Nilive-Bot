@@ -9,7 +9,6 @@ import aiosqlite
 from database import DB_PATH
 from utils.emoji import CHECK_EMOJI
 from utils.task_lifecycle import ensure_started, wait_until_client_ready
-from utils.backup_restore import verify_sqlite_database
 
 # FEATURE (dark-fixes pass #2): backup_log had a schema (database.py)
 # with zero implementation anywhere — no backup mechanism existed at
@@ -67,13 +66,6 @@ async def _do_backup() -> dict:
         async with aiosqlite.connect(dest_path) as dst:
             await src.backup(dst)
 
-    verification = await verify_sqlite_database(dest_path)
-    if not verification["ok"]:
-        try:
-            os.remove(dest_path)
-        except OSError:
-            pass
-        raise RuntimeError(f"Backup failed integrity_check: {verification['results']}")
     size_bytes = os.path.getsize(dest_path)
 
     async with aiosqlite.connect(DB_PATH) as db:
@@ -92,23 +84,15 @@ async def _do_backup() -> dict:
     if SECONDARY_BACKUP_DIR:
         try:
             os.makedirs(SECONDARY_BACKUP_DIR, exist_ok=True)
-            secondary_path = os.path.join(SECONDARY_BACKUP_DIR, filename)
-            shutil.copy2(dest_path, secondary_path)
-            secondary_check = await verify_sqlite_database(secondary_path)
-            if not secondary_check["ok"]:
-                raise RuntimeError(f"Secondary backup failed integrity_check: {secondary_check['results']}")
+            shutil.copy2(dest_path, os.path.join(SECONDARY_BACKUP_DIR, filename))
             secondary_ok = True
         except Exception as e:
             print(f"[BACKUP] Secondary copy to {SECONDARY_BACKUP_DIR} failed: {e}")
-            try:
-                os.remove(os.path.join(SECONDARY_BACKUP_DIR, filename))
-            except OSError:
-                pass
             secondary_ok = False
 
     await _prune_old_backups()
     return {"filename": filename, "size_bytes": size_bytes,
-            "secondary_ok": secondary_ok, "verified": True}
+            "secondary_ok": secondary_ok}
 
 
 async def _prune_old_backups():

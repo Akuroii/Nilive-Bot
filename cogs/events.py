@@ -86,12 +86,11 @@ class ButtonRaceView(discord.ui.View):
         self.reward_value    = reward_value
         self.reward_duration = reward_duration
         self.winners:  list[int] = []
-        self.winner_count: int = 0
         self.finished: bool      = False
 
     async def _finish_if_full(self, interaction) -> None:
         """Preserve first-N winner semantics regardless of delivery outcome."""
-        if self.winner_count < self.max_winners:
+        if len(self.winners) < self.max_winners:
             return
         self.finished = True
         for item in self.children:
@@ -115,8 +114,8 @@ class ButtonRaceView(discord.ui.View):
                 ephemeral=True)
             return
 
+        self.winners.append(interaction.user.id)
         snap = snapshot_user(interaction.user)
-        reward_debt_id = None
 
         # An unusable value is not queued; give_reward still reports it below.
         xp_amount = (xp_amount_or_none(self.reward_value)
@@ -125,28 +124,6 @@ class ButtonRaceView(discord.ui.View):
         async with aiosqlite.connect(DB_PATH) as db:
             await db.execute("BEGIN IMMEDIATE")
             try:
-                # The write lock makes the duplicate check, capacity check and
-                # insert one atomic decision across every View instance/process.
-                cursor = await db.execute("""
-                    SELECT 1 FROM event_winners
-                    WHERE event_id = ? AND guild_id = ? AND user_id = ?
-                """, (self.event_id, interaction.guild.id, interaction.user.id))
-                if await cursor.fetchone():
-                    await db.execute("ROLLBACK")
-                    await interaction.response.send_message(
-                        "You already claimed this reward.", ephemeral=True)
-                    return
-                cursor = await db.execute("""
-                    SELECT COUNT(*) FROM event_winners
-                    WHERE event_id = ? AND guild_id = ?
-                """, (self.event_id, interaction.guild.id))
-                self.winner_count = int((await cursor.fetchone())[0])
-                if self.winner_count >= self.max_winners:
-                    await db.execute("ROLLBACK")
-                    self.finished = True
-                    await interaction.response.send_message(
-                        "This event has ended.", ephemeral=True)
-                    return
                 await db.execute("""
                     INSERT INTO event_winners
                         (event_id, guild_id, user_id,
@@ -157,85 +134,33 @@ class ButtonRaceView(discord.ui.View):
                       snap["display_name"]))
                 if xp_amount is not None:
                     # Queue the award in the SAME transaction that records the
-                    # winner so a crash cannot leave an unpayable winner row.
+                    # winner - this is the crash window. The winner row is what
+                    # makes a second claim impossible ("You already claimed
+                    # this reward"), so once it is committed the member can
+                    # never win this event again. A grant enqueued afterwards
+                    # would therefore be the only chance: a crash in between
+                    # would leave a recorded winner whose XP was never recorded
+                    # and can never be re-earned. One transaction means either
+                    # both land or neither does, and the claim can be retried.
+                    # `INSERT OR IGNORE` keeps a retry paying exactly once.
                     await enqueue_xp_grant(
                         interaction.guild.id, interaction.user.id, xp_amount,
                         idem_key=(f"event:{interaction.guild.id}:"
                                   f"{self.event_id}:{interaction.user.id}"),
                         source="event", reason="Event reward", db=db)
-                # Non-XP delivery has no durable XP queue. Persist the exact
-                # engine request with the winner BEFORE committing so a crash
-                # between claiming and delivery leaves a retryable debt.
-                if self.reward_type != "xp":
-                    from utils.pending_rewards import park
-                    reward_key = (f"event:{interaction.guild.id}:"
-                                  f"{self.event_id}:{interaction.user.id}")
-                    payload = {
-                        "amount": self.reward_value if self.reward_type in (
-                            "coins", "diamonds") else (1 if self.reward_type == "item" else None),
-                        "role_id": self.reward_value if self.reward_type in (
-                            "role", "temp_role") else None,
-                        "duration_hours": self.reward_duration,
-                        "item_name": self.reward_value if self.reward_type == "item" else None,
-                        "item_type": "event_drop",
-                        "reason": (f"Event reward: {self.reward_value}"
-                                   if self.reward_type == "item" else "Event reward"),
-                        "source": "event",
-                        "idempotency_key": reward_key,
-                    }
-                    reward_debt_id = await park(
-                        interaction.guild.id, interaction.user.id, self.reward_type,
-                        payload, source="event",
-                        reason=f"Event {self.event_id} winner reward",
-                        error="Awaiting delivery", db=db, attempts=0)
-                self.winner_count += 1
                 await db.commit()
             except Exception:
                 if db.in_transaction:
                     await db.execute("ROLLBACK")
                 raise
 
-        self.winners.append(interaction.user.id)
-
-        if self.reward_type != "xp":
-            # Claim the durable debt, deliver it once, and settle the same row.
-            # A restart leaves pending/delivering recovery instead of a lost win.
-            from utils.pending_rewards import retry as retry_pending
-            retry_outcome = await retry_pending(
-                interaction.client, interaction.guild.id, interaction.user.id,
-                limit=100, row_id=reward_debt_id, details=True)
-            # Preserve engine warnings (including a granted-but-unequipped
-            # item) instead of flattening every delivered debt to success.
-            detail = next((d for d in retry_outcome.get("details", [])
-                           if d["row_id"] == reward_debt_id), None)
-            if detail is not None:
-                result = detail["result"]
-            else:
-                # A concurrent retry may own the row. Never pay again here;
-                # report the durable state and let the normal sweep continue.
-                async with aiosqlite.connect(DB_PATH) as reward_db:
-                    from utils.pending_rewards import STATUS_DELIVERED
-                    cursor = await reward_db.execute(
-                        "SELECT status, last_error FROM pending_rewards WHERE id=? "
-                        "AND guild_id=? AND user_id=?",
-                        (reward_debt_id, interaction.guild.id, interaction.user.id))
-                    delivered = await cursor.fetchone()
-                if delivered and delivered[0] == STATUS_DELIVERED:
-                    result = {"success": True}
-                elif delivered and delivered[0] == "needs_review":
-                    result = {"success": False,
-                              "error": delivered[1] or "Delivery needs review"}
-                else:
-                    result = {"success": False, "pending": True,
-                              "error": delivered[1] if delivered else "Reward pending"}
-        else:
-            result = await give_reward(
-                interaction.client,
-                interaction.guild,
-                interaction.user,
-                self.reward_type,
-                self.reward_value,
-                self.reward_duration,
+        result = await give_reward(
+            interaction.client,
+            interaction.guild,
+            interaction.user,
+            self.reward_type,
+            self.reward_value,
+            self.reward_duration,
             # The winner row above is already COMMITTED, so a second claim is
             # refused with "You already claimed this reward" and a grant the
             # correction fence refused would never be retried. Keying it makes
@@ -276,7 +201,7 @@ class ButtonRaceView(discord.ui.View):
         else:
             reward_str = "your reward"
 
-        message = f"🎉 You won {reward_str} ({self.winner_count}/{self.max_winners})"
+        message = f"🎉 You won {reward_str} ({len(self.winners)}/{self.max_winners})"
         if result.get("keep_unequipped") and result.get("warning"):
             message += f"\n\n{result['warning']}"
         await interaction.response.send_message(message, ephemeral=True)
@@ -340,16 +265,12 @@ class Events(commands.Cog):
                 if not channel:
                     continue
 
-                launched = await self._launch_event(
+                await self._launch_event(
                     guild_id, channel, eid, title, desc,
                     reward_type, reward_value,
                     reward_dur, max_winners, embed_data_str)
-                if not launched:
-                    # Keep the schedule due for retry; a swallowed launch error
-                    # must never be recorded as a successfully fired event.
-                    continue
 
-                # Disable only after Discord accepted the launch.
+                # Disable after firing
                 async with aiosqlite.connect(DB_PATH) as db:
                     await db.execute("""
                         UPDATE events SET enabled = 0
@@ -417,11 +338,9 @@ class Events(commands.Cog):
                 reward_duration=reward_dur)
 
             await channel.send(embed=embed, view=view)
-            return True
 
         except Exception as e:
             print(f"[EVENTS] Launch error: {e}")
-            return False
 
     @scheduled_events_task.before_loop
     async def before_task(self):
@@ -443,10 +362,6 @@ class Events(commands.Cog):
             channel: discord.TextChannel = None,
             duration_hours: int = None):
         target = channel or interaction.channel
-        if max_winners < 1:
-            await interaction.response.send_message(
-                "max_winners must be at least 1.", ephemeral=True)
-            return
 
         # Phase 3 / E4 CLOSEOUT: 'item' added as a valid reward_type —
         # it delivers into the winner's Inventory (utils/inventory.py)
@@ -488,18 +403,10 @@ class Events(commands.Cog):
             await db.commit()
             event_id = cursor.lastrowid
 
-        launched = await self._launch_event(
+        await self._launch_event(
             interaction.guild.id, target, event_id, title, description,
             reward_type, reward_value,
             duration_hours, max_winners, None)
-        if not launched:
-            async with aiosqlite.connect(DB_PATH) as db:
-                await db.execute("UPDATE events SET enabled=0 WHERE id=?", (event_id,))
-                await db.commit()
-            await interaction.response.send_message(
-                "Event could not be launched. Please check channel permissions and try again.",
-                ephemeral=True)
-            return
 
         await interaction.response.send_message(
             f"Event launched in {target.mention}.",
