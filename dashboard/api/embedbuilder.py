@@ -23,7 +23,7 @@ from dashboard.api import api_bp
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit, quote
 from utils.discord_limits import (ATTACHMENTS_MAX, CLOUD_ATTACHMENT_TOTAL_BYTES_MAX,
-                                  CLOUD_UPLOAD_REQUEST_BYTES_MAX, guild_attachment_file_bytes)
+                                  CLOUD_UPLOAD_REQUEST_BYTES_MAX, MESSAGE_REQUEST_BYTES_MAX, guild_attachment_file_bytes)
 from utils import app_emoji_cache
 from utils.emoji import parse_emoji_input
 from utils.action_menus import (
@@ -212,6 +212,10 @@ def _limit_concurrent_embed_upload(f):
     return guarded
 
 
+class _MultipartRequestTooLarge(Exception):
+    pass
+
+
 def _send_small_multipart(channel_id, bot_token, payload, file_info):
     """Official Create Message fallback; disk-spooled and bounded by caller."""
     boundary = "nero-" + secrets.token_hex(24)
@@ -233,8 +237,8 @@ def _send_small_multipart(channel_id, bot_token, payload, file_info):
         write(f'--{boundary}--\r\n')
         size = body.tell()
         # Discord's official Create Message request cap is 25 MiB.
-        if size > 25 * 1024 * 1024:
-            raise ValueError("Multipart request exceeds Discord's request limit")
+        if size > MESSAGE_REQUEST_BYTES_MAX:
+            raise _MultipartRequestTooLarge
         body.seek(0)
         return _req.post(f"https://discord.com/api/v10/channels/{channel_id}/messages",
                          headers={"Authorization": f"Bot {bot_token}",
@@ -488,9 +492,10 @@ def api_embedbuilder_send():
         for _, name, size in file_info:
             if size > file_limit:
                 return jsonify({"success": False, "error": f"{name} exceeds this server's per-file limit of {file_limit // (1024 * 1024)} MiB."}), 400
-        # The official multipart fallback is confined to the conservative default
-        # per-message budget, and only before any file PUT or message creation.
-        can_fallback = sum(size for _, _, size in file_info) <= 20 * 1024 * 1024
+        # The official multipart fallback is allowed only within the legacy file
+        # budget, before any file PUT or message creation. Its complete body
+        # is checked separately against Discord's 25 MiB request limit.
+        can_fallback = sum(size for _, _, size in file_info) <= MESSAGE_REQUEST_BYTES_MAX
         try:
             url_response = _req.post(
                 f"https://discord.com/api/v10/channels/{channel_id}/attachments",
@@ -544,6 +549,9 @@ def api_embedbuilder_send():
                 f"https://discord.com/api/v10/channels/{channel_id}/messages",
                 headers={"Authorization": f"Bot {bot_token}", "Content-Type": "application/json"},
                 json=discord_payload, timeout=15, allow_redirects=False)
+    except _MultipartRequestTooLarge:
+        # The body was measured before contacting Create Message.
+        return jsonify({"success": False, "error": "Multipart request exceeds Discord's 25 MiB request limit."}), 413
     except Exception:
         # Message creation may have succeeded. Never switch send method here.
         return jsonify({"success": False, "uncertain": True, "error": "Discord's response was not received. The message may have been sent; retry unchanged with the same nonce."}), 502

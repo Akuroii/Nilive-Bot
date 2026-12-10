@@ -199,11 +199,11 @@ class CloudUploads(unittest.TestCase):
         finally:
             response.request.environ['wsgi.input'].close()
 
-    def test_fallback_only_before_put_and_below_default_budget(self):
+    def test_fallback_only_before_put_and_below_legacy_budget(self):
         self.slot_timeout = True
         self.assertTrue(self.send([('a.png', 4)]).json['success'])
         self.assertEqual(len(self.multipart_received), 1)
-        self.assertFalse(self.send([('large.png', 20 * 1024 * 1024 + 1)]).json['success'])
+        self.assertFalse(self.send([('large.png', 25 * 1024 * 1024 + 1)]).json['success'])
         self.assertEqual(len(self.multipart_received), 1)
         self.slot_timeout = False; self.put_status = 500
         self.assertFalse(self.send([('a.png', 4)]).json['success'])
@@ -219,6 +219,38 @@ class CloudUploads(unittest.TestCase):
         self.url_status = 429
         self.assertFalse(self.send([('b.png', 1)]).json['success'])
         self.assertEqual(len(self.multipart_received), 1)
+
+    def test_fallback_default_tier_accepts_20_mib_file(self):
+        self.tier = 0
+        self.url_status = 404
+        result = self.send([('default.png', 20 * 1024 * 1024)])
+        self.assertTrue(result.json['success'])
+        self.assertEqual(len(self.multipart_received[-1][1][0][1]), 20 * 1024 * 1024)
+
+    def test_fallback_above_20_mib_within_request_limit(self):
+        self.url_status = 404
+        result = self.send([('large.png', 21 * 1024 * 1024), ('small.png', 1)])
+        self.assertTrue(result.json['success'])
+        self.assertEqual([len(data) for _, data in self.multipart_received[-1][1]], [21 * 1024 * 1024, 1])
+        message_calls = [kwargs for url, kwargs in self.calls if url.endswith('/messages')]
+        self.assertEqual(len(message_calls), 1)
+        self.assertLessEqual(int(message_calls[0]['headers']['Content-Length']), 25 * 1024 * 1024)
+
+    def test_fallback_rejects_oversized_multipart_before_message(self):
+        self.url_status = 404
+        result = self.send([('large.png', 25 * 1024 * 1024)])
+        self.assertEqual(result.status_code, 413)
+        self.assertNotIn('uncertain', result.json)
+        self.assertEqual(self.multipart_received, [])
+        self.assertFalse(any(url.endswith('/messages') for url, _ in self.calls))
+
+    def test_fallback_still_obeys_per_file_guild_limit(self):
+        self.tier = 0
+        self.url_status = 404
+        result = self.send([('large.png', 20 * 1024 * 1024 + 1)])
+        self.assertFalse(result.json['success'])
+        self.assertEqual(self.multipart_received, [])
+        self.assertFalse(self.calls)
 
     def test_fallback_timeout_is_uncertain_without_second_attempt(self):
         self.url_status = 405
