@@ -30,6 +30,7 @@ import os
 import sys
 import time
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -65,6 +66,11 @@ def _mock_discord_roles():
 class TestRoleHardeningAndInteractions(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         await reset_database()
+        now = datetime.now(timezone.utc).isoformat()
+        execute("INSERT OR REPLACE INTO bot_guilds(guild_id,name,icon,owner_id,member_count,synced_at) VALUES (?,?,NULL,?,0,?)",
+                (GUILD, "Role hardening guild", USER, now))
+        for key in ("guilds_synced", "bot_sync_lease"):
+            execute("INSERT OR REPLACE INTO bot_sync_state(key,value,updated_at) VALUES (?,'1',?)", (key, now))
         execute(
             "INSERT OR REPLACE INTO dashboard_users (guild_id, user_id, permission_level, enabled) "
             "VALUES (?, ?, 'owner', 1)",

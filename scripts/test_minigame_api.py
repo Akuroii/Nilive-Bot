@@ -100,6 +100,8 @@ def seed_user(user_id, guild_id, level):
 seed_user(USER_A, GUILD_A, "admin")
 seed_user(USER_B, GUILD_B, "admin")
 seed_user(USER_MOD, GUILD_A, "moderator")
+from scripts.support.installed_guilds import seed_installed_guilds  # noqa: E402
+seed_installed_guilds(GUILD_A, GUILD_B)
 
 A = make_client(USER_A, GUILD_A, "adminA")
 B = make_client(USER_B, GUILD_B, "adminB")

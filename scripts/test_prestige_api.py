@@ -78,6 +78,8 @@ def seed_user(user_id, guild_id, level):
 
 
 seed_user(USER_A, GUILD_A, "admin")
+from scripts.support.installed_guilds import seed_installed_guilds  # noqa: E402
+seed_installed_guilds(GUILD_A)
 A = make_client(USER_A, GUILD_A)
 
 

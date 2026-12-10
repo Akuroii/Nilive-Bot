@@ -11,7 +11,7 @@ No Flask, no Jinja, no Discord connection:
 
 Covers:
 
-    afk lives under the "Utility & Trade" category (and nowhere else)
+    afk lives under the "Prefix commands" category (and nowhere else)
     metadata marks it a prefix command with params ["reason"]
     usage renders exactly "!afk [reason]" (prefix) while other commands keep
         their "/cmd [param]" rendering
@@ -47,13 +47,43 @@ def check(name, cond, extra=""):
 
 
 def literal_dict(source: str, name: str) -> dict:
+    """Read a registry without importing Flask; handle its label-map projection."""
     tree = ast.parse(source)
+    result = None
     for node in ast.walk(tree):
-        if (isinstance(node, ast.Assign) and len(node.targets) == 1
-                and isinstance(node.targets[0], ast.Name)
-                and node.targets[0].id == name):
-            return ast.literal_eval(node.value)
-    raise AssertionError(f"{name} assignment not found")
+        if not (isinstance(node, ast.Assign) and len(node.targets) == 1):
+            continue
+        target = node.targets[0]
+        if isinstance(target, ast.Name) and target.id == name:
+            value = node.value
+            if isinstance(value, ast.DictComp) and len(value.generators) == 1:
+                iterator = value.generators[0].iter
+                if isinstance(iterator, ast.Call):
+                    iterator = iterator.func
+                base_name = (iterator.id if isinstance(iterator, ast.Name)
+                             else iterator.value.id if isinstance(iterator, ast.Attribute)
+                             and isinstance(iterator.value, ast.Name) else None)
+            else:
+                base_name = None
+            if base_name:
+                try:
+                    base = literal_dict(source, base_name)
+                except AssertionError:
+                    # The label map is imported from the stdlib-only catalog.
+                    catalog = open(os.path.join(ROOT, "utils", "command_catalog.py"),
+                                   encoding="utf-8").read()
+                    base = literal_dict(catalog, "GROUPS")
+                result = {group: list(names) for group, names in base.items()}
+            else:
+                result = ast.literal_eval(value)
+        # The registry appends a literal prefix-command category after projection.
+        if (result is not None and isinstance(target, ast.Subscript)
+                and isinstance(target.value, ast.Name)
+                and target.value.id == name):
+            result[ast.literal_eval(target.slice)] = ast.literal_eval(node.value)
+    if result is None:
+        raise AssertionError(f"{name} assignment not found")
+    return result
 
 
 def main():
@@ -64,8 +94,8 @@ def main():
     categories = literal_dict(app_source, "COMMAND_CATEGORIES")
     metadata = literal_dict(app_source, "COMMAND_METADATA")
 
-    check("afk is registered under 'Utility & Trade'",
-          "afk" in categories.get("Utility & Trade", []))
+    check("afk is registered under the prefix-command category",
+          "afk" in categories.get("Prefix commands", []))
     check("afk appears in exactly one category",
           sum("afk" in cmds for cmds in categories.values()) == 1)
 

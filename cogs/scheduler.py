@@ -1,4 +1,5 @@
 import re
+import uuid
 import json
 import discord
 from datetime import datetime, timedelta, timezone
@@ -23,6 +24,13 @@ from utils.task_lifecycle import ensure_started, wait_until_client_ready
 
 WHEN_RELATIVE_RE = re.compile(r"^(\d+)\s*([mhd])$", re.IGNORECASE)
 REPEAT_TYPES = ("none", "hourly", "daily", "weekly")
+# Bound stored/admin-supplied intervals so datetime arithmetic and catch-up
+# skipping remain finite. These limits allow roughly ten years of repeats.
+MAX_REPEAT_INTERVALS = {"hourly": 87_600, "daily": 3_650, "weekly": 520}
+# A worker that died mid-send releases its row for recovery. Live workers keep
+# renewing nothing: sends are bounded, and this grace prevents a second process
+# from immediately replaying an in-flight Discord request.
+SEND_LEASE_SECONDS = 120
 
 
 def parse_when(when: str) -> datetime | None:
@@ -63,15 +71,29 @@ def compute_next_send(current_send_at: datetime, repeat_type: str,
     """
     if repeat_type not in ("hourly", "daily", "weekly"):
         return None
-    interval = max(1, repeat_interval or 1)
+    try:
+        interval = int(repeat_interval or 1)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("repeat_interval must be an integer") from exc
+    maximum = MAX_REPEAT_INTERVALS[repeat_type]
+    if isinstance(repeat_interval, bool) or not 1 <= interval <= maximum:
+        raise ValueError(
+            f"repeat_interval for {repeat_type} must be between 1 and {maximum}")
     step = {"hourly": timedelta(hours=interval),
             "daily": timedelta(days=interval),
             "weekly": timedelta(weeks=interval)}[repeat_type]
 
-    next_at = current_send_at + step
+    if current_send_at.tzinfo is None:
+        current_send_at = current_send_at.replace(tzinfo=timezone.utc)
     now = datetime.now(timezone.utc)
-    while next_at <= now:
-        next_at += step
+    try:
+        next_at = current_send_at + step
+        if next_at <= now:
+            # Arithmetic skip rather than one loop iteration per missed slot.
+            skipped = (now - next_at) // step + 1
+            next_at += step * skipped
+    except OverflowError as exc:
+        raise ValueError("repeat schedule exceeds datetime range") from exc
     return next_at
 
 
@@ -124,70 +146,206 @@ class Scheduler(commands.Cog):
         now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
         async with aiosqlite.connect(DB_PATH) as db:
             cursor = await db.execute("""
-                SELECT id, guild_id, channel_id, message_text, embed_data,
-                       send_at, repeat_type, repeat_interval
-                FROM scheduled_messages
+                SELECT id FROM scheduled_messages
                 WHERE enabled = 1 AND send_at <= ?
+                ORDER BY send_at, id
             """, (now,))
-            due = await cursor.fetchall()
+            due_ids = [row[0] for row in await cursor.fetchall()]
 
-        for (row_id, guild_id, channel_id, message_text, embed_data,
-             send_at_str, repeat_type, repeat_interval) in due:
-            sent_ok = await self._fire(row_id, channel_id, message_text, embed_data)
-            if not sent_ok:
-                # BUGFIX (caught by testing, not review): don't advance
-                # send_at / disable the row on a failed send (deleted
-                # channel, missing permissions, etc). The original
-                # version marked the message as "sent" regardless of
-                # whether it actually went out, silently losing it
-                # forever with only a console log line as a trace.
-                # Leaving state untouched means it retries next tick —
-                # this will retry forever for a permanently-deleted
-                # channel, which is a real tradeoff (log spam over
-                # silent data loss), but losing a message an admin
-                # scheduled is the worse failure mode of the two.
-                continue
+        for row_id in due_ids:
+            # A lease makes the occurrence unavailable to other workers. It is
+            # consumed only after a verified send; definite failures release it,
+            # and expired leases are recovered after restart.
+            claimed = None
+            try:
+                claimed = await self._claim_due(row_id)
+                if not claimed:
+                    continue
+                outcome = await self._fire(
+                    row_id, claimed["channel_id"], claimed["message_text"],
+                    claimed["embed_data"])
+                if outcome == "sent":
+                    await self._mark_sent(row_id, claimed["claim_token"])
+                elif outcome == "failed":
+                    await self._restore_after_failure(claimed)
+                # Ambiguous outcomes keep the lease. Expiry recovery may replay
+                # an occurrence Discord accepted but did not acknowledge; this
+                # is the explicit at-least-once recovery tradeoff.
+            except Exception as e:
+                # One malformed row or transient DB error must never kill the
+                # loop for every guild. If a claim was already committed, do
+                # not restore blindly: the send outcome may be uncertain.
+                print(f"[SCHEDULER] Task {row_id} failed: {e}")
 
-            send_at_dt = datetime.strptime(
-                send_at_str, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
-            next_at = compute_next_send(send_at_dt, repeat_type, repeat_interval)
+    @staticmethod
+    def _lease(raw) -> dict | None:
+        try:
+            value = json.loads(raw) if raw and str(raw).startswith("{") else None
+            return value if isinstance(value, dict) and value.get("state") == "sending" else None
+        except (TypeError, ValueError):
+            return None
 
-            async with aiosqlite.connect(DB_PATH) as db:
-                if next_at:
-                    await db.execute("""
-                        UPDATE scheduled_messages
-                        SET last_sent = ?, send_at = ?
-                        WHERE id = ?
-                    """, (now, next_at.strftime("%Y-%m-%d %H:%M:%S"), row_id))
-                else:
-                    # One-off message — disable rather than delete, so
-                    # /schedule_list history still shows it fired.
-                    await db.execute("""
-                        UPDATE scheduled_messages
-                        SET last_sent = ?, enabled = 0
-                        WHERE id = ?
-                    """, (now, row_id))
+    async def _recover_claim(self, db, row_id: int, raw) -> bool:
+        """Finish an expired claim. Return True when the row remains due.
+
+        A crash before Discord accepted the request must not lose the occurrence.
+        Recovery advances repeating schedules arithmetically (never a burst) and
+        restores one-shot rows. enabled=0 always wins over stale recovery.
+        """
+        lease = self._lease(raw)
+        if not lease:
+            return False
+        started = datetime.fromisoformat(lease["started_at"])
+        if datetime.now(timezone.utc) - started < timedelta(seconds=SEND_LEASE_SECONDS):
+            return False
+        previous_send_at = lease["previous_send_at"]
+        cursor = await db.execute(
+            "SELECT repeat_type, repeat_interval FROM scheduled_messages WHERE id=?",
+            (row_id,))
+        row = await cursor.fetchone()
+        next_at = None
+        if row and row[0] != "none":
+            next_at = compute_next_send(
+                datetime.strptime(previous_send_at, "%Y-%m-%d %H:%M:%S").replace(
+                    tzinfo=timezone.utc), row[0], row[1])
+        await db.execute(
+            "UPDATE scheduled_messages SET send_at=?, last_sent=?, enabled=1 "
+            "WHERE id=? AND enabled=1 AND last_sent=?",
+            ((next_at or datetime.strptime(previous_send_at, "%Y-%m-%d %H:%M:%S")
+              ).strftime("%Y-%m-%d %H:%M:%S") if next_at else previous_send_at,
+             lease.get("previous_last_sent"), row_id, raw))
+        return next_at is None
+
+    async def _claim_due(self, row_id: int) -> dict | None:
+        """Lease one due occurrence without consuming it before the send."""
+        now = datetime.now(timezone.utc)
+        async with aiosqlite.connect(DB_PATH, timeout=10) as db:
+            await db.execute("BEGIN IMMEDIATE")
+            try:
+                cursor = await db.execute(
+                    "SELECT guild_id, channel_id, message_text, embed_data, "
+                    "send_at, repeat_type, repeat_interval, last_sent, enabled "
+                    "FROM scheduled_messages WHERE id=? AND enabled=1 AND send_at<=?",
+                    (row_id, now.strftime("%Y-%m-%d %H:%M:%S")))
+                row = await cursor.fetchone()
+                if not row:
+                    await db.rollback()
+                    return None
+                (guild_id, channel_id, message_text, embed_data, send_at_str,
+                 repeat_type, repeat_interval, last_sent, enabled) = row
+                if self._lease(last_sent):
+                    await self._recover_claim(db, row_id, last_sent)
+                    await db.commit()
+                    return None
+                try:
+                    # Validate before sending a row whose completion could
+                    # never be recorded. A poison schedule is disabled.
+                    compute_next_send(
+                        datetime.strptime(send_at_str, "%Y-%m-%d %H:%M:%S").replace(
+                            tzinfo=timezone.utc), repeat_type, repeat_interval)
+                except (TypeError, ValueError) as exc:
+                    await db.execute(
+                        "UPDATE scheduled_messages SET enabled=0, last_sent=? WHERE id=?",
+                        (f"invalid schedule: {exc}", row_id))
+                    await db.commit()
+                    print(f"[SCHEDULER] Disabled invalid task {row_id}: {exc}")
+                    return None
+                token = uuid.uuid4().hex
+                lease = json.dumps({
+                    "state": "sending", "token": token,
+                    "started_at": now.isoformat(),
+                    "previous_send_at": send_at_str,
+                    "previous_last_sent": last_sent,
+                }, separators=(",", ":"))
+                cursor = await db.execute(
+                    "UPDATE scheduled_messages SET last_sent=? "
+                    "WHERE id=? AND enabled=1 AND send_at<=? AND last_sent IS ?",
+                    (lease, row_id, now.strftime("%Y-%m-%d %H:%M:%S"), last_sent))
+                if cursor.rowcount != 1:
+                    await db.rollback()
+                    return None
                 await db.commit()
+                return {
+                    "id": row_id, "guild_id": guild_id, "channel_id": channel_id,
+                    "message_text": message_text, "embed_data": embed_data,
+                    "send_at": send_at_str, "repeat_type": repeat_type,
+                    "repeat_interval": repeat_interval, "claim_token": token,
+                    "lease": lease,
+                }
+            except Exception:
+                if db.in_transaction:
+                    await db.rollback()
+                raise
+
+    async def _mark_sent(self, row_id: int, claim_token: str) -> None:
+        """Consume only the occurrence owned by this exact lease."""
+        now = datetime.now(timezone.utc)
+        async with aiosqlite.connect(DB_PATH, timeout=10) as db:
+            await db.execute("BEGIN IMMEDIATE")
+            try:
+                cursor = await db.execute(
+                    "SELECT last_sent, send_at, repeat_type, repeat_interval, enabled "
+                    "FROM scheduled_messages WHERE id=? AND enabled=1", (row_id,))
+                row = await cursor.fetchone()
+                lease = self._lease(row[0]) if row else None
+                if not lease or lease.get("token") != claim_token:
+                    await db.rollback()
+                    return
+                next_at = compute_next_send(
+                    datetime.strptime(row[1], "%Y-%m-%d %H:%M:%S").replace(
+                        tzinfo=timezone.utc), row[2], row[3])
+                await db.execute(
+                    "UPDATE scheduled_messages SET send_at=?, last_sent=?, enabled=? "
+                    "WHERE id=? AND enabled=1 AND last_sent=?",
+                    ((next_at.strftime("%Y-%m-%d %H:%M:%S") if next_at else row[1]),
+                     now.strftime("%Y-%m-%d %H:%M:%S"), 1 if next_at else 0,
+                     row_id, row[0]))
+                await db.commit()
+            except Exception:
+                if db.in_transaction:
+                    await db.rollback()
+                raise
+
+    async def _restore_after_failure(self, claimed: dict) -> None:
+        """Restore a definite failure only if its lease still owns the row."""
+        async with aiosqlite.connect(DB_PATH, timeout=10) as db:
+            lease = self._lease(claimed["lease"])
+            cursor = await db.execute(
+                "UPDATE scheduled_messages SET send_at=?, last_sent=? "
+                "WHERE id=? AND enabled=1 AND last_sent=?",
+                (lease["previous_send_at"], lease.get("previous_last_sent"),
+                 claimed["id"], claimed["lease"]))
+            await db.commit()
+            if cursor.rowcount != 1:
+                print(f"[SCHEDULER] Could not restore failed task {claimed['id']}; "
+                      "it was cancelled or superseded")
 
     async def _fire(self, row_id: int, channel_id: int,
-                     message_text: str | None, embed_data: str | None) -> bool:
-        channel = self.bot.get_channel(channel_id)
-        if channel is None:
-            print(f"[SCHEDULER] Skipped scheduled message {row_id}: "
-                  f"channel {channel_id} not found (deleted or bot removed?) — will retry")
-            return False
-        embed = None
-        if embed_data:
-            try:
-                embed = discord.Embed.from_dict(json.loads(embed_data))
-            except Exception as e:
-                print(f"[SCHEDULER] Bad embed_data for scheduled message {row_id}: {e}")
+                     message_text: str | None, embed_data: str | None) -> str:
         try:
-            await channel.send(content=message_text or None, embed=embed)
-            return True
+            channel = self.bot.get_channel(channel_id)
+            if channel is None:
+                print(f"[SCHEDULER] Skipped scheduled message {row_id}: "
+                      f"channel {channel_id} not found (deleted or bot removed?) — will retry")
+                return "failed"
+            embed = None
+            if embed_data:
+                try:
+                    embed = discord.Embed.from_dict(json.loads(embed_data))
+                except Exception as e:
+                    print(f"[SCHEDULER] Bad embed_data for scheduled message {row_id}: {e}")
+                    return "failed"
+            await channel.send(
+                content=message_text or None, embed=embed,
+                allowed_mentions=discord.AllowedMentions.none())
+            return "sent"
+        except (discord.NotFound, discord.Forbidden) as e:
+            print(f"[SCHEDULER] Scheduled message {row_id} definitively rejected: {e} — will retry")
+            return "failed"
         except Exception as e:
-            print(f"[SCHEDULER] Failed to send scheduled message {row_id}: {e} — will retry")
-            return False
+            print(f"[SCHEDULER] Scheduled message {row_id} has an uncertain send outcome: {e} — "
+                  "keeping the at-most-once claim to avoid a duplicate")
+            return "uncertain"
 
     @check_scheduled.before_loop
     async def before_check_scheduled(self):
@@ -217,7 +375,10 @@ class Scheduler(commands.Cog):
                                channel: discord.TextChannel, message: str, when: str,
                                repeat: app_commands.Choice[str] = None,
                                repeat_interval: int = 1):
-        send_at = parse_when(when)
+        try:
+            send_at = parse_when(when)
+        except (OverflowError, ValueError):
+            send_at = None
         if send_at is None:
             await interaction.response.send_message(
                 "Couldn't parse that time. Use relative shorthand like `30m`, `2h`, `3d`, "
@@ -225,8 +386,20 @@ class Scheduler(commands.Cog):
             return
 
         repeat_type = repeat.value if repeat else "none"
-        if repeat_interval < 1:
+        if repeat_type not in REPEAT_TYPES:
+            await interaction.response.send_message("Invalid repeat type.", ephemeral=True)
+            return
+        if repeat_type == "none":
             repeat_interval = 1
+        else:
+            maximum = MAX_REPEAT_INTERVALS[repeat_type]
+            if (isinstance(repeat_interval, bool)
+                    or not isinstance(repeat_interval, int)
+                    or not 1 <= repeat_interval <= maximum):
+                await interaction.response.send_message(
+                    f"Repeat interval for {repeat_type} must be between 1 and {maximum}.",
+                    ephemeral=True)
+                return
 
         async with aiosqlite.connect(DB_PATH) as db:
             await db.execute("""

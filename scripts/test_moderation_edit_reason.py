@@ -6,6 +6,7 @@ import os
 import sys
 import time
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -18,6 +19,11 @@ from scripts.phase1_support import GUILD, USER, reset_database, execute, rows  #
 class TestModerationEditReason(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         await reset_database()
+        now = datetime.now(timezone.utc).isoformat()
+        execute("INSERT OR REPLACE INTO bot_guilds(guild_id,name,icon,owner_id,member_count,synced_at) VALUES (?,?,NULL,?,0,?)",
+                (GUILD, "Moderation edit guild", USER, now))
+        for key in ("guilds_synced", "bot_sync_lease"):
+            execute("INSERT OR REPLACE INTO bot_sync_state(key,value,updated_at) VALUES (?,'1',?)", (key, now))
         for guild, uid in ((GUILD, 1), (GUILD + 1, 2)):
             execute("INSERT INTO moderation_logs (id, guild_id, user_id, user_display_name, moderator_id, "
                     "moderator_display_name, action, reason, source) VALUES (?, ?, 10, 'u', 20, 'm', 'warn', 'old', 'dashboard')",

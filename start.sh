@@ -87,7 +87,16 @@ echo "[start.sh] Bot supervisor started with PGID: $BOT_SUPERVISOR_PID"
 
 # 3. Dashboard Daemon (PGID = DASHBOARD_PID)
 echo "[start.sh] Starting dashboard..."
-python3 -u dashboard/app.py &
+# One worker only: the Dashboard owns a process-local asyncio loop and SQLite
+# coordination state. Threads serve concurrent Flask requests without creating
+# competing worker processes or duplicate background loops.
+python3 -m gunicorn \
+    --chdir "${APP_DIR:-/app}" \
+    --bind "0.0.0.0:${PORT:-5000}" \
+    --workers 1 --worker-class gthread --threads 4 \
+    --timeout 120 --graceful-timeout 30 \
+    --access-logfile - --error-logfile - \
+    dashboard.app:app &
 DASHBOARD_PID=$!
 echo "[start.sh] Dashboard started with PGID: $DASHBOARD_PID"
 

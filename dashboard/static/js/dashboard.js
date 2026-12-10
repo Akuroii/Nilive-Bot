@@ -165,7 +165,7 @@ function currencyEmojiText(emoji) {
 // anywhere else that takes text, use currencyLabelText().
 function currencyLabel(key) {
     const info = currencyInfoByKey(key);
-    return `${currencyEmojiHtml(info.emoji)} ${info.name}`.trim() || key;
+    return `${currencyEmojiHtml(info.emoji)} ${_escapeHtml(info.name)}`.trim() || _escapeHtml(key);
 }
 
 // Text-only twin of currencyLabel(), for `<option>` elements and any
@@ -187,7 +187,7 @@ function currencyNameFor(key) {
 // <img>, so the result is HTML — assign it via innerHTML.
 function currencyAmount(key, amount, labelFirst) {
     const info = currencyInfoByKey(key);
-    const name = info.name || key;
+    const name = _escapeHtml(info.name || key);
     const shown = Number(amount || 0).toLocaleString();
     return labelFirst
         ? `${name} ${shown}`.trim()

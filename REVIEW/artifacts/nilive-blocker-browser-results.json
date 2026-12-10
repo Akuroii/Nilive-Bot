@@ -1,0 +1,25 @@
+{
+  "results": {
+    "/trade": {
+      "xss": 0,
+      "hostileText": true,
+      "unicode": false
+    },
+    "/leveling": {
+      "xss": 0,
+      "hostileText": true,
+      "unicode": false
+    },
+    "unicode/trade": {
+      "xss": 0,
+      "rendered": true,
+      "visibleEntities": false
+    },
+    "unicode/leveling": {
+      "xss": 0,
+      "rendered": true,
+      "visibleEntities": false
+    }
+  },
+  "errors": []
+}

@@ -13,10 +13,23 @@ import json
 from unittest.mock import patch, MagicMock
 from flask import session
 from dashboard.app import app
-from support.installed_guilds import seed_installed_guilds
+from scripts.support.installed_guilds import seed_installed_guilds
 from dashboard.api.core import get_guild_channels
+from dashboard.utils.discord_guild_cache import clear_cache
+from dashboard.utils.async_utils import run_async
+import aiosqlite
+from database import DB_PATH
 
 class TestChannelGroupingAcceptance(unittest.TestCase):
+    def setUp(self):
+        clear_cache()
+        seed_installed_guilds(123456)
+        async def grant():
+            async with aiosqlite.connect(DB_PATH) as db:
+                await db.execute("INSERT OR REPLACE INTO dashboard_users (guild_id,user_id,permission_level,enabled) VALUES (123456,999999999,'owner',1)")
+                await db.commit()
+        run_async(grant())
+
     def test_channels_api_grouping_and_svg_icon_keys(self):
         mock_raw_channels = [
             {"id": "200", "name": "Voice Lounges", "type": 4, "position": 1, "parent_id": None},
