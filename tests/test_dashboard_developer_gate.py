@@ -39,7 +39,6 @@ CSRF = "test-csrf-token"
 # A NEW route outside this set that is not denied fails the audit and must be reviewed.
 REVIEWED_NOT_GUILD_GATED = {
     "GET /demo-login",  # login-flow route, disabled unless DASHBOARD_DEMO_LOGIN=1; no guild data
-    "GET /healthz",  # public container health: status only, no guild/user data
     "POST /api/remove-bot/<int:guild_id>",  # bot-wide owner/dev operator action (see REVIEWED_GLOBAL_OPERATOR)
 }
 
@@ -188,8 +187,8 @@ class DeveloperGateTests(unittest.TestCase):
         run_async(invalidate_bot_sync_state())                                  # gateway lost / bot restarting
         self.assertEqual(self.client.get("/config/general").status_code, 403)
 
-    # -- ordinary grants also fail closed when bot synchronization is lost -----------------------
-    def test_05_ordinary_user_permissions_fail_closed_under_sync_states(self):
+    # -- ordinary users are unaffected by bot synchronization state --------------------------------
+    def test_05_ordinary_user_permissions_invariant_under_sync_states(self):
         async def grant():
             async with aiosqlite.connect(DB_PATH) as db:
                 await db.execute("INSERT INTO dashboard_users (guild_id, user_id, permission_level, enabled) "
@@ -202,8 +201,7 @@ class DeveloperGateTests(unittest.TestCase):
                 prepare()
                 c = app.test_client()
                 _login(c, ORDINARY, INSTALLED)
-                expected = 200 if label == "synced" else 403
-                self.assertEqual(c.get("/").status_code, expected)             # every grant requires a fresh install/lease
+                self.assertEqual(c.get("/").status_code, 200)                   # admin row still grants moderator pages
                 self.assertEqual(c.get("/config/general").status_code, 403)     # owner-only page, unchanged
                 c2 = app.test_client()
                 _login(c2, ORDINARY, OTHER_INSTALLED)                           # no row there

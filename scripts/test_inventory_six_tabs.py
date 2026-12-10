@@ -1,4 +1,4 @@
-"""Inventory-tab navigation and stable selection regressions (Discord stubs)."""
+"""Six-tab navigation and stable selection regressions (Discord stubs)."""
 import os
 import unittest
 os.environ.setdefault('OWNER_ID', '999999999')
@@ -17,10 +17,9 @@ def entry(name, key, *, item_type='custom', timed=False, category=None):
 
 
 class SixTabTests(unittest.IsolatedAsyncioTestCase):
-    async def test_all_tabs_fit_discord_rows_and_history_has_no_select(self):
-        # Prestige is a first-class inventory tab; derive the expected order so
-        # this row-layout check stays independent of future tab additions.
-        tabs = list(wallet.TAB_ORDER)
+    async def test_six_tabs_fit_discord_rows_and_history_has_no_select(self):
+        tabs = [wallet.TAB_ITEMS, wallet.TAB_COLORS, wallet.TAB_POTIONS,
+                wallet.TAB_TITLES, wallet.TAB_EQUIPPED, wallet.TAB_HISTORY]
         for tab in tabs:
             view = wallet.InventoryView(1, 2, tab, [], None, None, 1, 3)
             buttons = [x for x in view.children if isinstance(x, wallet.InventoryTabButton)]

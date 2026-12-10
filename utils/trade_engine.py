@@ -1,4 +1,3 @@
-import hashlib
 import json
 import aiosqlite
 from datetime import datetime, timezone
@@ -28,8 +27,11 @@ from database import DB_PATH
 # Item legs are inlined for the same reason — utils/inventory.py's
 # give_item()/remove_item() also each open their own connection.
 #
-# Ledger rows are written inside the SAME transaction as wallets, items,
-# history and activity. A logging failure rolls the whole settlement back.
+# Ledger logging happens AFTER commit (same pattern as
+# utils/economy_safe.py's _log_ledger): a trade that already landed in
+# `economy`/`inventory_items` must never be undone by a ledger write
+# failure — the ledger is an audit trail on top of the source of
+# truth, not the source of truth itself.
 # ═══════════════════════════════════════════════════════════════════════
 
 MAX_ITEM_LINES_PER_SIDE = 10
@@ -205,8 +207,7 @@ async def _trade_item_conflict(db, guild_id: int, sender: int, receiver: int,
 
 async def execute_trade(guild_id: int, user_a: int, offer_a: dict,
                          user_b: int, offer_b: dict,
-                         reason: str = "Player trade",
-                         idempotency_key: str | None = None) -> dict:
+                         reason: str = "Player trade") -> dict:
     if user_a == user_b:
         raise TradeError("Cannot trade with yourself.")
     # Always acquire the two member locks in ID order, before SQLite.
@@ -215,14 +216,12 @@ async def execute_trade(guild_id: int, user_a: int, offer_a: dict,
     async with slot_lock(guild_id, first):
         async with slot_lock(guild_id, second):
             return await _execute_trade_locked(guild_id, user_a, offer_a,
-                                               user_b, offer_b, reason,
-                                               idempotency_key)
+                                               user_b, offer_b, reason)
 
 
 async def _execute_trade_locked(guild_id: int, user_a: int, offer_a: dict,
                                  user_b: int, offer_b: dict,
-                                 reason: str = "Player trade",
-                         idempotency_key: str | None = None) -> dict:
+                                 reason: str = "Player trade") -> dict:
     """
     offer_a / offer_b: {"coins": int, "diamonds": int, "items": {name: qty}}
     Everything in offer_a moves from user_a to user_b, and vice versa
@@ -245,57 +244,9 @@ async def _execute_trade_locked(guild_id: int, user_a: int, offer_a: dict,
     coin_name = currency_name_for(_cur, "coins")
     gem_name = currency_name_for(_cur, "diamonds")
 
-    # No schema change: a deterministic trade identity is persisted in the
-    # existing ledger reason field. BEGIN IMMEDIATE makes the check and insert
-    # one operation across processes. Item-only trades use activity's durable
-    # event_key for the same purpose.
-    identity = None
-    if idempotency_key:
-        canonical = json.dumps([guild_id, user_a, offer_a, user_b, offer_b],
-                               sort_keys=True, separators=(",", ":"))
-        identity = hashlib.sha256(
-            (str(idempotency_key) + "|" + canonical).encode()).hexdigest()
-        prefix = f"trade-key:{identity}:trade:"
-
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("BEGIN IMMEDIATE")
         try:
-            if identity:
-                cursor = await db.execute(
-                    "SELECT reason FROM transaction_ledger "
-                    "WHERE guild_id=? AND source='trade' AND reason LIKE ? "
-                    "ORDER BY id LIMIT 1", (guild_id, prefix + "%"))
-                prior = await cursor.fetchone()
-                if prior:
-                    try:
-                        prior_id = int(prior[0][len(prefix):].split("|", 1)[0])
-                    except (ValueError, IndexError):
-                        raise TradeError("Trade identity exists but its receipt is invalid")
-                    await db.rollback()
-                    return {"success": True, "trade_id": prior_id,
-                            "duplicate": True}
-                if any(offer.get("items") for offer in (offer_a, offer_b)):
-                    cursor = await db.execute(
-                        "SELECT event_key FROM inventory_activity WHERE guild_id=? "
-                        "AND event_key LIKE ? ORDER BY id LIMIT 1",
-                        (guild_id, f"trade:{identity}:%"))
-                    activity = await cursor.fetchone()
-                    if activity:
-                        try:
-                            prior_id = int(activity[0].split(":")[2])
-                        except (ValueError, IndexError):
-                            raise TradeError("Trade identity exists but its receipt is invalid")
-                        cursor = await db.execute(
-                            "SELECT id FROM trade_history WHERE id=? AND guild_id=? "
-                            "AND user_a=? AND user_b=? AND offer_a=? AND offer_b=?",
-                            (prior_id, guild_id, user_a, user_b,
-                             json.dumps(offer_a), json.dumps(offer_b)))
-                        prior = await cursor.fetchone()
-                        await db.rollback()
-                        if not prior:
-                            raise TradeError("Trade activity exists without a receipt")
-                        return {"success": True, "trade_id": prior_id,
-                                "duplicate": True}
             a_bal, a_gems, a_items = await _read_balances_and_items(
                 db, guild_id, user_a, list(offer_a.get("items", {}).keys()))
             b_bal, b_gems, b_items = await _read_balances_and_items(
@@ -356,37 +307,43 @@ async def _execute_trade_locked(guild_id: int, user_a: int, offer_a: dict,
                             db, guild_id=guild_id, user_id=member,
                             event_type=kind, item_name=name, quantity=qty,
                             source="trade", related_user_id=other,
-                            event_key=(f"trade:{identity}:{trade_id}:{member}:{kind}:{name}" if identity
-                                             else f"trade:{trade_id}:{member}:{kind}:{name}"))
+                            event_key=f"trade:{trade_id}:{member}:{kind}:{name}")
 
-            # Exact post-move balances, read before commit. Every ledger leg
-            # joins this transaction so failure cannot leave a committed trade
-            # with a missing/partial audit trail.
+            # Post-move balances, read in the same transaction so the
+            # ledger's balance_after is exact, not a racy second read
+            # after commit.
             new_a_bal, new_a_gems, _ = await _read_balances_and_items(db, guild_id, user_a, [])
             new_b_bal, new_b_gems, _ = await _read_balances_and_items(db, guild_id, user_b, [])
-            from utils.ledger import log_transaction
-            ledger_reason = (f"trade-key:{identity}:trade:{trade_id}|"
-                             if identity else "") + reason
-            for sender, receiver, offer, s_bal, s_gems, r_bal, r_gems in (
-                    (user_a, user_b, offer_a, new_a_bal, new_a_gems, new_b_bal, new_b_gems),
-                    (user_b, user_a, offer_b, new_b_bal, new_b_gems, new_a_bal, new_a_gems)):
-                for currency, column, amount, s_after, r_after in (
-                        ("balance", "coins", offer.get("coins", 0), s_bal, r_bal),
-                        ("diamonds", "diamonds", offer.get("diamonds", 0), s_gems, r_gems)):
-                    if amount:
-                        await log_transaction(
-                            guild_id, sender, currency, -amount, s_after,
-                            type="transfer_out", reason=ledger_reason,
-                            source="trade", related_user_id=receiver, db=db)
-                        await log_transaction(
-                            guild_id, receiver, currency, amount, r_after,
-                            type="transfer_in", reason=ledger_reason,
-                            source="trade", related_user_id=sender, db=db)
 
             await db.commit()
         except Exception:
             await db.execute("ROLLBACK")
             raise
+
+    from utils.ledger import log_transaction
+    try:
+        if offer_a.get("coins"):
+            await log_transaction(guild_id, user_a, "balance", -offer_a["coins"], new_a_bal,
+                                   type="transfer_out", reason=reason, source="trade", related_user_id=user_b)
+            await log_transaction(guild_id, user_b, "balance", offer_a["coins"], new_b_bal,
+                                   type="transfer_in", reason=reason, source="trade", related_user_id=user_a)
+        if offer_a.get("diamonds"):
+            await log_transaction(guild_id, user_a, "diamonds", -offer_a["diamonds"], new_a_gems,
+                                   type="transfer_out", reason=reason, source="trade", related_user_id=user_b)
+            await log_transaction(guild_id, user_b, "diamonds", offer_a["diamonds"], new_b_gems,
+                                   type="transfer_in", reason=reason, source="trade", related_user_id=user_a)
+        if offer_b.get("coins"):
+            await log_transaction(guild_id, user_b, "balance", -offer_b["coins"], new_b_bal,
+                                   type="transfer_out", reason=reason, source="trade", related_user_id=user_a)
+            await log_transaction(guild_id, user_a, "balance", offer_b["coins"], new_a_bal,
+                                   type="transfer_in", reason=reason, source="trade", related_user_id=user_b)
+        if offer_b.get("diamonds"):
+            await log_transaction(guild_id, user_b, "diamonds", -offer_b["diamonds"], new_b_gems,
+                                   type="transfer_out", reason=reason, source="trade", related_user_id=user_a)
+            await log_transaction(guild_id, user_a, "diamonds", offer_b["diamonds"], new_a_gems,
+                                   type="transfer_in", reason=reason, source="trade", related_user_id=user_b)
+    except Exception as e:
+        print(f"[TRADE] Ledger logging failed for trade #{trade_id} in guild {guild_id}: {e}")
 
     return {"success": True, "trade_id": trade_id}
 

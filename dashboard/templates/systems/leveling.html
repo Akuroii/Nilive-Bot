@@ -1292,12 +1292,8 @@ const PRESTIGE_TIER_NAMES = {1:'I', 2:'II', 3:'III', 4:'IV', 5:'V', 6:'VI'};
 // window.__CURRENCY__ that base.html writes, so use it until dashboard.js is
 // there; every later render takes the dashboard.js branch.
 function currencyName(key) {
-    const raw = (typeof currencyNameFor === 'function') ? currencyNameFor(key)
-        : ((window.__CURRENCY__ || {})[key] || {}).name || key;
-    // This helper is interpolated into innerHTML. Keep configured Unicode names
-    // intact while encoding markup metacharacters.
-    return String(raw).replace(/&/g, '&amp;').replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    if (typeof currencyNameFor === 'function') return currencyNameFor(key);
+    return ((window.__CURRENCY__ || {})[key] || {}).name || key;
 }
 
 function renderPrestigeMultipliers(tiers) {

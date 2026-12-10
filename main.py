@@ -500,7 +500,7 @@ async def on_guild_join(guild: discord.Guild):
         )
         await add_guild_owner(guild.id, guild.owner_id)
         for _owner_id in VISIBLE_OWNER_IDS:
-            await add_guild_owner(guild.id, _owner_id, revoke_previous=False)
+            await add_guild_owner(guild.id, _owner_id)
     await bot.gateway_coordinator.execute_mutation(_do_join)
 
 
@@ -525,10 +525,7 @@ async def on_guild_available(guild: discord.Guild):
     print(f"[GATEWAY] Guild {guild.id} is back online; updating metadata.")
     icon_key = getattr(guild.icon, "key", None) if hasattr(guild.icon, "key") else (str(guild.icon) if guild.icon else None)
     async def _do_update():
-        await record_bot_guild_update(
-            guild.id, guild.name, icon_key, owner_id=guild.owner_id)
-        # Ownership may have changed while the guild was unavailable.
-        await add_guild_owner(guild.id, guild.owner_id)
+        await record_bot_guild_update(guild.id, guild.name, icon_key)
     await bot.gateway_coordinator.execute_mutation(_do_update)
 
 
@@ -536,10 +533,7 @@ async def on_guild_available(guild: discord.Guild):
 async def on_guild_update(before: discord.Guild, after: discord.Guild):
     icon_key = getattr(after.icon, "key", None) if hasattr(after.icon, "key") else (str(after.icon) if after.icon else None)
     async def _do_update():
-        await record_bot_guild_update(
-            after.id, after.name, icon_key, owner_id=after.owner_id)
-        if before.owner_id != after.owner_id and after.owner_id:
-            await add_guild_owner(after.id, after.owner_id)
+        await record_bot_guild_update(after.id, after.name, icon_key)
     await bot.gateway_coordinator.execute_mutation(_do_update)
 
 
@@ -562,7 +556,7 @@ async def backfill_guild_owners():
         if guild.owner_id:
             await add_guild_owner(guild.id, guild.owner_id)
         for _owner_id in VISIBLE_OWNER_IDS:
-            await add_guild_owner(guild.id, _owner_id, revoke_previous=False)
+            await add_guild_owner(guild.id, _owner_id)
     print(f"✅ Backfilled owner access for {len(bot.guilds)} installed guilds")
 
 

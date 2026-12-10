@@ -16,7 +16,6 @@ import os
 import sys
 import time
 import unittest
-from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch, MagicMock
 
@@ -34,11 +33,6 @@ class TestModerationSmoothNavigation(unittest.IsolatedAsyncioTestCase):
         await reset_database()
         self.guild_id = GUILD
         self.user_id = USER
-        now = datetime.now(timezone.utc).isoformat()
-        execute("INSERT OR REPLACE INTO bot_guilds(guild_id,name,icon,owner_id,member_count,synced_at) VALUES (?,?,NULL,?,0,?)",
-                (GUILD, "Moderation test guild", USER, now))
-        for key in ("guilds_synced", "bot_sync_lease"):
-            execute("INSERT OR REPLACE INTO bot_sync_state(key,value,updated_at) VALUES (?,'1',?)", (key, now))
 
     def get_test_client(self):
         import dashboard.app as dash

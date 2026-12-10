@@ -100,64 +100,60 @@ def describe(row: dict) -> str:
 
 
 async def park(guild_id: int, user_id: int, reward_type: str, payload: dict, *,
-               source: str | None, reason: str | None, error: str,
-               db: aiosqlite.Connection | None = None,
-               attempts: int = 1) -> int:
-    """Record one undelivered reward, optionally in the caller's transaction.
+               source: str | None, reason: str | None, error: str) -> int:
+    """Record one undelivered reward. Returns its id.
 
-    The lookup and insert are serialized together. A caller-owned transaction
-    is never committed here; standalone calls retain their own commit.
+    Re-running the same reward source must not stack a second copy: a payload
+    carrying a stable ``idempotency_key`` (missions and tag missions supply one
+    per reward and period) is one debt, so an OPEN row with the same guild,
+    member, reward type, source and key is reused instead of inserting another.
+    Sources with no such key keep the previous behaviour: there is nothing
+    stable to match on, and merging two real rewards would lose one.
     """
     identity = str(payload.get("idempotency_key") or "").strip() or None
     now = _now()
-    if db is not None:
-        return await _park_on(db, guild_id, user_id, reward_type, payload,
-                              source, reason, error, identity, now, attempts)
-    async with aiosqlite.connect(DB_PATH) as connection:
-        await connection.execute("BEGIN IMMEDIATE")
+    async with aiosqlite.connect(DB_PATH) as db:
+        # One write transaction for the lookup AND the insert. A bare SELECT
+        # followed by an INSERT lets two replays of the same source both find
+        # nothing and both insert a copy; BEGIN IMMEDIATE serialises them, so
+        # the second one sees the first one's row.
+        await db.execute("BEGIN IMMEDIATE")
         try:
-            row_id = await _park_on(
-                connection, guild_id, user_id, reward_type, payload,
-                source, reason, error, identity, now, attempts)
-            await connection.commit()
-            return row_id
+            if identity is not None:
+                cursor = await db.execute(
+                    "SELECT id, payload FROM pending_rewards WHERE guild_id=? "
+                    "AND user_id=? AND reward_type=? AND source IS ? AND status "
+                    "IN (?, ?, ?) ORDER BY id",
+                    (guild_id, user_id, reward_type, source, *OPEN_STATUSES))
+                for held_id, held_payload in await cursor.fetchall():
+                    try:
+                        held_identity = str(
+                            (json.loads(held_payload or "{}") or {})
+                            .get("idempotency_key") or "").strip()
+                    except (TypeError, ValueError):
+                        held_identity = ""
+                    if held_identity and held_identity == identity:
+                        await db.execute(
+                            "UPDATE pending_rewards SET last_error=?, "
+                            "updated_at=? WHERE id=?",
+                            (str(error)[:300], now, held_id))
+                        await db.commit()
+                        print(f"[REWARDS] {reward_type} reward for "
+                              f"guild={guild_id} user={user_id} is already held "
+                              f"as pending reward #{held_id} (source identity "
+                              f"{identity!r}); not parked twice.")
+                        return int(held_id)
+            cursor = await db.execute(
+                "INSERT INTO pending_rewards (guild_id, user_id, reward_type, "
+                "payload, source, reason, status, attempts, last_error, "
+                "created_at, updated_at) VALUES (?,?,?,?,?,?,?,1,?,?,?)",
+                (guild_id, user_id, reward_type, json.dumps(payload), source,
+                 reason, STATUS_PENDING, str(error)[:300], now, now))
+            await db.commit()
+            return cursor.lastrowid
         except BaseException:
-            await connection.rollback()
+            await db.rollback()
             raise
-
-
-async def _park_on(db, guild_id, user_id, reward_type, payload, source, reason,
-                   error, identity, now, attempts) -> int:
-    if identity is not None:
-        cursor = await db.execute(
-            "SELECT id, payload FROM pending_rewards WHERE guild_id=? "
-            "AND user_id=? AND reward_type=? AND source IS ? AND status "
-            "IN (?, ?, ?) ORDER BY id",
-            (guild_id, user_id, reward_type, source, *OPEN_STATUSES))
-        for held_id, held_payload in await cursor.fetchall():
-            try:
-                held_identity = str(
-                    (json.loads(held_payload or "{}") or {})
-                    .get("idempotency_key") or "").strip()
-            except (TypeError, ValueError):
-                held_identity = ""
-            if held_identity and held_identity == identity:
-                await db.execute(
-                    "UPDATE pending_rewards SET last_error=?, "
-                    "updated_at=? WHERE id=?",
-                    (str(error)[:300], now, held_id))
-                print(f"[REWARDS] {reward_type} reward for "
-                      f"guild={guild_id} user={user_id} is already held "
-                      f"as pending reward #{held_id}; not parked twice.")
-                return int(held_id)
-    cursor = await db.execute(
-        "INSERT INTO pending_rewards (guild_id, user_id, reward_type, "
-        "payload, source, reason, status, attempts, last_error, "
-        "created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-        (guild_id, user_id, reward_type, json.dumps(payload), source,
-         reason, STATUS_PENDING, max(0, int(attempts)),
-         str(error)[:300], now, now))
-    return cursor.lastrowid
 
 
 async def list_pending(guild_id: int, user_id: int | None = None) -> list[dict]:
@@ -233,8 +229,7 @@ async def _settle(row_id: int, status: str, error: str | None) -> None:
 
 
 async def retry(bot, guild_id: int | None = None, user_id: int | None = None,
-                *, limit: int = 50, row_id: int | None = None,
-                details: bool = False) -> dict:
+                *, limit: int = 50) -> dict:
     """Try to deliver waiting rewards, each at most once.
 
     A reward that is still refused goes back to `pending` with the reason.
@@ -252,15 +247,11 @@ async def retry(bot, guild_id: int | None = None, user_id: int | None = None,
     if user_id is not None:
         sql += " AND user_id=?"
         args.append(user_id)
-    if row_id is not None:
-        sql += " AND id=?"
-        args.append(int(row_id))
     async with aiosqlite.connect(DB_PATH) as db:
         cursor = await db.execute(sql + " ORDER BY id LIMIT ?", (*args, limit))
         waiting = [_row(raw) for raw in await cursor.fetchall()]
 
     outcome = {"delivered": 0, "still_pending": 0, "uncertain": 0}
-    delivery_details = []
     if not waiting:
         return outcome
     from utils.reward_engine import give_reward
@@ -351,17 +342,6 @@ async def retry(bot, guild_id: int | None = None, user_id: int | None = None,
         else:
             await _settle(row["id"], STATUS_PENDING, result.get("error"))
             outcome["still_pending"] += 1
-        if not result.get("success") and not result.get("uncertain"):
-            # Retries disable re-parking in the engine: this row already is
-            # the durable debt. Surface that fact to callers such as Events.
-            result = {**result, "pending": True}
-        if details:
-            # Event claims need the engine's original refusal/warning details;
-            # the aggregate counters alone cannot distinguish a held item from
-            # a successful grant kept unequipped.
-            delivery_details.append({"row_id": row["id"], "result": result})
-    if details:
-        outcome["details"] = delivery_details
     return outcome
 
 

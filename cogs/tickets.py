@@ -4,7 +4,7 @@ from discord import app_commands
 import aiosqlite
 import json
 from database import DB_PATH
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 from utils.permissions import check_bot_role_position
 
 class TicketCategory(discord.ui.Select):
@@ -58,33 +58,6 @@ class TicketOpenButton(discord.ui.View):
         else:
             await create_ticket(interaction, "General Support")
 
-async def _can_manage_ticket_members(interaction) -> bool:
-    """Fail closed when staff configuration, role resolution, or DB access fails."""
-    try:
-        async with aiosqlite.connect(DB_PATH) as db:
-            cursor = await db.execute(
-                "SELECT support_role_id FROM ticket_settings WHERE guild_id=?",
-                (interaction.guild.id,))
-            row = await cursor.fetchone()
-        if not row or not row[0]:
-            print(f"[TICKETS] Add Member denied: no support role configured "
-                  f"for guild={interaction.guild.id}")
-            return False
-        role_id = int(row[0])
-        staff_role = interaction.guild.get_role(role_id)
-        if staff_role is None:
-            print(f"[TICKETS] Add Member denied: configured support role "
-                  f"{role_id} is invalid/deleted in guild={interaction.guild.id}")
-            return False
-        if staff_role not in interaction.user.roles:
-            return False
-        return True
-    except Exception as exc:
-        print(f"[TICKETS] Add Member authorization failed for "
-              f"guild={interaction.guild.id}: {type(exc).__name__}: {exc}")
-        return False
-
-
 class TicketControlView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
@@ -108,14 +81,9 @@ class TicketControlView(discord.ui.View):
                 "SELECT staff_role_id FROM tickets WHERE channel_id=?",
                 (interaction.channel.id,))
             row = await cursor.fetchone()
-        if not row:
-            await interaction.response.send_message("Ticket data not found.", ephemeral=True)
-            return
-        if row[0]:
+        if row and row[0]:
             staff_role = interaction.guild.get_role(row[0])
-            # A configured-but-deleted role is indeterminate, never permission
-            # to fall through to the Manage Channels fallback.
-            if staff_role is None or staff_role not in interaction.user.roles:
+            if staff_role and staff_role not in interaction.user.roles:
                 await interaction.response.send_message("Only staff can claim tickets.", ephemeral=True)
                 return
         elif not interaction.user.guild_permissions.manage_channels:
@@ -131,25 +99,11 @@ class TicketControlView(discord.ui.View):
                 "Only staff can claim tickets.", ephemeral=True)
             return
         async with aiosqlite.connect(DB_PATH) as db:
-            await db.execute("BEGIN IMMEDIATE")
-            try:
-                cursor = await db.execute(
-                    "UPDATE tickets SET claimed_by=? "
-                    "WHERE channel_id=? AND status='open' AND claimed_by IS NULL",
-                    (interaction.user.id, interaction.channel.id))
-                await db.commit()
-            except Exception:
-                await db.rollback()
-                raise
-        if cursor.rowcount != 1:
-            await interaction.response.send_message(
-                "This ticket is already claimed or is no longer open.", ephemeral=True)
-            return
-        try:
-            await interaction.channel.edit(topic=f"Claimed by {interaction.user.display_name}")
-        except Exception as exc:
-            print(f"[TICKETS] Claim committed but topic update failed for "
-                  f"channel={interaction.channel.id}: {type(exc).__name__}: {exc}")
+            await db.execute(
+                "UPDATE tickets SET claimed_by=? WHERE channel_id=?",
+                (interaction.user.id, interaction.channel.id))
+            await db.commit()
+        await interaction.channel.edit(topic=f"Claimed by {interaction.user.display_name}")
         embed = discord.Embed(
             description=f"Ticket claimed by {interaction.user.mention}",
             color=discord.Color.green())
@@ -157,10 +111,16 @@ class TicketControlView(discord.ui.View):
 
     @discord.ui.button(label="Add Member", emoji="➕", style=discord.ButtonStyle.secondary, custom_id="ticket_add")
     async def add_member(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not await _can_manage_ticket_members(interaction):
-            await interaction.response.send_message(
-                "Only configured support staff can add members.", ephemeral=True)
-            return
+        async with aiosqlite.connect(DB_PATH) as db:
+            cursor = await db.execute(
+                "SELECT support_role_id FROM ticket_settings WHERE guild_id=?",
+                (interaction.guild.id,))
+            row = await cursor.fetchone()
+        if row and row[0]:
+            staff_role = interaction.guild.get_role(row[0])
+            if staff_role and staff_role not in interaction.user.roles:
+                await interaction.response.send_message("Only staff can add members.", ephemeral=True)
+                return
         await interaction.response.send_message(
             "Reply with `/ticket_add @member` to add someone to this ticket.", ephemeral=True)
 
@@ -261,12 +221,9 @@ class ClosedTicketView(discord.ui.View):
                 "SELECT staff_role_id FROM tickets WHERE channel_id=?",
                 (interaction.channel.id,))
             row = await cursor.fetchone()
-        if not row:
-            await interaction.response.send_message("Ticket data not found.", ephemeral=True)
-            return
-        if row[0]:
+        if row and row[0]:
             staff_role = interaction.guild.get_role(row[0])
-            if staff_role is None or staff_role not in interaction.user.roles:
+            if staff_role and staff_role not in interaction.user.roles:
                 await interaction.response.send_message("Only staff can delete tickets.", ephemeral=True)
                 return
         elif not interaction.user.guild_permissions.manage_channels:
@@ -298,10 +255,17 @@ async def create_ticket(interaction: discord.Interaction, category: str):
         """, (guild.id, category))
         cat_row = await cat_cur.fetchone()
 
-    if not cat_row:
+        max_per_user = settings[1] if settings else 1
+        existing = await db.execute(
+            "SELECT COUNT(*) FROM tickets WHERE guild_id=? AND user_id=? AND status='open'",
+            (guild.id, interaction.user.id))
+        open_count = (await existing.fetchone())[0]
+
+    if open_count >= max_per_user:
         await interaction.response.send_message(
-            "That ticket category is no longer available.", ephemeral=True)
+            f"You already have {open_count} open ticket(s) (max {max_per_user}).", ephemeral=True)
         return
+
     # PERMISSIONS FEATURE (TASK 4, defense in depth): open_ticket()'s
     # select menu already filters out categories the member can't
     # access, but this re-checks at creation time too, so the gate
@@ -316,75 +280,12 @@ async def create_ticket(interaction: discord.Interaction, category: str):
                 ephemeral=True)
             return
 
-    max_per_user = int(settings[1]) if settings and settings[1] is not None else 1
-    if max_per_user < 1:
-        await interaction.response.send_message(
-            "Ticket creation is unavailable: the open-ticket limit is invalid.", ephemeral=True)
-        return
-
-    # Reserve capacity before any Discord call. 'creating' counts toward the
-    # limit, so concurrent interactions cannot both observe a free slot. An
-    # expired reservation from a crashed creator is closed rather than blocking
-    # the member forever. No new table/column is required.
-    now = datetime.now(timezone.utc)
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("BEGIN IMMEDIATE")
-        try:
-            cutoff = (now - timedelta(minutes=10)).isoformat()
-            await db.execute(
-                "UPDATE tickets SET status='closed' WHERE guild_id=? AND user_id=? "
-                "AND status='creating' AND created_at<?",
-                (guild.id, interaction.user.id, cutoff))
-            cursor = await db.execute(
-                "SELECT COUNT(*) FROM tickets WHERE guild_id=? AND user_id=? "
-                "AND status IN ('open','creating')", (guild.id, interaction.user.id))
-            open_count = (await cursor.fetchone())[0]
-            if open_count >= max_per_user:
-                await db.rollback()
-                await interaction.response.send_message(
-                    f"You already have {open_count} open ticket(s) (max {max_per_user}).",
-                    ephemeral=True)
-                return
-            cursor = await db.execute(
-                "SELECT COUNT(*) FROM tickets WHERE guild_id=?", (guild.id,))
-            count = (await cursor.fetchone())[0] + 1
-            cursor = await db.execute(
-                "INSERT INTO tickets (guild_id,user_id,staff_role_id,status,category,created_at) "
-                "VALUES (?,?,?,'creating',?,?)",
-                (guild.id, interaction.user.id, settings[0] if settings else None,
-                 category, now.isoformat()))
-            reservation_id = cursor.lastrowid
-            await db.commit()
-        except Exception:
-            await db.rollback()
-            raise
-
-    if open_count >= max_per_user:
-        await interaction.response.send_message(
-            f"You already have {open_count} open ticket(s) (max {max_per_user}).", ephemeral=True)
-        return
-
     staff_role_id = settings[0] if settings else None
-    try:
-        viewer_role_ids = json.loads(cat_row[2]) if cat_row[2] else []
-        closer_role_ids = json.loads(cat_row[3]) if cat_row[3] else []
-        auto_assign_ids = json.loads(cat_row[4]) if cat_row[4] else []
-        open_embed_data = json.loads(cat_row[5]) if cat_row[5] else {}
-        for value in (viewer_role_ids, closer_role_ids, auto_assign_ids):
-            if not isinstance(value, list):
-                raise ValueError("role lists must be arrays")
-        if not isinstance(open_embed_data, dict):
-            raise ValueError("embed must be an object")
-    except (TypeError, ValueError) as exc:
-        async with aiosqlite.connect(DB_PATH) as db:
-            await db.execute("DELETE FROM tickets WHERE id=? AND status='creating'", (reservation_id,))
-            await db.commit()
-        print(f"[TICKETS] Invalid category configuration in guild={guild.id}: {exc}")
-        await interaction.response.send_message(
-            "This ticket category is misconfigured. Please contact an administrator.",
-            ephemeral=True)
-        return
-    category_id = cat_row[0]
+    viewer_role_ids = json.loads(cat_row[2]) if cat_row and cat_row[2] else []
+    closer_role_ids = json.loads(cat_row[3]) if cat_row and cat_row[3] else []
+    auto_assign_ids = json.loads(cat_row[4]) if cat_row and cat_row[4] else []
+    open_embed_data = json.loads(cat_row[5]) if cat_row and cat_row[5] else {}
+    category_id = cat_row[0] if cat_row else None
 
     overwrites = {
         guild.default_role: discord.PermissionOverwrite(view_channel=False),
@@ -397,43 +298,19 @@ async def create_ticket(interaction: discord.Interaction, category: str):
         if role:
             overwrites[role] = discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True)
 
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute(
+            "SELECT COUNT(*) FROM tickets WHERE guild_id=?", (guild.id,))
+        count = (await cursor.fetchone())[0] + 1
+
     name_format = settings[2] if settings and settings[2] else "ticket-{number}"
     channel_name = name_format.replace("{number}", f"{count:04d}").replace("{user}", interaction.user.name)[:100]
 
-    channel = None
-    try:
-        channel = await guild.create_text_channel(
-            name=channel_name,
-            overwrites=overwrites,
-            topic=f"Ticket by {interaction.user.display_name} | Category: {category}"
-        )
-        async with aiosqlite.connect(DB_PATH) as db:
-            await db.execute("BEGIN IMMEDIATE")
-            try:
-                cursor = await db.execute(
-                    "UPDATE tickets SET channel_id=?, status='open' "
-                    "WHERE id=? AND status='creating'",
-                    (channel.id, reservation_id))
-                if cursor.rowcount != 1:
-                    raise RuntimeError("ticket reservation expired before channel creation")
-                await db.commit()
-            except Exception:
-                await db.rollback()
-                raise
-    except Exception as exc:
-        async with aiosqlite.connect(DB_PATH) as db:
-            await db.execute("DELETE FROM tickets WHERE id=? AND status='creating'", (reservation_id,))
-            await db.commit()
-        if channel is not None:
-            try:
-                await channel.delete()
-            except Exception as cleanup_exc:
-                print(f"[TICKETS] Orphan-channel cleanup failed for {channel.id}: {cleanup_exc}")
-        print(f"[TICKETS] Creation failed guild={guild.id} user={interaction.user.id}: "
-              f"{type(exc).__name__}: {exc}")
-        await interaction.response.send_message(
-            "The ticket could not be created. Please try again.", ephemeral=True)
-        return
+    channel = await guild.create_text_channel(
+        name=channel_name,
+        overwrites=overwrites,
+        topic=f"Ticket by {interaction.user.display_name} | Category: {category}"
+    )
 
     for rid in auto_assign_ids:
         role = guild.get_role(int(rid))
@@ -446,6 +323,14 @@ async def create_ticket(interaction: discord.Interaction, category: str):
                 await interaction.user.add_roles(role, reason="Ticket opened")
             except Exception as exc:
                 print(f"[TICKETS] Failed to auto-assign role {rid} in guild={guild.id}: {exc}")
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("""
+            INSERT INTO tickets (guild_id, channel_id, user_id, staff_role_id, status, category, created_at)
+            VALUES (?, ?, ?, ?, 'open', ?, ?)
+        """, (guild.id, channel.id, interaction.user.id, staff_role_id, category,
+              datetime.now(timezone.utc).isoformat()))
+        await db.commit()
 
     # TASK 4 upgrade: embed customization now supports the same
     # placeholders welcome embeds already use (cogs/welcome.py's
@@ -650,21 +535,8 @@ class Tickets(commands.Cog):
     @app_commands.command(name="ticket_add", description="Add a member to the current ticket")
     @app_commands.checks.has_permissions(manage_channels=True)
     async def ticket_add(self, interaction: discord.Interaction, member: discord.Member):
-        if not await _can_manage_ticket_members(interaction):
-            await interaction.response.send_message(
-                "Only configured support staff can add members.", ephemeral=True)
-            return
-        try:
-            await interaction.channel.set_permissions(
-                member, view_channel=True, send_messages=True, read_message_history=True)
-        except Exception as exc:
-            print(f"[TICKETS] Add Member Discord API failure for "
-                  f"guild={interaction.guild.id} channel={interaction.channel.id}: "
-                  f"{type(exc).__name__}: {exc}")
-            await interaction.response.send_message(
-                "Could not add the member because Discord rejected the permission update.",
-                ephemeral=True)
-            return
+        await interaction.channel.set_permissions(
+            member, view_channel=True, send_messages=True, read_message_history=True)
         await interaction.response.send_message(f"Added {member.mention} to the ticket.")
 
     @app_commands.command(name="ticket_remove", description="Remove a member from the current ticket")

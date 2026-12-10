@@ -720,11 +720,6 @@ class PotionAtomicityTests(AuditCase):
 class BotVersusDashboardTests(AuditCase):
     async def asyncSetUp(self):
         await super().asyncSetUp()
-        now = datetime.now(timezone.utc).isoformat()
-        execute("INSERT OR REPLACE INTO bot_guilds(guild_id,name,icon,owner_id,member_count,synced_at) VALUES (?,?,NULL,?,0,?)",
-                (GUILD, "Inventory audit guild", USER, now))
-        for key in ("guilds_synced", "bot_sync_lease"):
-            execute("INSERT OR REPLACE INTO bot_sync_state(key,value,updated_at) VALUES (?,'1',?)", (key, now))
         execute("INSERT INTO dashboard_users (guild_id,user_id,permission_level,"
                 "enabled) VALUES (?,?,'owner',1)", (GUILD, USER))
         dashboard.app.config.update(TESTING=True)

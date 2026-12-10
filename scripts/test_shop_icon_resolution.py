@@ -98,9 +98,6 @@ class ShopIconResolutionTests(unittest.IsolatedAsyncioTestCase):
         for suffix in ("", "-wal", "-shm"):
             Path(str(DB_FILE) + suffix).unlink(missing_ok=True)
         await init_db()
-        from database import sync_bot_guilds, restore_bot_sync_state
-        await sync_bot_guilds([{"guild_id": GUILD, "name": "Icon Test"}], authoritative=False)
-        await restore_bot_sync_state()
         from utils.minigame_store import ensure_tables
         await ensure_tables()
         SE._preparation_locks.clear()

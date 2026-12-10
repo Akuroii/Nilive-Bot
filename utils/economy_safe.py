@@ -69,22 +69,21 @@ async def safe_transfer(guild_id: int, from_user: int, to_user: int,
                 f"SELECT {currency} FROM economy WHERE guild_id=? AND user_id=?",
                 (guild_id, to_user))).fetchone()
 
-            # Ledger rows are part of the same BEGIN IMMEDIATE transaction as
-            # both wallets. A logging failure must roll the transfer back.
-            await _log_ledger(guild_id, from_user, currency, -amount,
-                               from_row[0] if from_row else None,
-                               "transfer_out", reason, source,
-                               related_user_id=to_user, db=db)
-            await _log_ledger(guild_id, to_user, currency, amount,
-                               to_row[0] if to_row else None,
-                               "transfer_in", reason, source,
-                               related_user_id=from_user, db=db)
             await db.commit()
         except InsufficientBalance:
             raise
         except Exception:
             await db.execute("ROLLBACK")
             raise
+
+    await _log_ledger(guild_id, from_user, currency, -amount,
+                       from_row[0] if from_row else None,
+                       "transfer_out", reason, source,
+                       related_user_id=to_user)
+    await _log_ledger(guild_id, to_user, currency, amount,
+                       to_row[0] if to_row else None,
+                       "transfer_in", reason, source,
+                       related_user_id=from_user)
 
 
 async def safe_deduct(guild_id: int, user_id: int, amount: int,
@@ -130,15 +129,16 @@ async def safe_deduct(guild_id: int, user_id: int, amount: int,
         await connection.execute("BEGIN IMMEDIATE")
         try:
             new_row = await apply(connection)
-            await _log_ledger(guild_id, user_id, currency, -amount,
-                               new_row[0] if new_row else None,
-                               "deduct", reason, source, db=connection)
             await connection.commit()
         except InsufficientBalance:
             raise
         except Exception:
             await connection.execute("ROLLBACK")
             raise
+
+    await _log_ledger(guild_id, user_id, currency, -amount,
+                       new_row[0] if new_row else None,
+                       "deduct", reason, source)
 
 
 async def safe_credit(guild_id: int, user_id: int, amount: int,
@@ -170,16 +170,12 @@ async def safe_credit(guild_id: int, user_id: int, amount: int,
         return new_row[0] if new_row else 0
 
     async with aiosqlite.connect(DB_PATH) as connection:
-        await connection.execute("BEGIN IMMEDIATE")
-        try:
-            new_row = await apply(connection)
-            await _log_ledger(guild_id, user_id, currency, amount,
-                               new_row[0] if new_row else None,
-                               "credit", reason, source, db=connection)
-            await connection.commit()
-        except Exception:
-            await connection.execute("ROLLBACK")
-            raise
+        new_row = await apply(connection)
+        await connection.commit()
+
+    await _log_ledger(guild_id, user_id, currency, amount,
+                       new_row[0] if new_row else None,
+                       "credit", reason, source)
 
 
 async def safe_admin_deduct(guild_id: int, user_id: int, amount: int,
@@ -205,14 +201,15 @@ async def safe_admin_deduct(guild_id: int, user_id: int, amount: int,
             new_row = await (await db.execute(
                 f"SELECT {currency} FROM economy WHERE guild_id=? AND user_id=?",
                 (guild_id, user_id))).fetchone()
-            new_balance = new_row[0] if new_row else 0
-            actually_removed = old_balance - new_balance
-            await _log_ledger(guild_id, user_id, currency, -actually_removed,
-                               new_balance, "deduct", reason, source, db=db)
             await db.commit()
         except Exception:
             await db.execute("ROLLBACK")
             raise
+
+    new_balance = new_row[0] if new_row else 0
+    actually_removed = old_balance - new_balance
+    await _log_ledger(guild_id, user_id, currency, -actually_removed,
+                       new_balance, "deduct", reason, source)
     return new_balance
 
 
@@ -337,20 +334,22 @@ async def safe_convert(guild_id: int, user_id: int, coin_amount: int,
             new_diamonds_row = await (await db.execute(
                 "SELECT diamonds FROM economy WHERE guild_id=? AND user_id=?",
                 (guild_id, user_id))).fetchone()
-            new_balance  = new_balance_row[0] if new_balance_row else 0
-            new_diamonds = new_diamonds_row[0] if new_diamonds_row else 0
-            await _log_ledger(guild_id, user_id, "balance", -coins_spent,
-                               new_balance, "convert_out",
-                               f"{reason} ({rate}:1 rate)", source, db=db)
-            await _log_ledger(guild_id, user_id, "diamonds", diamonds_gained,
-                               new_diamonds, "convert_in",
-                               f"{reason} ({rate}:1 rate)", source, db=db)
             await db.commit()
         except InsufficientBalance:
             raise
         except Exception:
             await db.execute("ROLLBACK")
             raise
+
+    new_balance  = new_balance_row[0] if new_balance_row else 0
+    new_diamonds = new_diamonds_row[0] if new_diamonds_row else 0
+
+    await _log_ledger(guild_id, user_id, "balance", -coins_spent,
+                       new_balance, "convert_out",
+                       f"{reason} ({rate}:1 rate)", source)
+    await _log_ledger(guild_id, user_id, "diamonds", diamonds_gained,
+                       new_diamonds, "convert_in",
+                       f"{reason} ({rate}:1 rate)", source)
 
     return {
         "coins_spent": coins_spent,
