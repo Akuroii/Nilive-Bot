@@ -40,7 +40,7 @@
         <div class="card">
             <div class="eb-field-header">
                 <span class="eb-field-label"><svg class="icon-inline" viewBox="0 0 24 24" style="width:14px;height:14px;stroke:currentColor;fill:none;stroke-width:2;vertical-align:-2px;margin-right:4px;" aria-hidden="true"><use href="#nero-i-file"></use></svg> ATTACHMENTS</span>
-                <span class="eb-counter" id="eb-attach-counter">0 / 10 &middot; 0MB / 25MB</span>
+                <span class="eb-counter" id="eb-attach-counter">0 / 10 &middot; checking per-file limit…</span>
             </div>
             <p class="text-muted text-sm" style="margin-bottom:12px;">
                 Files stay in your browser only — nothing is uploaded until you press Send.
@@ -422,7 +422,16 @@ const wrapSelection = EC.wrapSelection;
 // ═══════════════════════════════════════════════════════════════
 const MAX_EMBEDS = 10;
 const MAX_ATTACHMENTS = 10;
-const MAX_ATTACH_TOTAL_BYTES = 25 * 1024 * 1024;
+let maxAttachmentFileBytes = 20 * 1024 * 1024;
+let attachmentLimitVerified = false;
+fetch('/api/embedbuilder/upload-limit', { headers: buildStudioHeaders() }).then(r => r.ok ? r.json() : Promise.reject())
+    .then(data => {
+        if (Number.isInteger(data.file_bytes_max) && data.file_bytes_max > 0) {
+            maxAttachmentFileBytes = data.file_bytes_max;
+            attachmentLimitVerified = data.verified === true;
+            renderAttachments();
+        }
+    }).catch(() => { renderAttachments(); });
 const MAX_CONTENT = 2000;
 const MAX_BUTTONS = 25;
 
@@ -965,15 +974,16 @@ fileInput.addEventListener('change', () => { addFiles(fileInput.files); fileInpu
 dropzone.addEventListener('drop', (e) => addFiles(e.dataTransfer.files));
 
 function addFiles(fileList) {
-    let totalBytes = attachments.reduce((s, a) => s + a.size, 0);
     for (const f of fileList) {
         if (attachments.length >= MAX_ATTACHMENTS) {
             showToast(`Max ${MAX_ATTACHMENTS} attachments`, 'warning'); break;
         }
-        if (totalBytes + f.size > MAX_ATTACH_TOTAL_BYTES) {
-            showToast('Attachments would exceed the 25MB total limit', 'warning'); break;
+        if (f.size > maxAttachmentFileBytes) {
+            showToast(`File exceeds the ${fmtBytes(maxAttachmentFileBytes)} per-file limit`, 'warning'); continue;
         }
-        totalBytes += f.size;
+        if (attachments.some(a => a.name === f.name)) {
+            showToast('Attachments must have distinct filenames', 'warning'); continue;
+        }
         attachments.push({
             id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
             name: f.name,
@@ -1117,15 +1127,15 @@ function removeAttachment(id) {
 }
 
 function fmtBytes(n) {
-    if (n >= 1024 * 1024) return (n / 1024 / 1024).toFixed(2) + 'MB';
-    if (n >= 1024) return (n / 1024).toFixed(1) + 'KB';
+    if (n >= 1024 * 1024) return (n / 1024 / 1024).toFixed(2) + 'MiB';
+    if (n >= 1024) return (n / 1024).toFixed(1) + 'KiB';
     return n + 'B';
 }
 
 function renderAttachments() {
     const totalBytes = attachments.reduce((s, a) => s + a.size, 0);
-    attachCounter.textContent = `${attachments.length} / ${MAX_ATTACHMENTS} · ${fmtBytes(totalBytes)} / 25MB`;
-    attachCounter.classList.toggle('eb-counter-warn', totalBytes > MAX_ATTACH_TOTAL_BYTES * 0.8);
+    attachCounter.textContent = `${attachments.length} / ${MAX_ATTACHMENTS} · ${fmtBytes(totalBytes)} total · ${fmtBytes(maxAttachmentFileBytes)} per file${attachmentLimitVerified ? '' : ' (default; server limit unverified)'}`;
+    attachCounter.classList.toggle('eb-counter-warn', attachments.some(a => a.size > maxAttachmentFileBytes));
 
     // Each attachment is rendered inside its own try/catch — one bad item
     // (e.g. a Blob that didn't survive an IndexedDB round-trip cleanly in
@@ -2566,6 +2576,7 @@ function setStatus(msg, ok) {
 
 const cleanEmbedsForPayload = () => EC.cleanEmbedsForPayload(state.embeds);
 
+let pendingSend = null;
 document.getElementById('eb-send-btn').addEventListener('click', async () => {
     const chEl = document.getElementById('eb-send-channel');
     const channelId = (typeof window.$ === 'function' ? window.$('#eb-send-channel').val() : null) || (chEl ? chEl.value : '');
@@ -2623,7 +2634,6 @@ document.getElementById('eb-send-btn').addEventListener('click', async () => {
         try {
             const fd = new FormData();
             fd.append('channel_id', channelId);
-            const opNonce = 'n' + Date.now().toString(36) + Math.random().toString(36).substring(2, 8);
             const payloadObj = {
                 content: state.content || undefined,
                 embeds,
@@ -2631,8 +2641,12 @@ document.getElementById('eb-send-btn').addEventListener('click', async () => {
                 select_menus: selectMenus.length ? selectMenus : undefined,
                 action_select_menus: actionSelectMenus.length ? actionSelectMenus : undefined,
                 panel_config: (buttons.length || selectMenus.length) ? panelConfig : undefined,
-                nonce: opNonce
             };
+            const fingerprint = JSON.stringify([channelId, payloadObj, attachments.map(a => [a.id, a.name, a.size])]);
+            if (!pendingSend || pendingSend.fingerprint !== fingerprint) {
+                pendingSend = { fingerprint, nonce: 'n' + Date.now().toString(36) + Math.random().toString(36).substring(2, 8) };
+            }
+            payloadObj.nonce = pendingSend.nonce;
             fd.append('payload_json', JSON.stringify(payloadObj));
             // Only local (not-yet-uploaded) attachments get sent as real
             // multipart files here — 'remote' is reserved for the future
@@ -2647,6 +2661,7 @@ document.getElementById('eb-send-btn').addEventListener('click', async () => {
             });
             const data = await res.json();
             if (data.success) {
+                pendingSend = null;
                 setStatus('Sent!', true);
                 showToast('Message sent to Discord!');
                 // Attachments are one-shot — the Files just got uploaded and
@@ -2667,7 +2682,7 @@ document.getElementById('eb-send-btn').addEventListener('click', async () => {
                 showToast(data.error || 'Send failed', 'error');
             }
         } catch (e) {
-            setStatus('❌ Connection error', false);
+            setStatus('❌ Connection error; message may have been sent. Retry unchanged.', false);
         } finally {
             setLoading(btn, false);
         }

@@ -96,6 +96,19 @@ SELECT_OPTION_DESCRIPTION_MAX = 100
 SELECT_PLACEHOLDER_MAX = 150
 
 
+def guild_attachment_file_bytes(premium_tier) -> int:
+    """Conservative bot upload ceiling for a verified guild boost tier.
+
+    Experimental server perks are intentionally not inferred from the tier.
+    Discord remains the final authority.
+    """
+    if type(premium_tier) is int and premium_tier == 3:
+        return 100 * 1024 * 1024
+    if type(premium_tier) is int and premium_tier == 2:
+        return 50 * 1024 * 1024
+    return 20 * 1024 * 1024
+
+
 def attachment_max_file_bytes() -> int:
     """
     The advisory per-file cap, overridable by deployment.
