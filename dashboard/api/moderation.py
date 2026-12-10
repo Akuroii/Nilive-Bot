@@ -162,7 +162,7 @@ def api_mod_export():
 
 
 @api_bp.route("/moderation/quick-action", methods=["POST"])
-@require_api_permission(LEVEL_MODERATOR)
+@require_api_permission(LEVEL_ADMIN)
 def api_mod_quick_action():
     guild_id    = get_session_guild_id()
     data        = request.json
@@ -494,7 +494,7 @@ def api_toggle_auto_escalation():
 
 
 @api_bp.route("/moderation/clear-warnings", methods=["POST"])
-@require_api_permission(LEVEL_MODERATOR)
+@require_api_permission(LEVEL_ADMIN)
 def api_clear_warnings():
     guild_id  = get_session_guild_id()
     target_id = request.json.get("user_id")

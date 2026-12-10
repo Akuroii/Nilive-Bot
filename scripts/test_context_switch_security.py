@@ -1,11 +1,22 @@
 """Cross-tab guild changes must require authorization and an explicit CSRF POST."""
 import time
 import unittest
+from datetime import datetime, timezone
 import phase1_support as S
 import dashboard.app as dashboard
 
 class GuildContextTests(unittest.TestCase):
+    def install(self, guild_id):
+        # Authorization now requires the atomic bot-install/sync gate for every
+        # grant, so dashboard fixtures must model an installed, synchronized guild.
+        now = datetime.now(timezone.utc).isoformat()
+        S.execute("INSERT OR REPLACE INTO bot_guilds(guild_id,name,icon,owner_id,member_count,synced_at) VALUES (?,?,NULL,?,0,?)",
+                  (guild_id, f'Guild {guild_id}', 99, now))
+        for key in ('guilds_synced', 'bot_sync_lease'):
+            S.execute("INSERT OR REPLACE INTO bot_sync_state(key,value,updated_at) VALUES (?,'1',?)", (key, now))
+
     def setUp(self):
+        self.install(S.GUILD)
         S.execute('DELETE FROM dashboard_users WHERE user_id=?',(S.USER,))
         S.execute("INSERT INTO dashboard_users(guild_id,user_id,permission_level,enabled) VALUES (?,?,?,1)",(S.GUILD,S.USER,'admin'))
         self.client=dashboard.app.test_client()
@@ -15,6 +26,7 @@ class GuildContextTests(unittest.TestCase):
 
     def test_authorized_cross_guild_get_requires_explicit_switch(self):
         target=S.GUILD+1
+        self.install(target)
         S.execute("INSERT INTO dashboard_users(guild_id,user_id,permission_level,enabled) VALUES (?,?,?,1)",(target,S.USER,'admin'))
         r=self.client.get('/leveling?tab=rewards&g='+str(target))
         self.assertEqual(r.status_code,200)
@@ -28,6 +40,7 @@ class GuildContextTests(unittest.TestCase):
 
     def test_legacy_get_only_confirms_and_post_requires_csrf(self):
         target = S.GUILD + 1
+        self.install(target)
         S.execute("INSERT INTO dashboard_users(guild_id,user_id,permission_level,enabled) VALUES (?,?,?,1)",
                   (target, S.USER, 'admin'))
         for method in ('get', 'head'):
@@ -51,6 +64,7 @@ class GuildContextTests(unittest.TestCase):
 
     def test_legacy_confirmation_rechecks_grant_on_post(self):
         target = S.GUILD + 1
+        self.install(target)
         S.execute("INSERT INTO dashboard_users(guild_id,user_id,permission_level,enabled) VALUES (?,?,?,1)",
                   (target, S.USER, 'admin'))
         self.assertEqual(self.client.get('/select-guild/' + str(target)).status_code, 200)

@@ -332,7 +332,7 @@ def api_tickets_delete_panel(panel_id: int):
 
 
 @api_bp.route("/tickets/claim/<int:ticket_id>", methods=["POST"])
-@require_api_permission(LEVEL_MODERATOR)
+@require_api_permission(LEVEL_ADMIN)
 def api_tickets_claim(ticket_id: int):
     guild_id = get_session_guild_id()
     user     = current_user()
@@ -352,7 +352,7 @@ def api_tickets_claim(ticket_id: int):
 
 
 @api_bp.route("/tickets/transfer/<int:ticket_id>", methods=["POST"])
-@require_api_permission(LEVEL_MODERATOR)
+@require_api_permission(LEVEL_ADMIN)
 def api_tickets_transfer(ticket_id: int):
     guild_id = get_session_guild_id()
     to_user  = request.json.get("to_user", "")
@@ -371,7 +371,7 @@ def api_tickets_transfer(ticket_id: int):
 
 
 @api_bp.route("/tickets/tag/<int:ticket_id>", methods=["POST"])
-@require_api_permission(LEVEL_MODERATOR)
+@require_api_permission(LEVEL_ADMIN)
 def api_tickets_tag(ticket_id: int):
     guild_id = get_session_guild_id()
     tags     = request.json.get("tags", [])

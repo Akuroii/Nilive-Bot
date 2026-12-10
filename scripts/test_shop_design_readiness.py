@@ -90,6 +90,8 @@ def seed_option(root_id, index, price=100):
 
 def main():
     asyncio.run(reset_database())
+    from scripts.support.installed_guilds import seed_installed_guilds
+    seed_installed_guilds(GUILD, GUILD + 1)
     execute("INSERT INTO dashboard_users (guild_id,user_id,permission_level,enabled) "
             "VALUES (?,?,'owner',1)", (GUILD, USER))
     client = app.test_client()

@@ -94,12 +94,21 @@ class FakeBot:
 class FakeResponse:
     def __init__(self):
         self.sent, self.edited = [], []
+        self.done = False
+
+    def is_done(self):
+        return self.done
+
+    async def defer(self, **kw):
+        self.done = True
 
     async def send_message(self, content=None, **kw):
         self.sent.append({"content": content, **kw})
+        self.done = True
 
     async def edit_message(self, **kw):
         self.edited.append(kw)
+        self.done = True
 
 
 class FakeInteraction:

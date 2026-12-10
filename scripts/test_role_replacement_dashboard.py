@@ -94,6 +94,8 @@ def unassignable_reason(reason, label):
 
 def main():
     asyncio.run(reset_database())
+    from scripts.support.installed_guilds import seed_installed_guilds
+    seed_installed_guilds(GUILD, OTHER_GUILD)
     seed_access()
     seed_access(OTHER_GUILD)
     client = client_for()

@@ -23,6 +23,8 @@ class Tags(HTMLParser):
 
 class DashboardRedesignTests(unittest.TestCase):
     def setUp(self):
+        from dashboard.utils.async_utils import run_async
+        run_async(S.reset_database())
         S.execute('DELETE FROM dashboard_users WHERE user_id=?', (S.USER,))
         S.execute("INSERT INTO dashboard_users(guild_id,user_id,permission_level,enabled) VALUES (?,?,?,1)",
                   (S.GUILD, S.USER, 'owner'))

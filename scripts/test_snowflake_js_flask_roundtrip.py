@@ -146,6 +146,8 @@ class SnowflakeJsFlaskRoundTripTests(unittest.TestCase):
     def setUp(self):
         S.execute("DELETE FROM dashboard_users")
         S.execute("DELETE FROM leveling_member_blacklist")
+        from scripts.support.installed_guilds import seed_installed_guilds
+        seed_installed_guilds(*PROD_GUILDS)
         self.client = dashboard.app.test_client()
 
     def _login(self, user_id: int, csrf_token: str = "rt-csrf-token", guild_id: int | None = None):

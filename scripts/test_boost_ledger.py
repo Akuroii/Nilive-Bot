@@ -37,6 +37,7 @@ import sys
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -87,6 +88,10 @@ def _rebind_db(path: str) -> None:
     ):
         if hasattr(mod, "DB_PATH"):
             mod.DB_PATH = path
+    # The atomic helper's default db_path is bound at function definition;
+    # point this imported reference at the same rebound scratch database.
+    dash_perms.check_bot_guild_access_atomic = partial(
+        database.check_bot_guild_access_atomic, db_path=path)
 
 
 class _RoleObj:
@@ -628,6 +633,10 @@ class BoostLedgerAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         await database.restore_bot_sync_state(db_path=self.db_path)
 
         admin_uid = 777777777777777777
+        await database.record_bot_guild_join(
+            GUILD_ID, "Boost Ledger Test Guild", None, owner_id=admin_uid,
+            db_path=self.db_path)
+        await database.restore_bot_sync_state(db_path=self.db_path)
         async with aiosqlite.connect(self.db_path) as db:
             await db.execute(
                 "INSERT INTO dashboard_users (guild_id, user_id, permission_level, enabled) "

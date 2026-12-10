@@ -2736,7 +2736,8 @@ async def init_db():
               f"{', '.join(str(i) for i in VISIBLE_OWNER_IDS)}")
 
 
-async def add_guild_owner(guild_id: int, owner_discord_id: int):
+async def add_guild_owner(guild_id: int, owner_discord_id: int, *,
+                          revoke_previous: bool = True):
     """
     Grants dashboard 'owner' access to a guild's REAL Discord server
     owner (guild.owner_id, passed in by the caller — this file has no
@@ -2748,17 +2749,43 @@ async def add_guild_owner(guild_id: int, owner_discord_id: int):
     ensure_owner_access() used to write, so init_db()'s one-time
     cleanup of THOSE rows can never collide with a fresh row here.
     """
+    if int(owner_discord_id or 0) <= 0:
+        return
     async with aiosqlite.connect(DB_PATH) as db:
-        # Relies on idx_du_unique(guild_id, user_id) to dedupe repeat
-        # calls (on_guild_join firing again, or main.py's on_ready
-        # backfill sweep re-running on every reconnect).
-        await db.execute("""
-            INSERT OR IGNORE INTO dashboard_users
-                (guild_id, user_id, permission_level,
-                 added_by_name, enabled)
-            VALUES (?, ?, 'owner', 'guild-owner-sync', 1)
-        """, (guild_id, owner_discord_id))
-        await db.commit()
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            # Revoke only rows created by guild-ownership synchronization.
+            # Manually granted entries and bot-wide trusted owners retain their
+            # own lifecycle. Visible bot owners are added with
+            # revoke_previous=False so they cannot evict the Discord guild owner.
+            if revoke_previous:
+                trusted = sorted(TRUSTED_DISCORD_IDS)
+                placeholders = ",".join("?" for _ in trusted)
+                await db.execute(f"""
+                    UPDATE dashboard_users SET enabled = 0
+                    WHERE guild_id = ? AND permission_level = 'owner'
+                      AND added_by_name = 'guild-owner-sync' AND user_id <> ?
+                      AND user_id NOT IN ({placeholders})
+                """, (guild_id, owner_discord_id, *trusted))
+            await db.execute("""
+                INSERT INTO dashboard_users
+                    (guild_id, user_id, permission_level,
+                     added_by_name, enabled)
+                VALUES (?, ?, 'owner', 'guild-owner-sync', 1)
+                ON CONFLICT(guild_id, user_id) DO UPDATE SET
+                    permission_level = excluded.permission_level,
+                    enabled = 1,
+                    added_by_name = CASE
+                        WHEN dashboard_users.permission_level = 'owner'
+                         AND dashboard_users.added_by_name IS NOT 'guild-owner-sync'
+                        THEN dashboard_users.added_by_name
+                        ELSE excluded.added_by_name
+                    END
+            """, (guild_id, owner_discord_id))
+            await db.commit()
+        except Exception:
+            await db.execute("ROLLBACK")
+            raise
     print(f"✅ Owner access granted for guild {guild_id} (owner={owner_discord_id})")
 
 
@@ -2947,14 +2974,18 @@ async def record_bot_guild_remove(guild_id: int, db_path: str = DB_PATH):
         await db.commit()
 
 
-async def record_bot_guild_update(guild_id: int, name: str, icon: str | None, db_path: str = DB_PATH):
+async def record_bot_guild_update(guild_id: int, name: str, icon: str | None,
+                                  db_path: str = DB_PATH, *,
+                                  owner_id: int | None = None):
     now = datetime.now(timezone.utc).isoformat()
     async with aiosqlite.connect(db_path) as db:
         await db.execute("""
             UPDATE bot_guilds
-            SET name = ?, icon = ?, synced_at = ?
+            SET name = ?, icon = ?, synced_at = ?,
+                owner_id = COALESCE(?, owner_id)
             WHERE guild_id = ?
-        """, (str(name), icon, now, int(guild_id)))
+        """, (str(name), icon, now,
+              int(owner_id) if owner_id is not None else None, int(guild_id)))
         await db.commit()
 
 

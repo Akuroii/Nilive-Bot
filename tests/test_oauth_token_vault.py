@@ -100,6 +100,12 @@ class TestPhase1OAuthTokenVault(unittest.TestCase):
         # Reset rate-limit buckets and wipe relevant tables cleanly inside isolated temp DB.
         dash_app._rate_limit_buckets.clear()
         run_async(database.init_db())
+        # Dashboard grants now require the same atomic installation/lease proof
+        # as the developer bypass; model that prerequisite in this fixture.
+        run_async(database.record_bot_guild_join(
+            self.GUILD_ID, "OAuth test guild", None,
+            owner_id=self.OWNER_USER_ID))
+        run_async(database.restore_bot_sync_state())
         with sqlite3.connect(_TEST_DB) as conn:
             conn.execute("DELETE FROM dashboard_oauth_tokens")
             conn.execute("DELETE FROM dashboard_users")
@@ -1263,6 +1269,10 @@ class TestPhase1OAuthTokenVault(unittest.TestCase):
                 (guild_b, self.OWNER_USER_ID),
             )
             conn.commit()
+        run_async(database.record_bot_guild_join(
+            guild_b, "OAuth test guild B", None,
+            owner_id=self.OWNER_USER_ID))
+        run_async(database.restore_bot_sync_state())
 
         # 1. Expired step-up state (> 600s) is rejected without overwriting token or guild.
         client_ttl = dash_app.app.test_client()
