@@ -8,6 +8,8 @@ import errno
 import fcntl
 import stat
 import tempfile
+import secrets
+import shutil
 from functools import wraps
 import aiosqlite
 import requests as _req
@@ -208,6 +210,37 @@ def _limit_concurrent_embed_upload(f):
             elif fd is not None:
                 os.close(fd)
     return guarded
+
+
+def _send_small_multipart(channel_id, bot_token, payload, file_info):
+    """Official Create Message fallback; disk-spooled and bounded by caller."""
+    boundary = "nero-" + secrets.token_hex(24)
+    with tempfile.TemporaryFile(mode="w+b") as body:
+        def write(text):
+            body.write(text.encode("utf-8"))
+
+        write(f'--{boundary}\r\nContent-Disposition: form-data; name="payload_json"\r\n'
+              'Content-Type: application/json\r\n\r\n')
+        write(json.dumps(payload, ensure_ascii=True))
+        write('\r\n')
+        for i, (file, name, _) in enumerate(file_info):
+            quoted = name.replace('"', r'\"')
+            write(f'--{boundary}\r\nContent-Disposition: form-data; name="files[{i}]"; filename="{quoted}"\r\n'
+                  'Content-Type: application/octet-stream\r\n\r\n')
+            file.stream.seek(0)
+            shutil.copyfileobj(file.stream, body, length=64 * 1024)
+            write('\r\n')
+        write(f'--{boundary}--\r\n')
+        size = body.tell()
+        # Discord's official Create Message request cap is 25 MiB.
+        if size > 25 * 1024 * 1024:
+            raise ValueError("Multipart request exceeds Discord's request limit")
+        body.seek(0)
+        return _req.post(f"https://discord.com/api/v10/channels/{channel_id}/messages",
+                         headers={"Authorization": f"Bot {bot_token}",
+                                  "Content-Type": f"multipart/form-data; boundary={boundary}",
+                                  "Content-Length": str(size)},
+                         data=body, timeout=30, allow_redirects=False)
 
 
 @api_bp.route("/embedbuilder/send", methods=["POST"])
@@ -449,11 +482,15 @@ def api_embedbuilder_send():
         return jsonify({"success": False, "error": ch_err}), ch_status
 
     uploads = []
+    use_multipart = False
     if files:
         file_limit, _ = _guild_upload_limit(guild_id, bot_token)
         for _, name, size in file_info:
             if size > file_limit:
                 return jsonify({"success": False, "error": f"{name} exceeds this server's per-file limit of {file_limit // (1024 * 1024)} MiB."}), 400
+        # The official multipart fallback is confined to the conservative default
+        # per-message budget, and only before any file PUT or message creation.
+        can_fallback = sum(size for _, _, size in file_info) <= 20 * 1024 * 1024
         try:
             url_response = _req.post(
                 f"https://discord.com/api/v10/channels/{channel_id}/attachments",
@@ -461,40 +498,54 @@ def api_embedbuilder_send():
                 json={"files": [{"id": str(i), "filename": name, "file_size": size,
                                   "original_content_type": f.mimetype or "application/octet-stream"}
                                  for i, (f, name, size) in enumerate(file_info)]}, timeout=15, allow_redirects=False)
-            if url_response.status_code not in (200, 201):
-                return jsonify({"success": False, "error": f"Discord could not create upload URLs ({url_response.status_code})."}), 502
-            result = url_response.json()
-            uploads = result.get("attachments", []) if isinstance(result, dict) else []
-            if not isinstance(uploads, list):
-                uploads = []
-            by_id = {str(u.get("id")): u for u in uploads if isinstance(u, dict)}
-            if (len(uploads) != len(file_info) or len(by_id) != len(file_info)
-                    or any(str(i) not in by_id for i in range(len(file_info)))
-                    or any(not _upload_url_safe(u.get("upload_url")) or not isinstance(u.get("upload_filename"), str)
-                           or not u.get("upload_filename") for u in by_id.values())):
-                _cleanup_uploads(uploads, bot_token)
-                return jsonify({"success": False, "error": "Discord returned invalid upload information."}), 502
-            for i, (f, name, size) in enumerate(file_info):
-                uploaded = _req.put(by_id[str(i)]["upload_url"], data=f.stream,
-                                    headers={"Content-Type": f.mimetype or "application/octet-stream", "Content-Length": str(size)},
-                                    timeout=(10, 180), allow_redirects=False)
-                if not 200 <= uploaded.status_code < 300:
-                    _cleanup_uploads(uploads, bot_token)
-                    return jsonify({"success": False, "error": f"Cloud upload failed ({uploaded.status_code})."}), 502
-            discord_payload["attachments"] = [{"id": str(i), "filename": name,
-                                                "uploaded_filename": by_id[str(i)]["upload_filename"]}
-                                               for i, (_, name, _) in enumerate(file_info)]
+        except _req.exceptions.RequestException:
+            if not can_fallback:
+                return jsonify({"success": False, "error": "Discord upload URL request failed or timed out."}), 502
+            use_multipart = True
         except Exception:
-            _cleanup_uploads(uploads, bot_token)
-            return jsonify({"success": False, "error": "Cloud upload failed or timed out."}), 502
+            return jsonify({"success": False, "error": "Discord upload URL request failed."}), 502
+        if not use_multipart and url_response.status_code not in (200, 201):
+            if can_fallback and (url_response.status_code in (403, 404, 405) or url_response.status_code >= 500):
+                use_multipart = True
+            else:
+                return jsonify({"success": False, "error": f"Discord could not create upload URLs ({url_response.status_code})."}), 502
+        if not use_multipart:
+            try:
+                result = url_response.json()
+                uploads = result.get("attachments", []) if isinstance(result, dict) else []
+                if not isinstance(uploads, list):
+                    uploads = []
+                by_id = {str(u.get("id")): u for u in uploads if isinstance(u, dict)}
+                if (len(uploads) != len(file_info) or len(by_id) != len(file_info)
+                        or any(str(i) not in by_id for i in range(len(file_info)))
+                        or any(not _upload_url_safe(u.get("upload_url")) or not isinstance(u.get("upload_filename"), str)
+                               or not u.get("upload_filename") for u in by_id.values())):
+                    _cleanup_uploads(uploads, bot_token)
+                    return jsonify({"success": False, "error": "Discord returned invalid upload information."}), 502
+                for i, (f, name, size) in enumerate(file_info):
+                    uploaded = _req.put(by_id[str(i)]["upload_url"], data=f.stream,
+                                        headers={"Content-Type": f.mimetype or "application/octet-stream", "Content-Length": str(size)},
+                                        timeout=(10, 180), allow_redirects=False)
+                    if not 200 <= uploaded.status_code < 300:
+                        _cleanup_uploads(uploads, bot_token)
+                        return jsonify({"success": False, "error": f"Cloud upload failed ({uploaded.status_code})."}), 502
+                discord_payload["attachments"] = [{"id": str(i), "filename": name,
+                                                    "uploaded_filename": by_id[str(i)]["upload_filename"]}
+                                                   for i, (_, name, _) in enumerate(file_info)]
+            except Exception:
+                _cleanup_uploads(uploads, bot_token)
+                return jsonify({"success": False, "error": "Cloud upload failed or timed out."}), 502
 
     try:
-        resp = _req.post(
-            f"https://discord.com/api/v10/channels/{channel_id}/messages",
-            headers={"Authorization": f"Bot {bot_token}", "Content-Type": "application/json"},
-            json=discord_payload, timeout=15, allow_redirects=False)
+        if use_multipart:
+            resp = _send_small_multipart(channel_id, bot_token, discord_payload, file_info)
+        else:
+            resp = _req.post(
+                f"https://discord.com/api/v10/channels/{channel_id}/messages",
+                headers={"Authorization": f"Bot {bot_token}", "Content-Type": "application/json"},
+                json=discord_payload, timeout=15, allow_redirects=False)
     except Exception:
-        # Discord may have created the message: retain uploads and reuse nonce.
+        # Message creation may have succeeded. Never switch send method here.
         return jsonify({"success": False, "uncertain": True, "error": "Discord's response was not received. The message may have been sent; retry unchanged with the same nonce."}), 502
 
     if 400 <= resp.status_code < 500 and resp.status_code != 408:

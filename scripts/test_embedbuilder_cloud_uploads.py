@@ -1,5 +1,6 @@
 """Offline Flask/Discord boundary regressions. Run: python scripts/test_embedbuilder_cloud_uploads.py"""
 import asyncio
+import base64
 import io
 import json
 import os
@@ -41,6 +42,8 @@ class CloudUploads(unittest.TestCase):
         self.tier, self.calls, self.deletes = 3, [], []
         self.put_status, self.message_status, self.url_status = 200, 200, 200
         self.bad_url, self.timeout = False, False
+        self.slot_timeout = False
+        self.multipart_received = []
         self.slot_mismatch = False
         self.upload_streams = []
         self.returned_attachments = None
@@ -57,11 +60,26 @@ class CloudUploads(unittest.TestCase):
     def post(self, url, **kwargs):
         self.calls.append((url, kwargs))
         if url.endswith('/attachments'):
+            if self.slot_timeout:
+                import requests
+                raise requests.exceptions.Timeout('slot timeout')
             uploads = [{'id': f['id'], 'upload_filename': 'uuid/' + f['filename'],
                         'upload_url': ('https://evil.test/secret' if self.bad_url else 'https://discord-attachments-uploads-prd.storage.googleapis.com/file?secret=abc')}
                        for f in kwargs['json']['files']]
             return Response(self.url_status, {'attachments': uploads[:-1] if self.slot_mismatch else uploads})
         if self.timeout: raise TimeoutError('do not leak signed URL')
+        if 'data' in kwargs:
+            from werkzeug.formparser import parse_form_data
+            self.assertFalse(kwargs['allow_redirects'])
+            env = {'wsgi.input': kwargs['data'], 'CONTENT_TYPE': kwargs['headers']['Content-Type'],
+                   'CONTENT_LENGTH': kwargs['headers']['Content-Length'], 'REQUEST_METHOD': 'POST'}
+            _, form, files = parse_form_data(env)
+            try:
+                self.multipart_received.append((json.loads(form['payload_json']),
+                    [(f.filename, f.read()) for _, f in files.items(multi=True)]))
+            finally:
+                for _, f in files.items(multi=True):
+                    f.close()
         body = {'id': '123456789', 'message': 'rejected'}
         if self.returned_attachments is not None: body['attachments'] = self.returned_attachments
         return Response(self.message_status, body)
@@ -152,8 +170,63 @@ class CloudUploads(unittest.TestCase):
         self.put_status = 200; self.bad_url = True; self.deletes.clear()
         self.assertFalse(self.send([('a.png', 1)]).json['success'])
         self.assertEqual(len(self.deletes), 1)
-        self.bad_url = False; self.url_status = 403
+        self.bad_url = False; self.url_status = 429
         self.assertFalse(self.send([('a.png', 1)]).json['success'])
+
+    def test_fallback_on_slot_rejection_preserves_image_and_nonce(self):
+        self.url_status = 403
+        payload = {'content': 'image', 'nonce': 'same', 'embeds': [{'image': {'url': 'attachment://a.png'}}]}
+        result = self.send([('a.png', 4), ('b.png', 3)], payload)
+        self.assertTrue(result.json['success'])
+        sent, files = self.multipart_received[-1]
+        self.assertEqual(sent['embeds'], payload['embeds'])
+        self.assertEqual(sent['nonce'], 'same')
+        self.assertTrue(sent['enforce_nonce'])
+        self.assertEqual(files, [('a.png', b'\x00' * 4), ('b.png', b'\x00' * 3)])
+        self.assertFalse(self.deletes)
+        self.assertFalse(any('storage.googleapis.com' in url for url, _ in self.calls))
+
+    def test_fallback_transmits_real_png_bytes(self):
+        self.url_status = 404
+        image = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=')
+        response = self.client.post('/api/embedbuilder/send', headers={'X-CSRF-Token': 'test-csrf'},
+            data={'channel_id': '123', 'payload_json': json.dumps({'embeds': [{'thumbnail': {'url': 'attachment://pixel.png'}}]}),
+                  'files': (io.BytesIO(image), 'pixel.png')})
+        try:
+            self.assertTrue(response.json['success'])
+            self.assertEqual(self.multipart_received[-1][1], [('pixel.png', image)])
+            self.assertEqual(self.multipart_received[-1][0]['embeds'][0]['thumbnail']['url'], 'attachment://pixel.png')
+        finally:
+            response.request.environ['wsgi.input'].close()
+
+    def test_fallback_only_before_put_and_below_default_budget(self):
+        self.slot_timeout = True
+        self.assertTrue(self.send([('a.png', 4)]).json['success'])
+        self.assertEqual(len(self.multipart_received), 1)
+        self.assertFalse(self.send([('large.png', 20 * 1024 * 1024 + 1)]).json['success'])
+        self.assertEqual(len(self.multipart_received), 1)
+        self.slot_timeout = False; self.put_status = 500
+        self.assertFalse(self.send([('a.png', 4)]).json['success'])
+        self.assertEqual(len(self.multipart_received), 1)
+        self.put_status = 200; self.timeout = True
+        self.assertTrue(self.send([('a.png', 4)]).json['uncertain'])
+        self.assertEqual(len(self.multipart_received), 1)
+
+    def test_fallback_on_unavailable_slot_service_but_not_rate_limit(self):
+        self.url_status = 503
+        self.assertTrue(self.send([('a.png', 1)]).json['success'])
+        self.assertEqual(len(self.multipart_received), 1)
+        self.url_status = 429
+        self.assertFalse(self.send([('b.png', 1)]).json['success'])
+        self.assertEqual(len(self.multipart_received), 1)
+
+    def test_fallback_timeout_is_uncertain_without_second_attempt(self):
+        self.url_status = 405
+        self.timeout = True
+        result = self.send([('a.png', 1)])
+        self.assertTrue(result.json['uncertain'])
+        self.assertEqual(len([url for url, _ in self.calls if url.endswith('/messages')]), 1)
+        self.assertFalse(self.deletes)
 
     def test_final_failure_and_uncertain_timeout(self):
         self.message_status = 400
