@@ -4,6 +4,11 @@ import io
 import time
 import json
 import base64
+import errno
+import fcntl
+import stat
+import tempfile
+from functools import wraps
 import aiosqlite
 import requests as _req
 from flask import jsonify, request
@@ -160,8 +165,54 @@ def _upload_url_safe(url):
         return False
 
 
+def _limit_concurrent_embed_upload(f):
+    """One V1 send per shared temp filesystem, including multipart parsing.
+
+    Keep the lock file in place: unlinking it would allow simultaneous locks on
+    different inodes. flock releases automatically if a worker exits. Different
+    replicas or isolated /tmp mounts are independent resource domains.
+    """
+    @wraps(f)
+    def guarded(*args, **kwargs):
+        fd = None
+        locked = False
+        try:
+            path = os.path.join(tempfile.gettempdir(), "nero-embedbuilder-upload.lock")
+            fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return jsonify({"success": False, "error": "Upload guard unavailable. Try again later."}), 503
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+            except OSError as exc:
+                if exc.errno in (errno.EACCES, errno.EAGAIN):
+                    response = jsonify({"success": False, "error": "Another Embed Builder upload is in progress. Please retry shortly."})
+                    response.headers["Retry-After"] = "5"
+                    return response, 429
+                return jsonify({"success": False, "error": "Upload guard unavailable. Try again later."}), 503
+            return f(*args, **kwargs)
+        except OSError:
+            if locked:
+                raise
+            return jsonify({"success": False, "error": "Upload guard unavailable. Try again later."}), 503
+        finally:
+            if locked:
+                try:
+                    # Close parsed spool files before allowing the next request.
+                    # Do not touch request.files when parsing never happened.
+                    actual_request = request._get_current_object()
+                    if "files" in actual_request.__dict__:
+                        actual_request.close()
+                finally:
+                    os.close(fd)  # Closing the descriptor releases flock.
+            elif fd is not None:
+                os.close(fd)
+    return guarded
+
+
 @api_bp.route("/embedbuilder/send", methods=["POST"])
 @require_api_permission(LEVEL_OWNER)
+@_limit_concurrent_embed_upload
 def api_embedbuilder_send():
     req_start_ts = time.time()
     guild_id = get_session_guild_id()

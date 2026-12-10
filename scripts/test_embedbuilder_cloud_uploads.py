@@ -1,9 +1,12 @@
 """Offline Flask/Discord boundary regressions. Run: python scripts/test_embedbuilder_cloud_uploads.py"""
 import asyncio
+import io
 import json
 import os
 import sys
 import tempfile
+import threading
+import subprocess
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -246,6 +249,97 @@ class CloudUploads(unittest.TestCase):
         result = self.send([('a.png', 1)])
         self.assertTrue(result.json['uncertain'])
         self.assertFalse(self.deletes)
+
+    def test_concurrent_requests_rejected_before_parsing_and_released(self):
+        entered = threading.Event()
+        release = threading.Event()
+        result = []
+        original_put = self.put
+
+        def blocking_put(url, **kwargs):
+            entered.set()
+            if not release.wait(10):
+                raise TimeoutError('test timed out')
+            return original_put(url, **kwargs)
+
+        def send_first():
+            try:
+                client = dash.app.test_client()
+                with client.session_transaction() as session:
+                    session.update(user={'id': str(USER), 'username': 'test'}, guild_id=GUILD,
+                                   expires_at=9999999999, csrf_token='test-csrf')
+                response = client.post('/api/embedbuilder/send', headers={'X-CSRF-Token': 'test-csrf'},
+                    data={'channel_id': '123', 'payload_json': json.dumps({'content': 'test'}),
+                          'files': (io.BytesIO(b'first'), 'a.png')})
+                result.append(response.json)
+                response.request.environ['wsgi.input'].close()
+            except Exception as exc:
+                result.append(exc)
+
+        with patch('dashboard.api.embedbuilder._req.put', side_effect=blocking_put):
+            worker = threading.Thread(target=send_first)
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(10), 'first request reached cloud PUT')
+                with patch.object(dash.app.request_class, '_load_form_data', side_effect=AssertionError('must not parse')):
+                    busy = self.client.post('/api/embedbuilder/send', headers={'X-CSRF-Token': 'test-csrf'},
+                                            data=b'not parsed', content_type='multipart/form-data; boundary=x')
+                self.assertEqual(busy.status_code, 429)
+                self.assertEqual(busy.headers['Retry-After'], '5')
+                busy.request.environ['wsgi.input'].close()
+            finally:
+                release.set()
+                worker.join(15)
+            self.assertFalse(worker.is_alive())
+        self.assertEqual(len(result), 1)
+        self.assertIsInstance(result[0], dict)
+        self.assertTrue(result[0]['success'])
+        self.assertTrue(self.send([('second.png', 1)]).json['success'])
+
+    def test_guard_released_after_failures_and_disconnect(self):
+        self.assertEqual(self.send([('..', 1)]).status_code, 400)
+        self.assertTrue(self.send([('valid.png', 1)]).json['success'])
+        self.put_status = 500
+        self.assertFalse(self.send([('bad.png', 1)]).json['success'])
+        self.put_status = 200
+        with patch('dashboard.api.embedbuilder._req.put', side_effect=TimeoutError('upload timeout')):
+            self.assertFalse(self.send([('put-timeout.png', 1)]).json['success'])
+        self.assertTrue(self.send([('after-timeout.png', 1)]).json['success'])
+        self.timeout = True
+        self.assertTrue(self.send([('uncertain.png', 1)]).json['uncertain'])
+        self.timeout = False
+        with patch('dashboard.api.embedbuilder._verify_channel_in_guild', side_effect=RuntimeError('simulated error')):
+            with self.assertRaises(RuntimeError):
+                self.send([('exception.png', 1)])
+        self.assertTrue(self.send([('after.png', 1)]).json['success'])
+        disconnected = self.client.post('/api/embedbuilder/send', data=b'partial',
+            environ_overrides={'CONTENT_LENGTH': '500'}, content_type='multipart/form-data; boundary=x',
+            headers={'X-CSRF-Token': 'test-csrf'})
+        self.assertEqual(disconnected.status_code, 400)
+        disconnected.request.environ['wsgi.input'].close()
+        self.assertTrue(self.send([('after-disconnect.png', 1)]).json['success'])
+
+    def test_lock_failure_is_fail_closed(self):
+        with patch('dashboard.api.embedbuilder.fcntl.flock', side_effect=OSError('not available')):
+            response = self.send([('a.png', 1)])
+        self.assertEqual(response.status_code, 503)
+        self.assertFalse(self.calls)
+        self.assertTrue(self.send([('a.png', 1)]).json['success'])
+
+    def test_lock_shared_across_processes_and_released_on_exit(self):
+        script = ("import fcntl,os,tempfile,time; "
+                  "p=os.path.join(tempfile.gettempdir(),'nero-embedbuilder-upload.lock'); "
+                  "f=open(p,'a'); fcntl.flock(f,fcntl.LOCK_EX); "
+                  "print('locked',flush=True); time.sleep(30)")
+        child = subprocess.Popen([sys.executable, '-c', script], stdout=subprocess.PIPE, text=True)
+        try:
+            self.assertEqual(child.stdout.readline().strip(), 'locked')
+            self.assertEqual(self.send([('busy.png', 1)]).status_code, 429)
+        finally:
+            child.terminate()
+            child.wait(timeout=10)
+            child.stdout.close()
+        self.assertTrue(self.send([('after-exit.png', 1)]).json['success'])
 
     def test_unverified_limit_is_conservative(self):
         self.tier = None
