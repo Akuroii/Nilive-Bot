@@ -212,6 +212,21 @@ section('CSP img-src must allow blob: (the origin of this bug)');
     }
 }
 
+section('V1 attachment aggregate limit');
+{
+    const toast = [];
+    const sb = { attachments: [], MAX_ATTACHMENTS: 10, MAX_ATTACH_TOTAL_BYTES: 100 * 1024 * 1024,
+        maxAttachmentFileBytes: 100 * 1024 * 1024, showToast: msg => toast.push(msg),
+        IMAGE_EXT_RE: /\.png$/i, imageMimeFor: () => 'image/png', fmtBytes: String,
+        renderAttachments: () => {}, renderPreview: () => {}, saveDraft: () => {}, Date, Math };
+    vm.createContext(sb);
+    vm.runInContext(extractPageBlock('function addFiles'), sb);
+    sb.addFiles([{name: 'large.png', size: 100 * 1024 * 1024, type: 'image/png'}]);
+    assert(sb.attachments.length === 1, 'one 100 MiB file is accepted');
+    sb.addFiles([{name: 'other.png', size: 1, type: 'image/png'}]);
+    assert(sb.attachments.length === 1 && toast.some(t => /total limit/.test(t)), 'file over aggregate cap is rejected');
+}
+
 console.log(`\nembedbuilder-attachments: ${pass} passed, ${fail} failed`);
 if (fail) { console.log('Failures:'); failures.forEach(f => console.log(' -', f)); process.exit(1); }
 console.log('ALL EMBED-BUILDER ATTACHMENT TESTS PASSED');

@@ -15,7 +15,8 @@ from dashboard.permissions import (
 from dashboard.api import api_bp
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit, quote
-from utils.discord_limits import ATTACHMENTS_MAX, guild_attachment_file_bytes
+from utils.discord_limits import (ATTACHMENTS_MAX, CLOUD_ATTACHMENT_TOTAL_BYTES_MAX,
+                                  CLOUD_UPLOAD_REQUEST_BYTES_MAX, guild_attachment_file_bytes)
 from utils import app_emoji_cache
 from utils.emoji import parse_emoji_input
 from utils.action_menus import (
@@ -130,7 +131,7 @@ def _guild_upload_limit(guild_id, token):
 def api_embedbuilder_upload_limit():
     token = os.getenv("DISCORD_TOKEN", "")
     limit, verified = _guild_upload_limit(get_session_guild_id(), token) if token else (guild_attachment_file_bytes(None), False)
-    return jsonify({"file_bytes_max": limit, "verified": verified})
+    return jsonify({"file_bytes_max": limit, "total_bytes_max": CLOUD_ATTACHMENT_TOTAL_BYTES_MAX, "verified": verified})
 
 
 def _cleanup_uploads(uploads, token):
@@ -154,7 +155,7 @@ def _upload_url_safe(url):
         host = parts.hostname or ""
         return (parts.scheme == "https" and not parts.username and not parts.password
                 and parts.port in (None, 443)
-                and (host == "storage.googleapis.com" or host.endswith(".storage.googleapis.com")))
+                and host == "discord-attachments-uploads-prd.storage.googleapis.com")
     except ValueError:
         return False
 
@@ -165,12 +166,19 @@ def api_embedbuilder_send():
     req_start_ts = time.time()
     guild_id = get_session_guild_id()
 
+    # Enforce before multipart parsing/spooling. Reject unknown-length bodies:
+    # Flask 3.0 has no per-request max_content_length setter.
+    if request.content_length is None:
+        return jsonify({"success": False, "error": "Upload requires a Content-Length header."}), 411
+    if request.content_length > CLOUD_UPLOAD_REQUEST_BYTES_MAX:
+        return jsonify({"success": False, "error": "Upload request exceeds the 101 MiB limit."}), 413
+
     channel_id = request.form.get("channel_id") or (request.json or {}).get("channel_id") if request.is_json else request.form.get("channel_id")
     payload_raw = request.form.get("payload_json")
     if not channel_id:
         return jsonify({"success": False, "error": "Pick a channel to send to"})
     channel_id = str(channel_id).strip()
-    if not channel_id.isascii() or not channel_id.isdigit() or not (0 < int(channel_id) <= 2**63 - 1):
+    if not channel_id.isascii() or not channel_id.isdigit() or len(channel_id) > 19 or not (0 < int(channel_id) <= 2**63 - 1):
         return jsonify({"success": False, "error": "Invalid Discord channel ID"}), 400
     if not payload_raw:
         return jsonify({"success": False, "error": "Missing message payload"})
@@ -180,6 +188,8 @@ def api_embedbuilder_send():
     except Exception:
         return jsonify({"success": False, "error": "Malformed payload_json"})
 
+    if not isinstance(payload, dict) or (payload.get("content") is not None and not isinstance(payload.get("content"), str)):
+        return jsonify({"success": False, "error": "Invalid message payload."}), 400
     content = (payload.get("content") or "").strip()
     embeds  = payload.get("embeds") or []
 
@@ -195,13 +205,16 @@ def api_embedbuilder_send():
     names = set()
     for f in files:
         name = f.filename or ""
-        if not name or len(name) > 1024 or "/" in name or "\\" in name or name in names:
+        if (not name or len(name) > 1024 or name in (".", "..") or "/" in name or "\\" in name
+                or any(ord(c) < 32 or ord(c) == 127 for c in name) or name in names):
             return jsonify({"success": False, "error": "Attachments must have distinct, valid filenames."}), 400
         names.add(name)
         f.stream.seek(0, os.SEEK_END)
         size = f.stream.tell()
         f.stream.seek(0)
         file_info.append((f, name, size))
+    if sum(info[2] for info in file_info) > CLOUD_ATTACHMENT_TOTAL_BYTES_MAX:
+        return jsonify({"success": False, "error": "Attachments exceed the 100 MiB total limit."}), 413
     for embed in embeds:
         for field, key in (("image", "url"), ("thumbnail", "url"),
                            ("author", "icon_url"), ("footer", "icon_url")):
@@ -396,7 +409,7 @@ def api_embedbuilder_send():
                 headers={"Authorization": f"Bot {bot_token}"},
                 json={"files": [{"id": str(i), "filename": name, "file_size": size,
                                   "original_content_type": f.mimetype or "application/octet-stream"}
-                                 for i, (f, name, size) in enumerate(file_info)]}, timeout=15)
+                                 for i, (f, name, size) in enumerate(file_info)]}, timeout=15, allow_redirects=False)
             if url_response.status_code not in (200, 201):
                 return jsonify({"success": False, "error": f"Discord could not create upload URLs ({url_response.status_code})."}), 502
             result = url_response.json()
@@ -428,21 +441,17 @@ def api_embedbuilder_send():
         resp = _req.post(
             f"https://discord.com/api/v10/channels/{channel_id}/messages",
             headers={"Authorization": f"Bot {bot_token}", "Content-Type": "application/json"},
-            json=discord_payload, timeout=15)
+            json=discord_payload, timeout=15, allow_redirects=False)
     except Exception:
         # Discord may have created the message: retain uploads and reuse nonce.
         return jsonify({"success": False, "uncertain": True, "error": "Discord's response was not received. The message may have been sent; retry unchanged with the same nonce."}), 502
 
-    if resp.status_code not in (200, 201) and resp.status_code < 500:
+    if 400 <= resp.status_code < 500 and resp.status_code != 408:
         _cleanup_uploads(uploads, bot_token)
-    if resp.status_code >= 500:
+    if 300 <= resp.status_code < 400 or resp.status_code == 408 or resp.status_code >= 500:
         return jsonify({"success": False, "uncertain": True, "error": f"Discord service error ({resp.status_code}); the message may have been sent. Retry unchanged with the same nonce."}), 502
 
     if resp.status_code not in (200, 201):
-        try:
-            detail = resp.json().get("message", resp.text)
-        except Exception:
-            detail = resp.text
         if resp.status_code == 403:
             return jsonify({"success": False, "error": f"Permission denied (403): Nero lacks permissions in channel {channel_id}"}), 403
         elif resp.status_code == 404:
@@ -451,12 +460,12 @@ def api_embedbuilder_send():
             retry_after = None
             if hasattr(resp, "headers") and hasattr(resp.headers, "get"):
                 raw_ra = resp.headers.get("Retry-After")
-                if isinstance(raw_ra, (str, int, float)):
+                if isinstance(raw_ra, (str, int, float)) and re.fullmatch(r"\d{1,6}(?:\.\d{1,3})?", str(raw_ra)):
                     retry_after = str(raw_ra)
             if not retry_after:
                 try:
                     j = resp.json()
-                    if isinstance(j, dict) and isinstance(j.get("retry_after"), (int, float, str)):
+                    if isinstance(j, dict) and re.fullmatch(r"\d{1,6}(?:\.\d{1,3})?", str(j.get("retry_after", ""))):
                         retry_after = str(j["retry_after"])
                 except Exception:
                     pass
@@ -465,9 +474,7 @@ def api_embedbuilder_send():
             if retry_after:
                 res_dict["retry_after"] = retry_after
             return jsonify(res_dict), 429
-        elif resp.status_code >= 500:
-            return jsonify({"success": False, "error": f"Discord service error ({resp.status_code}): {detail}"}), 502
-        return jsonify({"success": False, "error": f"Discord API error {resp.status_code}: {detail}"}), 400
+        return jsonify({"success": False, "error": f"Discord API error {resp.status_code}."}), 400
 
     try:
         message_result = resp.json()
@@ -680,14 +687,14 @@ def api_embedbuilder_send():
 
         try:
             run_async(persist_interactive_components())
-        except Exception as e:
+        except Exception:
             kind_label = "reaction role" if has_rr else "action menu"
             if is_preexisting:
                 # Retry scenario: Discord returned an existing message (via nonce deduplication or pre-existing SQLite record).
                 # Transaction rollback preserves previously committed records; DO NOT delete existing Discord message.
                 return jsonify({
                     "success": False,
-                    "error": f"Failed to refresh {kind_label} persistence on retry: {e}. Prior configuration was preserved.",
+                    "error": f"Failed to refresh {kind_label} persistence on retry. Prior configuration was preserved.",
                     "message_id": str(msg_id)
                 }), 500
 
@@ -707,12 +714,12 @@ def api_embedbuilder_send():
             if delete_ok:
                 return jsonify({
                     "success": False,
-                    "error": f"Failed to persist {kind_label} configuration: {e}. Message was rolled back."
+                    "error": f"Failed to persist {kind_label} configuration. Message was rolled back."
                 }), 500
             else:
                 return jsonify({
                     "success": False,
-                    "error": f"Failed to persist {kind_label}s ({e}) and compensation deletion failed. Orphan message {msg_id} remains in channel {channel_id} — please delete manually.",
+                    "error": f"Failed to persist {kind_label}s and compensation deletion failed. Orphan message {msg_id} remains in channel {channel_id} — please delete manually.",
                     "orphan_message_id": str(msg_id),
                     "channel_id": str(channel_id)
                 }), 500
@@ -780,7 +787,7 @@ def api_embedbuilder_send():
                     "success": False,
                     "error": f"Failed to configure interactive components on Discord (API error {patch_resp.status_code}). Configuration was not applied."
                 }), 502
-        except Exception as patch_exc:
+        except Exception:
             try:
                 run_async(_rollback_persisted_components())
             except Exception:
@@ -796,7 +803,7 @@ def api_embedbuilder_send():
                     pass
             return jsonify({
                 "success": False,
-                "error": f"Failed to communicate with Discord to configure interactive components: {patch_exc}"
+                "error": "Failed to communicate with Discord to configure interactive components."
             }), 502
 
     log_action(guild_id, f"Sent embed builder message to channel {channel_id}", "embedbuilder")

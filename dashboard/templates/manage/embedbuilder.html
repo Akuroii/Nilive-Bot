@@ -424,6 +424,7 @@ const MAX_EMBEDS = 10;
 const MAX_ATTACHMENTS = 10;
 let maxAttachmentFileBytes = 20 * 1024 * 1024;
 let attachmentLimitVerified = false;
+const MAX_ATTACH_TOTAL_BYTES = 100 * 1024 * 1024;
 fetch('/api/embedbuilder/upload-limit', { headers: buildStudioHeaders() }).then(r => r.ok ? r.json() : Promise.reject())
     .then(data => {
         if (Number.isInteger(data.file_bytes_max) && data.file_bytes_max > 0) {
@@ -981,6 +982,9 @@ function addFiles(fileList) {
         if (f.size > maxAttachmentFileBytes) {
             showToast(`File exceeds the ${fmtBytes(maxAttachmentFileBytes)} per-file limit`, 'warning'); continue;
         }
+        if (attachments.reduce((sum, a) => sum + a.size, 0) + f.size > MAX_ATTACH_TOTAL_BYTES) {
+            showToast('Attachments exceed the 100 MiB total limit', 'warning'); continue;
+        }
         if (attachments.some(a => a.name === f.name)) {
             showToast('Attachments must have distinct filenames', 'warning'); continue;
         }
@@ -1134,8 +1138,8 @@ function fmtBytes(n) {
 
 function renderAttachments() {
     const totalBytes = attachments.reduce((s, a) => s + a.size, 0);
-    attachCounter.textContent = `${attachments.length} / ${MAX_ATTACHMENTS} · ${fmtBytes(totalBytes)} total · ${fmtBytes(maxAttachmentFileBytes)} per file${attachmentLimitVerified ? '' : ' (default; server limit unverified)'}`;
-    attachCounter.classList.toggle('eb-counter-warn', attachments.some(a => a.size > maxAttachmentFileBytes));
+    attachCounter.textContent = `${attachments.length} / ${MAX_ATTACHMENTS} · ${fmtBytes(totalBytes)} / ${fmtBytes(MAX_ATTACH_TOTAL_BYTES)} total · ${fmtBytes(maxAttachmentFileBytes)} per file${attachmentLimitVerified ? '' : ' (default; server limit unverified)'}`;
+    attachCounter.classList.toggle('eb-counter-warn', totalBytes > MAX_ATTACH_TOTAL_BYTES || attachments.some(a => a.size > maxAttachmentFileBytes));
 
     // Each attachment is rendered inside its own try/catch — one bad item
     // (e.g. a Blob that didn't survive an IndexedDB round-trip cleanly in
@@ -2582,6 +2586,9 @@ document.getElementById('eb-send-btn').addEventListener('click', async () => {
     const channelId = (typeof window.$ === 'function' ? window.$('#eb-send-channel').val() : null) || (chEl ? chEl.value : '');
     if (!channelId) { showToast('Pick a channel to send to', 'warning'); return; }
 
+    if (attachments.reduce((sum, a) => sum + a.size, 0) > MAX_ATTACH_TOTAL_BYTES) {
+        showToast('Attachments exceed the 100 MiB total limit', 'warning'); return;
+    }
     const embeds = cleanEmbedsForPayload();
     if (!state.content && !embeds.length && !attachments.length) {
         showToast('Nothing to send — add message content, an embed, or an attachment', 'warning');

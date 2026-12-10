@@ -122,6 +122,15 @@ class CloudUploads(unittest.TestCase):
         self.assertEqual(message['components'][0]['components'][0]['label'], 'Member')
         self.assertEqual(message['attachments'][0]['filename'], 'a.png')
 
+    def test_component_patch_error_does_not_expose_secrets(self):
+        payload = {'content': 'roles', 'nonce': 'component-secret', 'embeds': [{'title': 'Example'}],
+                   'buttons': [{'label': 'Member', 'role_id': '9001', 'color': 'blurple'}]}
+        with patch('dashboard.utils.role_validation.validate_assignable_role', return_value=(True, '')), \
+             patch('dashboard.api.embedbuilder._req.patch', side_effect=RuntimeError('signed-url-secret')):
+            response = self.send([('a.png', 10)], payload)
+        self.assertFalse(response.json['success'])
+        self.assertNotIn('signed-url-secret', response.get_data(as_text=True))
+
     def test_above_old_aggregate_limit(self):
         self.tier = 2
         self.assertTrue(self.send([('a.png', 16*1024*1024), ('b.png', 16*1024*1024)]).json['success'])
@@ -196,10 +205,52 @@ class CloudUploads(unittest.TestCase):
         _cleanup_uploads([{'upload_filename': '../messages/123'}, {'upload_filename': '/oops'}], 'token')
         self.assertFalse(self.deletes)
 
+    def test_aggregate_and_early_request_limits(self):
+        result = self.send([('a.png', 50 * 1024 * 1024), ('b.png', 50 * 1024 * 1024 + 1)])
+        self.assertEqual(result.status_code, 413)
+        self.assertEqual(result.json['error'], 'Attachments exceed the 100 MiB total limit.')
+        self.assertFalse(self.calls)
+        result = self.client.post('/api/embedbuilder/send', data=b'x',
+            environ_overrides={'CONTENT_LENGTH': str(101 * 1024 * 1024 + 1)},
+            headers={'X-CSRF-Token': 'test-csrf'})
+        self.assertEqual(result.status_code, 413)
+        self.assertFalse(self.calls)
+        result.request.environ['wsgi.input'].close()
+        result = self.client.post('/api/embedbuilder/send', data=b'x',
+            environ_overrides={'CONTENT_LENGTH': None}, headers={'X-CSRF-Token': 'test-csrf'})
+        self.assertEqual(result.status_code, 411)
+        result.request.environ['wsgi.input'].close()
+
+    def test_bad_input_and_untrusted_upload_hosts(self):
+        from dashboard.api.embedbuilder import _upload_url_safe
+        self.assertFalse(_upload_url_safe('https://evil.storage.googleapis.com/a'))
+        self.assertFalse(_upload_url_safe('https://storage.googleapis.com/evil/a'))
+        self.assertFalse(_upload_url_safe('https://discord-attachments-uploads-prd.storage.googleapis.com.evil.test/a'))
+        self.assertFalse(_upload_url_safe('http://discord-attachments-uploads-prd.storage.googleapis.com/a'))
+        self.assertTrue(_upload_url_safe('https://discord-attachments-uploads-prd.storage.googleapis.com/a'))
+        self.assertEqual(self.send([('..', 1)]).status_code, 400)
+        result = self.client.post('/api/embedbuilder/send', data={'channel_id': '123', 'payload_json': '[]'},
+                                  headers={'X-CSRF-Token': 'test-csrf'})
+        self.assertEqual(result.status_code, 400)
+        result.request.environ['wsgi.input'].close()
+
+    def test_put_redirect_cleanup_and_final_5xx_uncertain(self):
+        self.put_status = 302
+        self.assertFalse(self.send([('a.png', 1)]).json['success'])
+        self.assertEqual(len(self.deletes), 1)
+        self.deletes.clear(); self.put_status = 200; self.message_status = 503
+        result = self.send([('a.png', 1)])
+        self.assertTrue(result.json['uncertain'])
+        self.assertFalse(self.deletes)
+        self.message_status = 408
+        result = self.send([('a.png', 1)])
+        self.assertTrue(result.json['uncertain'])
+        self.assertFalse(self.deletes)
+
     def test_unverified_limit_is_conservative(self):
         self.tier = None
         response = self.client.get('/api/embedbuilder/upload-limit')
-        self.assertEqual(response.json, {'file_bytes_max': 20 * 1024 * 1024, 'verified': False})
+        self.assertEqual(response.json, {'file_bytes_max': 20 * 1024 * 1024, 'total_bytes_max': 100 * 1024 * 1024, 'verified': False})
         self.assertFalse(self.send([('a.png', 20*1024*1024+1)]).json['success'])
 
 if __name__ == '__main__':
