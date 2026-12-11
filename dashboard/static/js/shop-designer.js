@@ -152,6 +152,13 @@ window.NERO = window.NERO || {};
             var designListLoaded = false;
             var designListRequestSequence = 0;
             var saveRequestSequence = 0;
+            // A create still in flight has no id yet: a second POST would make
+            // a duplicate Design, so no save is sent until it answers.
+            var createInFlight = false;
+            // Bumped whenever the editor switches to another Design (Load, or a
+            // fresh draft). A save reply from an older generation updates the
+            // saved list only and never rebinds the editor to its id.
+            var draftGeneration = 0;
             // The Design whose DELETE is in flight (its id), or null. While it is set, Delete is
             // disabled, no second DELETE is sent, and Load is disabled for that Design.
             var deleteInFlightId = null;
@@ -369,6 +376,8 @@ window.NERO = window.NERO || {};
             // button keeps its exact wording, name check and normalization.
             function performAutosave() {
                 if (!hasMeaningfulDraft()) return;
+                // Its reply re-checks dirty state and schedules the next save.
+                if (createInFlight) return;
                 var name = String(designNameInput && designNameInput.value || '').trim();
                 if (!name) {
                     name = 'Shop design ' + new Date().toISOString().slice(0, 16).replace('T', ' ');
@@ -378,17 +387,23 @@ window.NERO = window.NERO || {};
                 var body = currentDesignSnapshot();
                 if (currentDesignId !== null) body.id = currentDesignId;
                 var requestSequence = ++saveRequestSequence;
+                var generation = draftGeneration;
+                var creating = body.id == null;
+                if (creating) createInFlight = true;
                 requestJSON(DESIGNS_URL, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify(body),
                 }).then(function (data) {
+                    if (creating) createInFlight = false;
                     if (destroyed || ctx.isDestroyed() || requestSequence !== saveRequestSequence) return;
                     if (!data || !data.success || !data.design) throw new Error((data && (data.error || data.message)) || 'Design could not be saved.');
                     var record = data.design;
                     if (deletedDesignIds[Number(record.id)] === true) return;
                     record.draft_problems = data.draft_problems || [];
                     upsertSavedDesign(record);
+                    // Another Design was loaded meanwhile: list it, leave the editor alone.
+                    if (generation !== draftGeneration) return;
                     setDesignSelection(String(record.id));
                     setSavedBaseline(record);
                     refreshDirtyState();
@@ -404,8 +419,10 @@ window.NERO = window.NERO || {};
                     // re-reads it on this signal (selection is unchanged).
                     announceDesignSaved(record);
                 }).catch(function (error) {
+                    if (creating) createInFlight = false;
                     if (destroyed || ctx.isDestroyed() || requestSequence !== saveRequestSequence) return;
                     if (body.id != null && deletedDesignIds[Number(body.id)] === true) return;
+                    if (generation !== draftGeneration) return;
                     setAutosaveStatus('Auto-save failed: ' + (error && error.message ? error.message : 'unknown error'), 'error');
                 });
             }
@@ -2973,6 +2990,7 @@ window.NERO = window.NERO || {};
                 }
                 suppressDirty = true;
                 editRevision += 1;
+                draftGeneration += 1;
                 draftSourceName = record.source_template_name || '';
                 draft.products = record.design.products.slice();
                 draft.action = cloneJson(record.design.action);
@@ -3048,6 +3066,7 @@ window.NERO = window.NERO || {};
             function resetToNewDesign() {
                 suppressDirty = true;
                 editRevision += 1;
+                draftGeneration += 1;
                 draft.products = [];
                 draft.presentation = { mode: 'per_product', content: '', embeds: [] };
                 draft.action = { kind: 'buttons', entries: [] };
@@ -3091,17 +3110,25 @@ window.NERO = window.NERO || {};
                     setDesignStatus('Enter a design name before saving.', true);
                     return;
                 }
+                if (createInFlight) {
+                    setDesignStatus('The first save is still running. Try again in a moment.');
+                    return;
+                }
                 if (designSaveButton) designSaveButton.disabled = true;
                 setDesignStatus(currentDesignId == null ? 'Creating saved design…' : 'Saving full design changes…');
                 var revision = editRevision;
                 var body = currentDesignSnapshot();
                 if (currentDesignId !== null) body.id = currentDesignId;
                 var requestSequence = ++saveRequestSequence;
+                var generation = draftGeneration;
+                var creating = body.id == null;
+                if (creating) createInFlight = true;
                 requestJSON(DESIGNS_URL, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify(body),
                 }).then(function (data) {
+                    if (creating) createInFlight = false;
                     if (destroyed || ctx.isDestroyed() || requestSequence !== saveRequestSequence) return;
                     if (!data || !data.success || !data.design) throw new Error((data && (data.error || data.message)) || 'Design could not be saved.');
                     var record = data.design;
@@ -3112,6 +3139,8 @@ window.NERO = window.NERO || {};
                     // "not publish-ready" without hiding any failure.
                     record.draft_problems = data.draft_problems || [];
                     upsertSavedDesign(record);
+                    // Another Design was loaded meanwhile: list it, leave the editor alone.
+                    if (generation !== draftGeneration) return;
                     setDesignSelection(String(record.id));
                     if (revision === editRevision) {
                         restoreSavedDesign(record);
@@ -3125,9 +3154,11 @@ window.NERO = window.NERO || {};
                     updateDesignControls();
                     announceDesignSaved(record);
                 }).catch(function (error) {
+                    if (creating) createInFlight = false;
                     if (destroyed || ctx.isDestroyed() || requestSequence !== saveRequestSequence) return;
                     // A save for a Design deleted meanwhile must not replace the delete's outcome with its error.
                     if (body.id != null && deletedDesignIds[Number(body.id)] === true) return;
+                    if (generation !== draftGeneration) return;
                     setDesignStatus(error && error.message ? error.message : 'Design could not be saved.', true);
                 }).then(function () {
                     if (!destroyed && !ctx.isDestroyed() && requestSequence === saveRequestSequence && designSaveButton) designSaveButton.disabled = false;
