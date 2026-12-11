@@ -124,7 +124,7 @@ async function setup(options) {
         fetch(url, request) {
             request = request || {};
             const method = request.method || 'GET';
-            calls.push({ url, method, body: request.body ? JSON.parse(request.body) : null });
+            calls.push({ url, method, body: request.body ? JSON.parse(request.body) : null, via: 'fetch' });
             const match = url.match(/^\/api\/shop-publisher\/designs\/(\d+)$/);
             if (match && method === 'DELETE') {
                 const id = Number(match[1]);
@@ -146,6 +146,7 @@ async function setup(options) {
     // M2 (D5): persistence flows only — park the auto-check debounce; the
     // check pipeline itself is covered by live_ux/actions/preview suites.
     root.setAttribute('data-auto-preview-ms', '600000');
+    if (options.autosaveMs != null) root.setAttribute('data-autosave-ms', String(options.autosaveMs));
     page.init(root, ctx);
     const initialDesignStatus = root.querySelector('#sd-design-status').textContent;
     return { dom, window, root, page, sandbox, calls, records, ctx, initialDesignStatus,
@@ -208,6 +209,88 @@ function lastCall(app, method, url) { return app.calls.filter(call => call.metho
 // Delete while its DELETE is pending: no second request, no UI path that re-enables Delete,
 // a newer selection survives a success, refusals and rejected or unexpected replies keep the
 // record, and a Save reply that arrives after the delete cannot bring the Design back.
+// A save reply belongs to the design it was sent for. While a create is still
+// in flight there is no id yet, so no second create may be sent; and a reply
+// that lands after another design was loaded must not rebind the editor to the
+// old id (the next auto-save would then overwrite it with the loaded content).
+async function saveRaceChecks() {
+    console.log('\nSave replies that race a create or a Load');
+    // Server-side view: ctx.fetch delegates to fetchJSON, which records the request once more.
+    const posts = app => app.calls.filter(call => !call.via && call.method === 'POST' && call.url === '/api/shop-publisher/designs');
+    const typeName = (app, value) => { const input = app.root.querySelector('#sd-design-name'); input.value = value; input.dispatch('input'); };
+    const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+    // 1. Auto-save while the first create is pending: one Design, newest name kept.
+    {
+        const app = await setup({ confirmMessages: [], confirmAnswers: [], records: [], autosaveMs: 0 });
+        await settle();
+        app.holdNextSave();
+        typeName(app, 'Draft one');
+        await wait(5); await settle();
+        assert(posts(app).length === 1 && posts(app)[0].body.id == null, 'the first auto-save creates the Design', JSON.stringify(posts(app).map(c => [c.body.id, c.body.name])));
+        typeName(app, 'Draft one, renamed');
+        await wait(5); await settle();
+        assert(posts(app).length === 1, 'no second create is sent while the first create is pending');
+        app.releaseHeldSave();
+        await wait(5); await settle(); await wait(5); await settle();
+        assert(app.records.length === 1, 'exactly one Design exists after the pending create answers', JSON.stringify(app.records.map(r => r.id)));
+        assert(app.records[0].name === 'Draft one, renamed' && posts(app).slice(-1)[0].body.id === app.records[0].id,
+            'the newer edit is then saved onto the created Design');
+        app.page.destroy();
+    }
+
+    // 2. Save button while an auto-save create is pending: no duplicate Design.
+    {
+        const app = await setup({ confirmMessages: [], confirmAnswers: [], records: [], autosaveMs: 0 });
+        await settle();
+        app.holdNextSave();
+        typeName(app, 'Manual race');
+        await wait(5); await settle();
+        clickButton(app, '#sd-design-save');
+        await settle();
+        assert(posts(app).length === 1, 'Save sends no second create while a create is pending');
+        app.releaseHeldSave();
+        await wait(5); await settle();
+        assert(app.records.length === 1, 'still exactly one Design');
+        app.page.destroy();
+    }
+
+    // 3. Load another Design while a save of the first is pending.
+    const RECORDS = () => [
+        { id: 1, name: 'Alpha', source_template_name: null, design: { presentation: { mode: 'per_product', content: '', embeds: [] }, products: [7], action: { kind: 'buttons', entries: [{ product_id: 7 }] } } },
+        { id: 2, name: 'Beta', source_template_name: null, design: { presentation: { mode: 'per_product', content: '', embeds: [] }, products: [2], action: { kind: 'buttons', entries: [{ product_id: 2 }] } } },
+    ];
+    const pick = (app, id) => { const select = app.root.querySelector('#sd-design-select'); select.value = String(id); select.dispatch('change'); };
+    for (const mode of ['auto-save', 'Save button']) {
+        const app = await setup({ confirmMessages: [], confirmAnswers: [true, true, true], records: RECORDS(), autosaveMs: mode === 'auto-save' ? 0 : 600000 });
+        await settle();
+        pick(app, 1); clickButton(app, '#sd-design-load'); await settle();
+        app.holdNextSave();
+        typeName(app, 'Alpha edited');
+        if (mode === 'Save button') clickButton(app, '#sd-design-save');
+        await wait(5); await settle();
+        assert(posts(app).length === 1 && posts(app)[0].body.id === 1, mode + ': the save of Alpha is pending', JSON.stringify(posts(app).map(c => [c.body.id, c.body.name])));
+        pick(app, 2); clickButton(app, '#sd-design-load'); await settle();
+        app.releaseHeldSave();
+        await wait(5); await settle(); await wait(5); await settle();
+        assert(app.root.querySelector('#sd-current-design').textContent === 'Editing saved design #2' &&
+            app.root.querySelector('#sd-design-select').value === '2' &&
+            app.root.querySelector('#sd-design-name').value === 'Beta',
+            mode + ': the late Alpha reply leaves the loaded Beta in the editor', app.root.querySelector('#sd-current-design').textContent);
+        const alpha = app.records.find(r => r.id === 1);
+        assert(alpha.name === 'Alpha edited' && equal(alpha.design.products, [7]), mode + ': Alpha keeps its own saved content', JSON.stringify(alpha));
+        assert(!posts(app).some(call => call.body.id === 1 && call.body.name === 'Beta'), mode + ': Beta content is never sent under Alpha\u2019s id');
+        assert(app.root.querySelector('#sd-design-select').children.some(o => o.value === '1' && /Alpha edited/.test(o.textContent)),
+            mode + ': the saved list still shows Alpha\u2019s new name');
+        typeName(app, 'Beta edited');
+        if (mode === 'Save button') clickButton(app, '#sd-design-save');
+        await wait(5); await settle();
+        const last = posts(app).slice(-1)[0];
+        assert(last.body.id === 2 && last.body.name === 'Beta edited', mode + ': the next save goes to Beta');
+        app.page.destroy();
+    }
+}
+
 async function deleteRaceChecks() {
     console.log('\nDelete while a DELETE is pending');
     const RECORDS = () => [
@@ -592,6 +675,7 @@ async function main() {
 
     await purchaseConfirmationChecks();
     await deleteRaceChecks();
+    await saveRaceChecks();
 
     console.log('\n' + pass + '/' + (pass + fail) + ' checks passed.');
     if (fail) process.exitCode = 1;
