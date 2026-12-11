@@ -18,7 +18,7 @@ from typing import Any, Dict, FrozenSet, Optional, Set, Tuple
 import aiosqlite
 import discord
 
-from database import DB_PATH
+from database import DB_PATH, ONLY_OWNER_DEV_IDS
 
 _command_cooldowns: dict[tuple, float] = {}
 
@@ -522,6 +522,15 @@ def evaluate_toggle_row(
 
     member_role_ids, has_member_roles = _extract_member_role_ids_and_availability(member)
 
+    # Set when this command is "Only Server Owner" (owner_only=1) and the
+    # current member is the actual guild owner or an explicitly configured
+    # ONLY_OWNER_DEV_IDS developer. That identity is a higher privilege tier
+    # than Discord Administrator for this one command on purpose: it bypasses
+    # the role blacklist and the access-policy/default-access block below.
+    # Channel restrictions and cooldown are NOT bypassed — they are evaluated
+    # further down regardless of this flag.
+    owner_dev_authorized = False
+
     if row:
         (
             enabled,
@@ -543,13 +552,19 @@ def evaluate_toggle_row(
                 or f"`/{command_name}` is currently disabled on this server."
             )
 
-        if owner_only and getattr(member, "id", None) != guild_owner_id:
-            return False, "This command is restricted to the server owner."
+        if owner_only:
+            member_id = getattr(member, "id", None)
+            is_real_guild_owner = guild_owner_id is not None and member_id == guild_owner_id
+            is_configured_dev = member_id is not None and member_id in ONLY_OWNER_DEV_IDS
+            if not (is_real_guild_owner or is_configured_dev):
+                return False, "This command is restricted to the server owner."
+            owner_dev_authorized = True
 
-        # Role blacklist
-        dis_roles = _parse_id_set(disabled_roles)
-        if dis_roles and (member_role_ids & dis_roles):
-            return False, "You don't have permission to use this command."
+        if not owner_dev_authorized:
+            # Role blacklist
+            dis_roles = _parse_id_set(disabled_roles)
+            if dis_roles and (member_role_ids & dis_roles):
+                return False, "You don't have permission to use this command."
     else:
         allowed_roles = None
         allowed_channels = None
@@ -562,32 +577,33 @@ def evaluate_toggle_row(
     # Access policy supersedes legacy enabled_roles / allowed_roles when present.
     # When absent, authoritative default_permissions applies FIRST and legacy
     # enabled_roles / allowed_roles can only narrow (never widen) native access.
-    if access_policy is not None:
-        pol_ok, pol_msg = _evaluate_access_policy_gate(
-            access_policy,
-            guild_id=guild_id,
-            member=member,
-            member_role_ids=member_role_ids,
-            has_member_roles=has_member_roles,
-            guild_owner_id=guild_owner_id,
-            guild=guild,
-        )
-        if not pol_ok:
-            return False, pol_msg
-    else:
-        def_ok, def_msg = _evaluate_default_access_gate(
-            default_access,
-            member=member,
-            guild_owner_id=guild_owner_id,
-            guild=guild,
-        )
-        if not def_ok:
-            return False, def_msg
+    if not owner_dev_authorized:
+        if access_policy is not None:
+            pol_ok, pol_msg = _evaluate_access_policy_gate(
+                access_policy,
+                guild_id=guild_id,
+                member=member,
+                member_role_ids=member_role_ids,
+                has_member_roles=has_member_roles,
+                guild_owner_id=guild_owner_id,
+                guild=guild,
+            )
+            if not pol_ok:
+                return False, pol_msg
+        else:
+            def_ok, def_msg = _evaluate_default_access_gate(
+                default_access,
+                member=member,
+                guild_owner_id=guild_owner_id,
+                guild=guild,
+            )
+            if not def_ok:
+                return False, def_msg
 
-        if row:
-            allow_roles = _parse_id_set(enabled_roles) or _parse_id_set(allowed_roles)
-            if allow_roles and (not has_member_roles or not (member_role_ids & allow_roles)):
-                return False, "You don't have permission to use this command."
+            if row:
+                allow_roles = _parse_id_set(enabled_roles) or _parse_id_set(allowed_roles)
+                if allow_roles and (not has_member_roles or not (member_role_ids & allow_roles)):
+                    return False, "You don't have permission to use this command."
 
     if not row:
         return True, None

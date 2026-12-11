@@ -36,13 +36,16 @@ function click(window, label) {
     api.receive(payload());
     assert.equal(w.document.querySelectorAll('#group-policy-editor').length,1);
     assert.equal(w.document.querySelectorAll('[data-group-command]').length,2);
-    const selectAll=w.document.querySelector('input[aria-label^="Select all"]');
-    selectAll.checked=true; selectAll.dispatchEvent(new w.Event('change'));
-    click(w,'Customize selected'); await tick();
+    assert.equal(w.document.querySelector('#cv-bulk-bar').hidden,true,'bulk bar hidden until something is checked');
+    for (const box of w.document.querySelectorAll('input[data-command-select]')) {
+        box.checked=true; box.dispatchEvent(new w.Event('change'));
+    }
+    assert.equal(w.document.querySelector('#cv-bulk-bar').hidden,false,'bulk bar appears once commands are checked');
+    click(w,'Set audience for selected…'); await tick();
     w.document.querySelector('#group-roles').options[0].selected=true;
     w.document.querySelector('#group-mode').value='roles';
     click(w,'Preview changes'); await tick();
-    assert.deepEqual(previewBody.names,['give','wallet'], 'select all must not submit its own on value');
+    assert.deepEqual(previewBody.names,['give','wallet'], 'checking both commands selects both by name');
     await Promise.all([api.roles(),api.roles()]);
     assert.equal(roleCalls,1,'navigation/editor reuse one guild role request');
     api.receive(payload('100',5)); api.receive(payload('100',2));
@@ -70,8 +73,10 @@ function click(window, label) {
     third.window.NeroCommandGroups.receive(p);
     click(third.window,'Apply / Continue'); await tick();
     const summary=third.window.document.querySelector('#group-operation-summary').textContent;
-    assert(summary.includes('partial_failure') && summary.includes('1/2 confirmed'), 'partial result must remain partial');
-    assert(third.window.document.querySelector('[data-group-command="wallet"]').textContent.includes('Failed'));
+    assert(summary.includes('Needs attention') && summary.includes('1 of 2'), 'partial result must surface as needing attention, not look finished');
+    const walletItem=[...third.window.document.querySelectorAll('#group-operation-items div')].find(n => n.textContent.startsWith('/wallet'));
+    assert(walletItem && walletItem.textContent.includes('Save failed'), 'failed item is named plainly in the progress panel');
+    assert(third.window.document.querySelector('[data-group-command="wallet"]').textContent.includes('Save failed'), 'the command row itself also reflects the failure, not just the progress panel');
     third.window.close();
     console.log('PASS: multi-selection, shared editor, role request reuse, revision ordering, guild race, partial-failure UI');
 })().catch(error => {console.error(error);process.exit(1);});

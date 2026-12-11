@@ -23,18 +23,40 @@
 </div>
 
 <section class="card" id="command-groups" aria-labelledby="command-groups-title" style="padding:20px;margin-bottom:20px">
-  <h3 id="command-groups-title">Restricted Roles — Command groups</h3>
-  <p>Manage a group once. Explicit exceptions are preserved. System rules always apply; Discord administrators retain their override.</p>
-  <div id="group-load-status" role="status" aria-live="polite">Loading verified command groups…</div>
-  <button type="button" class="btn btn-secondary" id="group-refresh">Refresh policies</button>
+  <h3 id="command-groups-title">Command Visibility</h3>
+  <p>Choose who can see and use your commands in Discord. Pick a category, then set each
+  command to Everyone, Administrators only, or specific roles. Discord administrators and
+  the server owner can always use every command. For a different kind of rule — blocking one
+  role, or limiting a command to certain channels — open that command below and use
+  <strong>Advanced restrictions</strong>.</p>
+  <div id="group-load-status" role="status" aria-live="polite">Loading command visibility…</div>
+  <div class="cv-toolbar" id="cv-toolbar" hidden>
+    <label class="cv-toolbar-field">
+      <span class="form-label">Category</span>
+      <select id="cv-category" class="form-select"></select>
+    </label>
+    <label class="cv-toolbar-field cv-toolbar-search">
+      <span class="form-label">Search</span>
+      <input type="search" id="cv-search" class="form-input" placeholder="Filter commands in this category…">
+    </label>
+    <button type="button" class="btn btn-secondary" id="group-refresh">Refresh</button>
+    <button type="button" class="btn btn-secondary" id="cv-apply-category">Apply to whole category</button>
+  </div>
+  <div class="cv-bulk-bar" id="cv-bulk-bar" hidden>
+    <span id="cv-bulk-count"></span>
+    <button type="button" class="btn btn-primary btn-sm" id="cv-bulk-change">Set audience for selected…</button>
+  </div>
   <div id="group-list"></div>
-  <section id="group-policy-editor" hidden aria-label="Shared group access editor">
+  <section id="group-policy-editor" hidden aria-label="Set command audience">
     <h4 id="group-editor-title"></h4>
-    <label for="group-mode">Visibility</label>
-    <select id="group-mode" class="form-select"><option value="default">Existing safe default (remove group policy)</option><option value="roles">Selected roles</option><option value="administrators">Administrators</option><option value="everyone">Everyone</option></select>
-    <label for="group-roles">Allowed roles (system permissions still required)</label>
-    <select id="group-roles" class="form-select" multiple></select>
+    <label for="group-mode">Who can use this</label>
+    <select id="group-mode" class="form-select"><option value="default">Category default (remove this override)</option><option value="roles">Specific roles</option><option value="administrators">Administrators only</option><option value="everyone">Everyone</option><option value="owner_only" hidden>Only Server Owner</option></select>
+    <div id="group-roles-wrap">
+      <label for="group-roles">Roles</label>
+      <select id="group-roles" class="form-select" multiple></select>
+    </div>
     <p id="group-editor-note"></p>
+    <p id="group-owner-only-note" class="form-hint" hidden>Discord Administrators may still see this command in Discord, but Nero will reject their attempt to run it. Only the actual server owner can turn this on, change it, or remove it.</p>
     <button type="button" class="btn btn-primary" id="group-preview">Preview changes</button>
     <button type="button" class="btn btn-secondary" id="group-editor-cancel">Close</button>
   </section>
@@ -48,8 +70,8 @@
   </section>
 </section>
 <!-- Command groups end -->
-<h3>Command behavior &amp; existing restrictions</h3>
-<p>Cooldowns, channels and blocked roles remain independent of group visibility.</p>
+<h3>Command behavior &amp; advanced restrictions</h3>
+<p>Cooldowns, aliases, and the advanced blocked-role / channel rules below are independent of Command Visibility above — open a command and expand <strong>Advanced restrictions</strong> for those.</p>
 <!-- Overview Stats -->
 <div class="stats-grid cmd-stats-grid">
     <div class="stat-card stat-accent">
@@ -185,7 +207,7 @@
             <button type="button" class="btn btn-sm btn-secondary"
                     onclick="openCategoryRestrictModal('{{ category }}')"
                     title="Apply role/channel restrictions to all commands in {{ category }}">
-                <svg class="cmd-inline-icon" viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><use href="#nero-i-lock"></use></svg> Restrict Category
+                <svg class="cmd-inline-icon" viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><use href="#nero-i-lock"></use></svg> Advanced Restrictions
             </button>
         </div>
     </div>
@@ -315,12 +337,16 @@
                             <span class="ns-spinner"></span> Loading settings…
                         </div>
                         <div class="cmd-edit-fields" id="edit-fields-{{ cmd }}" style="display:none;">
+                            <p class="form-hint cmd-visibility-pointer">
+                                Who can use <code>/{{ cmd }}</code> is set from
+                                <strong>Command Visibility</strong> at the top of this page, not here.
+                            </p>
                             <section class="access-manager" data-access-command="{{ cmd }}"
                                      data-access-saved-mode="{{ t.get('access_policy_mode') or '' }}"
                                      data-access-unregistered="{{ 0 if t.get('discord_command', True) else 1 }}"
-                                     aria-label="Command Visibility for {{ cmd }}">
+                                     aria-label="Command Visibility for {{ cmd }}" style="display:none;">
                                 <h4>Command Visibility</h4>
-                                <p class="access-intro">Control who can see and use this command in Discord.</p>
+                                <p class="access-intro">Control who can see and use this command in Discord. This applies to this command only — for a whole group of commands at once, use Command Groups above.</p>
                                 <p class="access-summary" id="access-summary-{{ cmd }}">Loading authoritative visibility policy…</p>
                                 <div class="access-details" id="access-details-{{ cmd }}"></div>
                                 <div class="access-stepup" id="access-stepup-{{ cmd }}" hidden></div>
@@ -370,7 +396,7 @@
                                 {% endif %}
                             </div>
 
-                            <div class="cmd-edit-picker-grid">
+                            <div class="cmd-edit-picker-grid" style="display:none;">
                                 <div>
                                     <label class="form-label">
                                         <span class="badge-role-rule allowed-pill">Allowed Roles</span>
@@ -380,31 +406,36 @@
                                     <div class="form-hint">Only these roles can use this command (leave empty for everyone)</div>
                                     <div class="form-hint access-managed-hint" id="legacy-allow-roles-hint-{{ cmd }}" style="display:none;">Command Visibility above manages who can use this command, so this role allowlist is disabled and no longer changes command access. Blocked roles and channel rules below still apply.</div>
                                 </div>
-                                <div>
-                                    <label class="form-label">
-                                        <span class="badge-role-rule blocked-pill">Blocked Roles</span>
-                                        <span class="form-hint" style="display:inline;margin-left:4px;">(blacklist)</span>
-                                    </label>
-                                    <select class="form-input cmd-multi" id="edit-disabled-roles-{{ cmd }}" multiple></select>
-                                    <div class="form-hint">These roles are blocked from using this command</div>
-                                </div>
-                                <div>
-                                    <label class="form-label">
-                                        <span class="badge-role-rule allowed-pill">Allowed Channels</span>
-                                        <span class="form-hint" style="display:inline;margin-left:4px;">(whitelist)</span>
-                                    </label>
-                                    <select class="form-input cmd-multi" id="edit-enabled-channels-{{ cmd }}" multiple></select>
-                                    <div class="form-hint">Only runnable in these channels (leave empty for all channels)</div>
-                                </div>
-                                <div>
-                                    <label class="form-label">
-                                        <span class="badge-role-rule blocked-pill">Blocked Channels</span>
-                                        <span class="form-hint" style="display:inline;margin-left:4px;">(blacklist)</span>
-                                    </label>
-                                    <select class="form-input cmd-multi" id="edit-disabled-channels-{{ cmd }}" multiple></select>
-                                    <div class="form-hint">Command is blocked in these channels</div>
-                                </div>
                             </div>
+                            <details class="cmd-advanced-restrictions">
+                                <summary>Advanced: blocked roles &amp; channel restrictions<span class="cmd-advanced-badge" id="advanced-badge-{{ cmd }}" hidden></span></summary>
+                                <div class="cmd-edit-picker-grid">
+                                    <div>
+                                        <label class="form-label">
+                                            <span class="badge-role-rule blocked-pill">Blocked Roles</span>
+                                            <span class="form-hint" style="display:inline;margin-left:4px;">(blacklist)</span>
+                                        </label>
+                                        <select class="form-input cmd-multi" id="edit-disabled-roles-{{ cmd }}" multiple></select>
+                                        <div class="form-hint">These roles are blocked from using this command</div>
+                                    </div>
+                                    <div>
+                                        <label class="form-label">
+                                            <span class="badge-role-rule allowed-pill">Allowed Channels</span>
+                                            <span class="form-hint" style="display:inline;margin-left:4px;">(whitelist)</span>
+                                        </label>
+                                        <select class="form-input cmd-multi" id="edit-enabled-channels-{{ cmd }}" multiple></select>
+                                        <div class="form-hint">Only runnable in these channels (leave empty for all channels)</div>
+                                    </div>
+                                    <div>
+                                        <label class="form-label">
+                                            <span class="badge-role-rule blocked-pill">Blocked Channels</span>
+                                            <span class="form-hint" style="display:inline;margin-left:4px;">(blacklist)</span>
+                                        </label>
+                                        <select class="form-input cmd-multi" id="edit-disabled-channels-{{ cmd }}" multiple></select>
+                                        <div class="form-hint">Command is blocked in these channels</div>
+                                    </div>
+                                </div>
+                            </details>
 
                             <div class="cmd-edit-actions">
                                 <button type="button" class="btn btn-sm btn-primary" onclick="saveCommandSettings('{{ cmd }}', this)">
@@ -424,13 +455,15 @@
 <!-- Category-level bulk restriction modal -->
 <div id="cat-restrict-modal" class="modal-overlay" style="display:none;" onclick="handleModalOverlayClick(event)">
     <div class="modal cmd-restrict-modal">
-        <div class="modal-title"><svg class="cmd-restrict-title-icon" viewBox="0 0 24 24" width="17" height="17" aria-hidden="true"><use href="#nero-i-lock"></use></svg> Restrict Category — <span id="cat-restrict-name" style="color:var(--accent);"></span></div>
+        <div class="modal-title"><svg class="cmd-restrict-title-icon" viewBox="0 0 24 24" width="17" height="17" aria-hidden="true"><use href="#nero-i-lock"></use></svg> Advanced Restrictions — <span id="cat-restrict-name" style="color:var(--accent);"></span></div>
         <div class="modal-body">
-            Apply role and channel permissions to all commands in this category at once.
-            Leave a section empty to leave those restrictions unchanged.
+            Block specific roles or limit commands to certain channels, for every command in
+            this category at once. Leave a section empty to leave those restrictions
+            unchanged. To choose who can use these commands, close this and use
+            <strong>Command Visibility</strong> at the top of this page instead.
         </div>
         <div class="cmd-edit-picker-grid" style="margin-bottom:16px;">
-            <div>
+            <div style="display:none;">
                 <label class="form-label">
                     <span class="badge-role-rule allowed-pill">Allowed Roles</span> (whitelist)
                 </label>
@@ -480,6 +513,7 @@ window.__EFFECTIVE_RESTRICTION_REASON_LABELS__ = {{ effective_restriction_reason
 window.__POLICY_KIND_LABELS__ = {{ policy_kind_labels|default({}, true)|tojson }};
 window.__SYNC_STATUS_LABELS__ = {{ sync_status_labels|default({}, true)|tojson }};
 window.__INHERITED_RESTRICTION_LABELS__ = {{ inherited_restriction_labels|default({}, true)|tojson }};
+window.__IS_ACTUAL_GUILD_OWNER__ = {{ is_actual_guild_owner|default(false, true)|tojson }};
 </script>
 <script>
 (function () {
@@ -1388,6 +1422,20 @@ async function loadCommandSettings(cmd) {
         const managedHint = document.getElementById(`legacy-allow-roles-hint-${cmd}`);
         if (enabledRolesEl) enabledRolesEl.disabled = managedByPolicy;
         if (managedHint) managedHint.style.display = managedByPolicy ? 'block' : 'none';
+
+        // Advanced restrictions (blocked roles / channel rules): collapsed by
+        // default, but auto-opened and badged when this command already has
+        // one of them set, so an existing rule is never silently overlooked.
+        const advActive = parseArr(data.disabled_roles).length > 0 ||
+            parseArr(data.enabled_channels || data.allowed_channels).length > 0 ||
+            parseArr(data.disabled_channels).length > 0;
+        const advDetails = document.getElementById(`edit-fields-${cmd}`)?.querySelector('.cmd-advanced-restrictions');
+        const advBadge = document.getElementById(`advanced-badge-${cmd}`);
+        if (advDetails) advDetails.open = advActive;
+        if (advBadge) {
+            advBadge.hidden = !advActive;
+            advBadge.textContent = advActive ? ' — active' : '';
+        }
 
         // Mark all four role/channel pickers as "ready for save" — the save
         // path below uses NeroSelect.isReady() to refuse to post empty role
