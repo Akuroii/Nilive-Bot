@@ -44,10 +44,29 @@ EXPECTED_PUBLIC_SLASH_COMMANDS = frozenset({
     "wallet",
     "missions",
     "richest",
+    # Member-facing economy commands made public for all members (Priority Fix).
+    "convert",
+    "trade",
+})
+
+# The two commands above are the ONLY additions to the previously approved
+# nine. Kept as a literal so a future accidental widening of the allowlist
+# fails this regression suite instead of silently exposing an admin command.
+PREVIOUSLY_APPROVED_PUBLIC_SLASH_COMMANDS = frozenset({
+    "streak",
+    "rank",
+    "level",
+    "leaderboard",
+    "give",
+    "inventory",
+    "wallet",
+    "missions",
+    "richest",
 })
 
 EXPECTED_SLASH_COUNT = 96
-EXPECTED_RESTRICTED_SLASH_COUNT = 87
+EXPECTED_PUBLIC_SLASH_COUNT = 11
+EXPECTED_RESTRICTED_SLASH_COUNT = 85
 EXPECTED_CONTEXT_MENU_COUNT = 1
 EXPECTED_TOTAL_APP_COMMANDS = 97
 EXPECTED_COG_COUNT = 35
@@ -134,7 +153,10 @@ _LIVE_PROBE_SCRIPT = textwrap.dedent(
     import sys
 
     sys.path.insert(0, os.environ["_PROBE_REPO_ROOT"])
-    from tests.test_slash_command_default_permissions import _assert_scratch_db_binding
+    from tests.test_slash_command_default_permissions import (
+        EXPECTED_PUBLIC_SLASH_COMMANDS,
+        _assert_scratch_db_binding,
+    )
 
     expected_db = os.path.abspath(os.environ["_PROBE_EXPECTED_DB"])
     scratch_dir = os.path.abspath(os.environ["_PROBE_SCRATCH_DIR"])
@@ -159,6 +181,8 @@ _LIVE_PROBE_SCRIPT = textwrap.dedent(
         database_mod=database,
         main_mod=bot_main,
     )
+
+    from types import SimpleNamespace
 
     import discord
     from discord import app_commands
@@ -221,6 +245,65 @@ _LIVE_PROBE_SCRIPT = textwrap.dedent(
             "context_menus": ctx_records,
         }
 
+    GUILD_ID = 900000000000000001
+    OWNER_ID = int(os.environ["OWNER_ID"])
+    ORDINARY_MEMBER_ID = 400000000000000001
+    CHANNEL_ID = 800000000000000003
+    SEMI_PRIVILEGED_ROLE_ID = 700000000000000004  # holds Manage Messages, not Administrator
+
+    def _fake_member(member_id, role_ids=()):
+        # Non-administrator guild member; no administrator bit anywhere.
+        roles = [
+            SimpleNamespace(
+                id=rid,
+                permissions=(
+                    discord.Permissions(manage_messages=True)
+                    if rid == SEMI_PRIVILEGED_ROLE_ID
+                    else discord.Permissions(0)
+                ),
+            )
+            for rid in role_ids
+        ]
+        return SimpleNamespace(
+            id=member_id,
+            guild=SimpleNamespace(id=GUILD_ID, owner_id=OWNER_ID, roles=[]),
+            guild_permissions=discord.Permissions(0),
+            roles=roles,
+        )
+
+    async def _runtime_gate(command_name, member=None, *, policy=None):
+        # Evaluate the shared runtime gate for command_name with no toggle row.
+        # default_access is resolved from the live registered command object
+        # exactly as interaction_check does it (no policy row -> default gate).
+        from utils.command_gating import evaluate_toggle_row, resolve_command_default_access
+        command_obj = bot_main.bot.tree.get_command(command_name)
+        default_access = resolve_command_default_access(
+            command_name, tree=bot_main.bot.tree, command_obj=command_obj
+        )
+        allowed, message = evaluate_toggle_row(
+            None,
+            GUILD_ID,
+            command_name,
+            member if member is not None else _fake_member(ORDINARY_MEMBER_ID),
+            CHANNEL_ID,
+            OWNER_ID,
+            {},
+            1000.0,
+            access_policy=policy,
+            default_access=default_access,
+            guild=SimpleNamespace(id=GUILD_ID, owner_id=OWNER_ID, roles=[]),
+        )
+        return {
+            "command": command_name,
+            "default_access": (
+                default_access
+                if not isinstance(default_access, tuple)
+                else ["permissions", int(default_access[1])]
+            ),
+            "allowed": bool(allowed),
+            "message": message,
+        }
+
     async def _run():
         # Re-verify resolved DB paths immediately prior to init_db().
         _assert_scratch_db_binding(
@@ -248,6 +331,34 @@ _LIVE_PROBE_SCRIPT = textwrap.dedent(
             result["failed_cogs"] = list(bot_main.bot.failed_cogs)
             result["public_allowlist"] = sorted(bot_main.NeroCommandTree.PUBLIC_SLASH_COMMANDS)
             result["initial"] = _snapshot(bot_main.bot)
+
+            gated = sorted(EXPECTED_PUBLIC_SLASH_COMMANDS) + sorted(
+                set(c["name"] for c in result["initial"]["slash"])
+                - EXPECTED_PUBLIC_SLASH_COMMANDS
+            )
+            result["default_access"] = {
+                name: await _runtime_gate(name) for name in gated
+            }
+            # A member holding Manage Messages (a Category C permission) but no
+            # Administrator is still a non-administrator for /convert //trade.
+            result["default_access_manage_messages"] = {
+                name: await _runtime_gate(
+                    name, _fake_member(ORDINARY_MEMBER_ID, [SEMI_PRIVILEGED_ROLE_ID])
+                )
+                for name in ("convert", "trade")
+            }
+            # An admin still passes: adding these commands to the public
+            # allowlist must not lock administrators out.
+            admin_member = SimpleNamespace(
+                id=OWNER_ID + 1,
+                guild=SimpleNamespace(id=GUILD_ID, owner_id=OWNER_ID, roles=[]),
+                guild_permissions=discord.Permissions(administrator=True),
+                roles=[],
+            )
+            result["default_access_administrator"] = {
+                name: await _runtime_gate(name, admin_member)
+                for name in ("convert", "trade")
+            }
 
             for ext in ("cogs.leveling", "cogs.missions", "cogs.guild_admin", "cogs.report"):
                 await bot_main.bot.reload_extension(ext)
@@ -338,10 +449,22 @@ class LiveRegistrationPermissionsTests(unittest.TestCase):
 
     # ── B. Public allowlist ──────────────────────────────────────────────
 
-    def test_public_allowlist_constant_matches_approved_nine(self):
+    def test_public_allowlist_constant_matches_approved_eleven(self):
         self.assertEqual(
             frozenset(self.report["public_allowlist"]),
             EXPECTED_PUBLIC_SLASH_COMMANDS,
+        )
+        self.assertEqual(len(self.report["public_allowlist"]), EXPECTED_PUBLIC_SLASH_COUNT)
+
+    def test_allowlist_growth_is_limited_to_convert_and_trade(self):
+        """Only /convert and /trade were added; no other command became public."""
+        self.assertEqual(
+            EXPECTED_PUBLIC_SLASH_COMMANDS - PREVIOUSLY_APPROVED_PUBLIC_SLASH_COMMANDS,
+            frozenset({"convert", "trade"}),
+        )
+        self.assertEqual(
+            frozenset(self.report["public_allowlist"]) - PREVIOUSLY_APPROVED_PUBLIC_SLASH_COMMANDS,
+            frozenset({"convert", "trade"}),
         )
 
     def test_public_commands_unrestricted_and_unchanged(self):
@@ -366,6 +489,73 @@ class LiveRegistrationPermissionsTests(unittest.TestCase):
             )
             self.assertTrue(rec["callback_preserved"], f"Public command /{name} callback was altered")
             self.assertTrue(rec["checks_preserved"], f"Public command /{name} checks were altered")
+
+    # ── B2. /convert and /trade are Everyone for ordinary members ─────────
+
+    def test_convert_and_trade_serialize_public_discord_default(self):
+        """Discord's registration payload must carry default_member_permissions=null."""
+        by_name = {c["name"]: c for c in self.report["initial"]["slash"]}
+        for name in ("convert", "trade"):
+            self.assertIn(name, by_name, f"/{name} missing from the live tree")
+            rec = by_name[name]
+            self.assertTrue(
+                rec["default_permissions_is_none"],
+                f"/{name} must not carry a discord.Permissions() admin default",
+            )
+            self.assertIsNone(
+                rec["payload_default_member_permissions"],
+                f"/{name} must serialize default_member_permissions as null",
+            )
+            self.assertTrue(rec["checks_preserved"], f"/{name} checks were altered")
+            self.assertTrue(rec["callback_preserved"], f"/{name} callback was altered")
+
+    def test_convert_and_trade_resolve_public_in_runtime_default_gate(self):
+        """The runtime gate must resolve both to 'public', not 'admin_only'."""
+        access = self.report["default_access"]
+        for name in ("convert", "trade"):
+            self.assertEqual(
+                access[name]["default_access"],
+                "public",
+                f"/{name} resolved to {access[name]['default_access']!r} "
+                f"(expected 'public'); this is the admin-only denial path",
+            )
+
+    def test_ordinary_member_can_run_convert_and_trade_without_advanced_restrictions(self):
+        """No policy + no legacy rule: a plain non-administrator member is allowed."""
+        access = self.report["default_access"]
+        for name in ("convert", "trade"):
+            record = access[name]
+            self.assertTrue(
+                record["allowed"],
+                f"ordinary member denied /{name}: {record['message']!r}",
+            )
+            self.assertIsNone(record["message"])
+
+    def test_manage_messages_member_is_not_administrator_for_convert_and_trade(self):
+        """A Category C permission does not make a member an administrator."""
+        for name, record in self.report["default_access_manage_messages"].items():
+            self.assertEqual(record["default_access"], "public")
+            self.assertTrue(record["allowed"], f"/{name} denied to manage_messages member")
+
+    def test_administrators_keep_access_to_convert_and_trade(self):
+        for name, record in self.report["default_access_administrator"].items():
+            self.assertTrue(record["allowed"], f"administrator denied /{name}")
+
+    def test_other_commands_keep_their_admin_only_default_access(self):
+        """Every non-public command still resolves to admin_only and denies members."""
+        access = self.report["default_access"]
+        public = set(EXPECTED_PUBLIC_SLASH_COMMANDS)
+        others = {n: r for n, r in access.items() if n not in public}
+        self.assertEqual(len(others), EXPECTED_RESTRICTED_SLASH_COUNT)
+        for name, record in others.items():
+            self.assertNotEqual(
+                record["default_access"], "public",
+                f"/{name} must not have become public",
+            )
+            self.assertFalse(
+                record["allowed"],
+                f"ordinary member unexpectedly allowed to run restricted /{name}",
+            )
 
     # ── C. Restricted commands ───────────────────────────────────────────
 
