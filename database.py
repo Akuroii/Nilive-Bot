@@ -21,10 +21,19 @@ from utils.db_config import DB_PATH, NERO_ENVIRONMENT
 # OWNER / DEV TIERS (see utils/owner_ids.py): OWNER_ID = the bot's real owner(s),
 # DEV_ID = the developer(s). Both accept one ID or a comma-separated list. When DEV_ID
 # is unset, the OWNER_ID value(s) are also the developer(s) (pre-existing behavior).
-from utils.owner_ids import OwnerConfigError, load_tiers
+from utils.owner_ids import OwnerConfigError, load_tiers, parse_id_list
 
 try:
     OWNER_DISCORD_IDS, DEV_DISCORD_IDS = load_tiers(os.environ)
+    # "Only Server Owner" (command_toggles.owner_only) is the one deliberate
+    # exception to the OWNER_ID/DEV_ID-share-privileges rule above: it must
+    # NEVER widen to OWNER_ID when DEV_ID is unset, so it reads DEV_ID
+    # explicitly here rather than using DEV_DISCORD_IDS (which falls back to
+    # OWNER_DISCORD_IDS by design for everything else in Nero). Empty when
+    # DEV_ID is unset — meaning only the real guild owner qualifies then.
+    # Same validation as OWNER_ID/DEV_ID (parse_id_list), so a malformed
+    # DEV_ID still fails startup below, it is never silently ignored.
+    ONLY_OWNER_DEV_IDS = frozenset(parse_id_list(os.environ.get("DEV_ID", ""), "DEV_ID"))
 except OwnerConfigError as _owner_cfg_err:
     print("=" * 60)
     print(f"FATAL: {_owner_cfg_err}.")

@@ -2601,6 +2601,11 @@ def commands_dashboard():
         "non_discord": total_count - discord_slash_count,
     }
 
+    acting_user_id = current_user_id()
+    is_actual_guild_owner = bool(
+        acting_user_id is not None and _is_actual_guild_owner(guild_id, acting_user_id)
+    )
+
     return render("manage/commands.html",
                   categories=COMMAND_CATEGORIES,
                   metadata=COMMAND_METADATA,
@@ -2612,6 +2617,7 @@ def commands_dashboard():
                   policy_kind_labels=POLICY_KIND_LABELS,
                   sync_status_labels=SYNC_STATUS_LABELS,
                   inherited_restriction_labels=INHERITED_RESTRICTION_LABELS,
+                  is_actual_guild_owner=is_actual_guild_owner,
                   **ctx)
 
 
@@ -3037,6 +3043,31 @@ def _command_owner_only(guild_id: int, command_name: str) -> bool:
         return False
 
 
+def _is_actual_guild_owner(guild_id: int, user_id: int) -> bool:
+    """Only Server Owner config authority: the real Discord guild owner, full stop.
+
+    Deliberately independent of ``_get_permission_level``/``is_trusted_super_admin``:
+    OWNER_ID and DEV_ID get an execution exception for this tier (see
+    ``utils.command_gating.evaluate_toggle_row``), never a configuration one. A
+    session authenticated as OWNER_ID or DEV_ID must still fail this check unless
+    that same Discord account is independently the guild's real owner. Reads the
+    bot-synced ``bot_guilds.owner_id`` cache (the same source the rest of the
+    dashboard already trusts for "who owns this guild"); fails closed (False) if
+    that cache is missing, unsynced, or the query errors.
+    """
+    try:
+        import sqlite3
+
+        with sqlite3.connect(DB_PATH) as db:
+            row = db.execute(
+                "SELECT owner_id FROM bot_guilds WHERE guild_id = ?",
+                (int(guild_id),),
+            ).fetchone()
+        return bool(row and row[0] and int(row[0]) == int(user_id))
+    except Exception:
+        return False
+
+
 def _parse_legacy_role_id_list(raw_val) -> list[str]:
     if not raw_val:
         return []
@@ -3222,6 +3253,66 @@ def api_command_settings_save(command: str):
         "access_policy_mode": policy_state["access_mode"],
         "owner_only": _command_owner_only(guild_id, cmd_clean),
     })
+
+
+@app.route("/api/commands/owner-only/<command>", methods=["POST"])
+@require_page("commands")
+def api_command_owner_only_save(command: str):
+    """Only Server Owner (command_toggles.owner_only) — a dedicated, narrowly
+    scoped endpoint, deliberately separate from /api/commands/settings/<command>
+    and the Command Visibility (access_mode) engine:
+
+    - /api/commands/settings/<command> always rewrites cooldown, aliases, and
+      all four role/channel pickers together as one combined payload (that is
+      its existing, already-tested contract for its existing caller). Calling
+      it with a partial body to flip just one flag would silently blank out
+      every field the caller omitted — exactly the kind of unrelated-config
+      damage this feature must not cause. This route touches owner_only and
+      nothing else, by construction (a single-column UPDATE/INSERT), so nothing
+      else on the row can be affected by it.
+    - Configuration authority here is intentionally narrower than normal
+      dashboard permission: only the guild's actual Discord owner may call
+      this, never OWNER_ID/DEV_ID/a trusted super admin acting alone, even
+      though @require_page("commands") already let them in the door for
+      everything else on this page. See _is_actual_guild_owner.
+    """
+    guild_id = get_session_guild_id()
+    cmd_clean = command.strip().lstrip("/")
+    if not cmd_clean:
+        return jsonify({"success": False, "error": "Invalid command name"}), 400
+
+    data = request.json or {}
+    if "owner_only" not in data:
+        return jsonify({"success": False, "error": "owner_only is required"}), 400
+    owner_only_val = 1 if data["owner_only"] else 0
+
+    acting_user_id = current_user_id()
+    if acting_user_id is None or not _is_actual_guild_owner(guild_id, acting_user_id):
+        return jsonify({
+            "success": False,
+            "code": "only_guild_owner_can_change_owner_only",
+            "error": "Only this server's actual Discord owner can change the Only Server Owner setting.",
+        }), 403
+
+    async def save():
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
+            await db.execute("""
+                INSERT INTO command_toggles (guild_id, command_name, owner_only, updated_at)
+                VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(guild_id, command_name) DO UPDATE SET
+                    owner_only = excluded.owner_only,
+                    updated_at = CURRENT_TIMESTAMP
+            """, (guild_id, cmd_clean, owner_only_val))
+            await db.commit()
+
+    run_async(save())
+    log_action(
+        guild_id,
+        f"Set /{cmd_clean} to Only Server Owner" if owner_only_val else f"Removed Only Server Owner from /{cmd_clean}",
+        "commands",
+    )
+    return jsonify({"success": True, "command": cmd_clean, "owner_only": bool(owner_only_val)})
 
 
 @app.route("/api/commands/bulk-restrict", methods=["POST"])

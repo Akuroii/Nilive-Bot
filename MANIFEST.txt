@@ -1,29 +1,13 @@
-PR #130 changed-files package (complete change set vs main, merge-base diff)
-Base (origin/main): 93bc4911f4f6586da480ef39449c7c11a058cfe4
-Final HEAD SHA (local commit; NOT pushed): 46f5a9f6f0a83acc1bedf3fe07620c594765c3a7
-Original PR HEAD reviewed: 8c2443503a41646a36becb5d33b9f256d05a16a6
+# File manifest — Command Visibility + Only Server Owner port
+# Base commit: d8f94bb38ae00db40313837cd8892f3177a8d9e7 (origin/main)
+# Feature commits applied: 0f63840 (unified Command Visibility surface), 18e638a (Only Server Owner tier)
 
-STATUS	PATH
-M	cogs/health.py
-M	dashboard/app.py
-M	dashboard/auth.py
-M	dashboard/permissions.py
-M	dashboard/utils/async_utils.py
-M	database.py
-M	main.py
-A	scripts/support/installed_guilds.py
-M	scripts/test_channel_grouping_acceptance.py
-M	scripts/test_dashboard_page_scripts.py
-M	scripts/test_dashboard_stabilization_audit.py
-M	scripts/test_workstream1_acceptance.py
-M	scripts/test_workstream2_acceptance.py
-M	scripts/test_workstream2_roles_acceptance.py
-M	scripts/test_workstream3_tables_acceptance.py
-M	start.sh
-A	tests/test_dashboard_developer_gate.py
-A	tests/test_developer_guild_access.py
-A	tests/test_guild_lifecycle_production.py
-A	tests/test_supervisor_start_sh.py
-A	utils/db_config.py
-A	utils/guild_lifecycle.py
-A	utils/startup_barrier.py
+README-APPLY.md  (10676 bytes)
+dashboard/app.py  (228554 bytes)
+dashboard/static/css/command-manager.css  (29870 bytes)
+dashboard/static/js/command-groups.js  (22126 bytes)
+dashboard/templates/manage/commands.html  (109744 bytes)
+database.py  (141307 bytes)
+tests/test_command_groups_ui.js  (5847 bytes)
+tests/test_only_server_owner.py  (14014 bytes)
+utils/command_gating.py  (24855 bytes)
