@@ -115,6 +115,16 @@ class NeroCommandTree(discord.app_commands.CommandTree):
     # default in Discord's UI) at registration time. ContextMenu commands are
     # intentionally untouched. Kept inside NeroCommandTree so AST-isolated
     # tests (scripts/test_guild_install_only.py) execute with only `discord`.
+    #
+    # /convert and /trade are member-facing economy commands (both Category E
+    # in the audited command matrix, both with no Discord permission
+    # requirement in their own code). They were omitted from this set, which
+    # gave them default_member_permissions = 0 (Administrator only) at
+    # registration AND made utils.command_gating.resolve_command_default_access
+    # resolve them to "admin_only", so ordinary members were denied with
+    # "You don't have permission to use this command." even with no saved
+    # policy. Both are listed here so their Discord default is null (Everyone),
+    # which is also what the runtime default-access gate reads back.
     PUBLIC_SLASH_COMMANDS = frozenset({
         "streak",
         "rank",
@@ -125,6 +135,8 @@ class NeroCommandTree(discord.app_commands.CommandTree):
         "wallet",
         "missions",
         "richest",
+        "convert",
+        "trade",
     })
 
     def __init__(self, client):
