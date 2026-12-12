@@ -30,6 +30,25 @@ async def _log_xp_ledger(guild_id: int, user_id: int, amount: int,
               f"(guild={guild_id} user={user_id}): {e}")
 
 
+async def resolve_earn_multiplier(bot, guild_id: int, user_id: int, currency: str, *,
+                                  member=None) -> float:
+    """Resolve before a caller-owned transaction: VI verification can need Discord."""
+    try:
+        from utils.prestige import get_prestige_earn_multiplier, is_booster
+        if member is not None:
+            return await get_prestige_earn_multiplier(
+                guild_id, user_id, currency, bot=bot, member=member)
+        guild = bot.get_guild(guild_id) if bot is not None else None
+        cached = guild.get_member(user_id) if guild else None
+        booster = is_booster(cached) if cached is not None else None
+        return await get_prestige_earn_multiplier(
+            guild_id, user_id, currency, is_booster=booster, bot=bot)
+    except Exception as e:
+        print(f"[PRESTIGE] multiplier lookup failed; granting "
+              f"raw (guild={guild_id} user={user_id}): {e}")
+        return 1.0
+
+
 async def give_reward(bot: discord.Client,
                        guild_id: int,
                        user_id: int,
@@ -47,7 +66,8 @@ async def give_reward(bot: discord.Client,
                        op_id: str | None = None,
                        db: aiosqlite.Connection | None = None,
                        metadata_extra: dict | None = None,
-                       park_on_conflict: bool = True) -> dict:
+                       park_on_conflict: bool = True, *,
+                       _mvp_multiplier: float | None = None) -> dict:
     """...
 
     ``db`` (coins/diamonds credits only) joins the caller's open transaction so a
@@ -83,20 +103,12 @@ async def give_reward(bot: discord.Client,
                 # bot is passed so an active Booster resolves to effective VI.
                 # Defensive: if prestige lookup ever fails, grant the raw
                 # amount — a reward path must never crash on a config error.
-                try:
-                    from utils.prestige import get_prestige_earn_multiplier, is_booster
-                    booster = None
-                    if bot is not None:
-                        g = bot.get_guild(guild_id)
-                        m = g.get_member(user_id) if g else None
-                        if m is not None:
-                            booster = is_booster(m)
-                    mult = await get_prestige_earn_multiplier(
-                        guild_id, user_id, currency, is_booster=booster, bot=bot)
-                except Exception as e:
-                    print(f"[PRESTIGE] multiplier lookup failed; granting "
-                          f"raw (guild={guild_id} user={user_id}): {e}")
-                    mult = 1.0
+                if _mvp_multiplier is not None:
+                    if source != "mvp" or db is None or reward_type != "coins":
+                        raise RewardError("A frozen multiplier requires an MVP payout transaction")
+                    mult = _mvp_multiplier
+                else:
+                    mult = await resolve_earn_multiplier(bot, guild_id, user_id, currency)
                 final_amount = int(round(amount * mult))
                 if final_amount == 0 and amount > 0:
                     final_amount = amount

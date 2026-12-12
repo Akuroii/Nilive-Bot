@@ -1,10 +1,50 @@
 import os
 import sys
 import sqlite3
+import stat
 from contextlib import closing
 from datetime import datetime, timezone
 
+if __name__ == "__main__":
+    # start.sh has already changed into the same app directory as main.py.
+    from dotenv import find_dotenv, load_dotenv
+    load_dotenv(find_dotenv(usecwd=True))
+
 from utils.db_config import DB_PATH
+
+
+def _database_file():
+    if sys.platform != "linux" or not DB_PATH or DB_PATH == ":memory:" or DB_PATH.startswith("file:"):
+        sys.exit("FATAL: bot startup requires a local Linux SQLite file (not a URI or memory DB)")
+    os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
+    return DB_PATH
+
+
+def reserve_bot_database():
+    """Keep one Linux flock on the actual DB inode until process exit.
+
+    On local Linux filesystems flock is independent of SQLite's POSIX byte
+    locks. Opening a separate connection (including the dashboard) is fine.
+    The supervisor passes *its open file description*, not permission to
+    bypass the lock. Revalidate the file and acquire even on inherited FDs.
+    Never LOCK_UN in a child: that would also release the parent's lock.
+    """
+    try:
+        path = _database_file()
+        import fcntl
+        if os.environ.get('_NILIVE_SUPERVISOR_FD') == '9':
+            fd = 9
+        else:
+            fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+        os.set_inheritable(fd, False)  # no leak to subprocesses of the bot
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or not os.path.samestat(info, os.stat(path)):
+            sys.exit("FATAL: bot reservation is not for the configured SQLite file")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit(f"FATAL: another bot or supervisor already owns {DB_PATH}; refusing to start")
+    except (OSError, ImportError) as exc:
+        sys.exit(f"FATAL: cannot reserve bot database {DB_PATH}: {exc}")
 
 
 def run_barrier(db_path: str = DB_PATH) -> bool:
@@ -66,6 +106,10 @@ def run_barrier(db_path: str = DB_PATH) -> bool:
 
 
 def main():
+    if sys.argv[1:] == ['--database-path']:
+        print(_database_file())
+        return
+    reserve_bot_database()  # before any change to the live owner's authorization
     success = run_barrier()
     sys.exit(0 if success else 1)
 

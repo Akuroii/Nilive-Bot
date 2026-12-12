@@ -110,6 +110,8 @@ class _Guild:
         return self._channel if cid == ANNOUNCE else None
 
     async def fetch_member(self, mid):
+        if mid in self.members:
+            return self.members[mid]
         raise LookupError(mid)
 
 
@@ -214,6 +216,8 @@ async def main():
     await cog.on_member_update(redelivered_before, redelivered_after)
     check("redelivered new-boost event does not duplicate the role add",
           not redelivered_after.added, f"added={redelivered_after.added}")
+    check("redelivered new-boost event does not duplicate the announcement",
+          len(guild._channel.sent) == 1, f"messages={len(guild._channel.sent)}")
 
     # ── 3. unboost through the event path removes the role ────────────────────
     unboost_before = _Member(USER, premium_since="2024-05-01T00:00:00+00:00",

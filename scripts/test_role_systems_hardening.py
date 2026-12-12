@@ -710,6 +710,7 @@ class TestRoleHardeningAndInteractions(unittest.IsolatedAsyncioTestCase):
             get_role=lambda rid: rmap.get(int(rid)),
             get_channel=lambda cid: None,
             get_member=lambda uid: live_m if int(uid) == USER else None,
+            fetch_member=AsyncMock(return_value=live_m),
         )
         live_m.guild = guild_b
         bot_b = SimpleNamespace(get_guild=lambda gid: guild_b if int(gid) == GUILD else None)

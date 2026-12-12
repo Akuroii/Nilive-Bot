@@ -56,6 +56,23 @@ async def can_moderate(actor, target, guild_id: int) -> tuple[bool, str]:
     return check_hierarchy(actor, target)
 
 
+def is_discord_managed_role(guild, role) -> bool:
+    """Discord's native Booster role is an integration, never a custom reward."""
+    if getattr(role, "managed", False):
+        return True
+    native = getattr(guild, "premium_subscriber_role", None)
+    if native is not None and native.id == role.id:
+        return True
+    tags = getattr(role, "tags", None)
+    if isinstance(tags, dict) and "premium_subscriber" in tags:
+        return True  # Discord's REST tag is present with a null value
+    for source in (role, tags):
+        check = getattr(source, "is_premium_subscriber", None)
+        if callable(check) and check() is True:
+            return True
+    return False
+
+
 def check_bot_role_position(guild, role) -> tuple[bool, str]:
     """
     Validate whether Nero can assign or remove `role` in `guild`.
@@ -72,6 +89,11 @@ def check_bot_role_position(guild, role) -> tuple[bool, str]:
     """
     if guild is None or role is None:
         return False, "⚠️ Role or guild context missing"
+
+    if role.id == guild.id:
+        return False, "⚠️ The @everyone role cannot be assigned."
+    if is_discord_managed_role(guild, role):
+        return False, f"⚠️ Role @{getattr(role, 'name', role.id)} is managed by an integration and cannot be assigned."
 
     bot_member = getattr(guild, "me", None)
     if bot_member is None:
@@ -93,8 +115,6 @@ def check_bot_role_position(guild, role) -> tuple[bool, str]:
                 if not assignable_val:
                     if hasattr(role, "is_default") and role.is_default():
                         return False, "⚠️ The @everyone role cannot be assigned."
-                    if getattr(role, "managed", False):
-                        return False, f"⚠️ Role @{getattr(role, 'name', role.id)} is managed by an integration and cannot be assigned."
                     top_name = getattr(getattr(bot_member, "top_role", None), "name", "Nero's role")
                     return False, (
                         f"⚠️ Nero's role must be strictly above @{getattr(role, 'name', role.id)} to assign it. "
@@ -115,9 +135,6 @@ def check_bot_role_position(guild, role) -> tuple[bool, str]:
             is_default_role = False
     if is_default_role or (guild_id and role_id and str(role_id) == str(guild_id)):
         return False, "⚠️ The @everyone role cannot be assigned."
-
-    if getattr(role, "managed", False):
-        return False, f"⚠️ Role @{getattr(role, 'name', role_id)} is managed by an integration and cannot be assigned."
 
     # Guild owner bypass
     if getattr(guild, "owner_id", None) and getattr(bot_member, "id", None) and guild.owner_id == bot_member.id:

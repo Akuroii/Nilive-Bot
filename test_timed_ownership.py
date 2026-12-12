@@ -9608,6 +9608,7 @@ class CrossSystemRoleOwnershipTests(unittest.IsolatedAsyncioTestCase):
 
     async def _unboost(self, person, guild, bot, role_id):
         from cogs.boost import Boost
+        execute("INSERT INTO boost_config(guild_id,boost1_role_id) VALUES (?,?)", (GUILD, role_id))
 
         class _CogShim:
             _handle_unboost = Boost._handle_unboost
@@ -9642,6 +9643,7 @@ class CrossSystemRoleOwnershipTests(unittest.IsolatedAsyncioTestCase):
         `boost_color_roles` - the loop under test.
         """
         from cogs.boost import Boost
+        execute("INSERT INTO boost_config(guild_id) VALUES (?)", (GUILD,))
         execute("INSERT INTO boost_color_roles (guild_id,role_id,role_name,"
                 "requires_boost_level) VALUES (?,?,?,1)",
                 (GUILD, int(colour_role_id), "Picked"))
@@ -9916,6 +9918,7 @@ class SystemToSystemRoleOwnershipTests(unittest.IsolatedAsyncioTestCase):
 
     async def _unboost(self, person, guild, bot, role_id):
         from cogs.boost import Boost
+        execute("INSERT INTO boost_config(guild_id,boost1_role_id) VALUES (?,?)", (GUILD, role_id))
         out = io.StringIO()
         with redirect_stdout(out):
             await Boost._handle_unboost(
@@ -10070,7 +10073,7 @@ class SystemToSystemRoleOwnershipTests(unittest.IsolatedAsyncioTestCase):
 
     async def _rollover(self, guild, bot, role_id, winner, previous):
         from cogs.mvp import MVP
-        from utils.timezone import get_cairo_daily_key
+        guild.member_count = len(guild.members)
         now = datetime.now(timezone.utc)
         execute("INSERT INTO mvp_config (guild_id, mvp_role_id,"
                 " announce_channel_id, cycle_hours, chat_word_weight,"
@@ -10081,9 +10084,11 @@ class SystemToSystemRoleOwnershipTests(unittest.IsolatedAsyncioTestCase):
         _start = (now - timedelta(hours=7)).isoformat()
         execute("INSERT INTO mvp_cycle_state (guild_id, cycle_start, cycle_hours)"
                 " VALUES (?,?,6)", (GUILD, _start))
-        execute("INSERT INTO mvp_cycle_scores (guild_id, cycle_start, user_id,"
-                " message_score, voice_minutes, total_score) VALUES (?,?,?,0,0,?)",
-                (GUILD, _start, winner.id, 100))
+        # A raw inherited aggregate with no first-key proof is held for
+        # review. Exercise a payable cycle using the actual writer.
+        from utils.mvp_engine import record_activity
+        self.assertTrue(await record_activity(GUILD, winner.id, message_score=100,
+                                              now=datetime.fromisoformat(_start)))
         execute("INSERT INTO mvp_history (guild_id, user_id, user_display_name,"
                 " cycle_start, cycle_end, score) VALUES (?,?,?,?,?,?)",
                 (GUILD, previous.id, "Previous",
@@ -10116,19 +10121,21 @@ class SystemToSystemRoleOwnershipTests(unittest.IsolatedAsyncioTestCase):
             get_member=lambda uid: {previous.id: previous,
                                     winner.id: winner}.get(uid),
         )
+        guild.fetch_member = AsyncMock(side_effect=guild.get_member)
         for who in (previous, winner):
             who.guild = guild
         bot = SimpleNamespace(get_guild=lambda gid: guild if gid == GUILD else None)
         return previous, winner, guild, bot, role
 
-    async def test_6_rollover_keeps_the_role_for_a_previous_holder_who_is_live_on_twitch(self):
+    async def test_6_rollover_excludes_previous_holder_and_identifies_twitch_conflict(self):
         previous, winner, guild, bot, role = self._mvp_world(9708)
         self._twitch_live(9708, user_id=previous.id)
         log = await self._rollover(guild, bot, 9708, winner, previous)
         self.assertIn(role, winner.roles, "the new MVP did not receive the role")
-        self.assertIn(role, previous.roles,
-                      "the rollover revoked a role a live Twitch session grants")
-        self.assertIn("Keeping MVP role 9708", log, f"{log!r}")
+        self.assertNotIn(role, previous.roles)
+        previous.remove_roles.assert_awaited_once()
+        self.assertIn("role=9708 configuration conflict: Twitch", log, log)
+        self.assertTrue(await TO.twitch_role_entitled(GUILD, previous.id, 9708))
 
     # ── 7: the check never counts the grant being retired ────────────────
 
@@ -10272,6 +10279,7 @@ class GrantLevelExclusionTests(unittest.IsolatedAsyncioTestCase):
         """
         from cogs.boost import Boost
         person, guild, bot, roles = self._world([9841], worn=[9841])
+        execute("INSERT INTO boost_config(guild_id) VALUES (?)", (GUILD,))
         person.premium_since = None
         person.premium_subscription_count = 0
         self._claim(5, 9841, ref="booster:level")
@@ -10626,12 +10634,10 @@ class BoosterColourSelectionTests(unittest.IsolatedAsyncioTestCase):
 class TwitchAndMvpRoleOwnershipTests(unittest.IsolatedAsyncioTestCase):
     """The two remaining live role removers, checked in BOTH directions.
 
-    Twitch's live role (`twitch_config.give_role_id`) and the MVP role
-    (`mvp_config.mvp_role_id`) take any role ID, and nothing validates them
-    against the Shop's catalog, so either can be the same role ID as a Shop
-    item - the shared-ID configuration the policy allows. A system-side remover
-    must then retire only its own grant (direction 1), and a Shop unequip must
-    not strip a role the system still grants (direction 2).
+    Twitch's live role and the MVP role can overlap Shop mappings. Twitch
+    retires only its own grant. The configured MVP role is exclusive: the
+    rollover reports a conflict and removes nonwinners without destroying
+    their Shop ownership. Shop unequip respects both live grants.
 
     Every case drives the real production entry point: `Twitch._go_offline`,
     `MVP.mvp_cycle_task.coro(...)` and `equip_engine.unequip_role`.
@@ -10777,7 +10783,7 @@ class TwitchAndMvpRoleOwnershipTests(unittest.IsolatedAsyncioTestCase):
 
     async def _rollover(self, guild, bot, role_id, winner, previous):
         from cogs.mvp import MVP
-        from utils.timezone import get_cairo_daily_key
+        guild.member_count = len(guild.members)
         now = datetime.now(timezone.utc)
         execute("INSERT INTO mvp_config (guild_id, mvp_role_id,"
                 " announce_channel_id, cycle_hours, chat_word_weight,"
@@ -10788,9 +10794,11 @@ class TwitchAndMvpRoleOwnershipTests(unittest.IsolatedAsyncioTestCase):
         _start = (now - timedelta(hours=7)).isoformat()
         execute("INSERT INTO mvp_cycle_state (guild_id, cycle_start, cycle_hours)"
                 " VALUES (?,?,6)", (GUILD, _start))
-        execute("INSERT INTO mvp_cycle_scores (guild_id, cycle_start, user_id,"
-                " message_score, voice_minutes, total_score) VALUES (?,?,?,0,0,?)",
-                (GUILD, _start, winner.id, 100))
+        # A raw inherited aggregate with no first-key proof is held for
+        # review. Exercise a payable cycle using the actual writer.
+        from utils.mvp_engine import record_activity
+        self.assertTrue(await record_activity(GUILD, winner.id, message_score=100,
+                                              now=datetime.fromisoformat(_start)))
         execute("INSERT INTO mvp_history (guild_id, user_id, user_display_name,"
                 " cycle_start, cycle_end, score) VALUES (?,?,?,?,?,?)",
                 (GUILD, previous.id, "Previous",
@@ -10802,7 +10810,7 @@ class TwitchAndMvpRoleOwnershipTests(unittest.IsolatedAsyncioTestCase):
             await MVP.mvp_cycle_task.coro(SimpleNamespace(bot=bot))
         return out.getvalue(), now
 
-    async def test_mvp_rollover_keeps_a_shop_owned_role_for_the_previous_holder(self):
+    async def test_mvp_rollover_removes_role_but_preserves_shop_ownership(self):
         previous, role = self._person(9621)
         winner, _ = self._person(9621, worn=False)
         winner.id = 424242
@@ -10814,12 +10822,13 @@ class TwitchAndMvpRoleOwnershipTests(unittest.IsolatedAsyncioTestCase):
             rows("SELECT user_id FROM mvp_history WHERE guild_id=?", (GUILD,))[-1][0],
             winner.id, "the rollover did not run")
         self.assertIn(role, winner.roles, "the new MVP did not receive the role")
-        self.assertIn(role, previous.roles,
-                      "the rollover revoked the previous holder's Shop-owned role")
+        self.assertNotIn(role, previous.roles)
+        previous.remove_roles.assert_awaited_once()
+        self.assertTrue(rows("SELECT 1 FROM timed_holdings WHERE guild_id=? AND user_id=? AND role_id=9621",
+                             (GUILD, previous.id)))
         self.assertEqual(self._slot()[1], key,
                          "the Shop holding no longer owns the equip slot")
-        self.assertIn("Keeping MVP role 9621", log,
-                      f"the preservation was not reported: {log!r}")
+        self.assertIn("role=9621 configuration conflict: Shop/equip", log, log)
 
     async def test_mvp_rollover_removes_the_role_from_a_previous_holder_without_ownership(self):
         previous, role = self._person(9622)
@@ -10845,6 +10854,8 @@ class TwitchAndMvpRoleOwnershipTests(unittest.IsolatedAsyncioTestCase):
                 " cycle_start, cycle_end, score) VALUES (?,?,?,?,?,?)",
                 (GUILD, who.id, "Current",
                  (now - timedelta(hours=5)).isoformat(), now.isoformat(), 90))
+        execute("INSERT INTO mvp_cycle_state (guild_id,cycle_start,cycle_hours,last_settled_end)"
+                " VALUES (?,?,6,?)", (GUILD, now.isoformat(), now.isoformat()))
 
     async def test_mvp_crown_keeps_the_role_when_the_shop_grant_is_unequipped(self):
         who, role = self._person(9623)

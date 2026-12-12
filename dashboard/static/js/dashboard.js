@@ -885,7 +885,7 @@ const NERO_PALETTE_ITEMS = [
     { id: 'p-reactions', title: 'Reaction Roles', desc: 'Self-serve role menus and reaction button panels', url: '/reaction-roles', icon: 'nero-i-roles', group: 'Navigation', keywords: 'reaction roles buttons menus' },
     { id: 'p-triggers', title: 'Triggers & Sticky', desc: 'Auto-responders and sticky pinned channel messages', url: '/triggers', icon: 'nero-i-zap', group: 'Navigation', keywords: 'sticky auto-response keywords' },
     { id: 'p-custom-commands', title: 'Custom Commands', desc: 'Create and configure text/embed custom commands', url: '/custom-commands', icon: 'nero-i-terminal', group: 'Navigation', keywords: 'custom cc commands' },
-    { id: 'p-mvp', title: 'MVP System', desc: 'Community scoreboards, daily standouts, and recognition', url: '/mvp', icon: 'nero-i-trophy', group: 'Navigation', keywords: 'mvp scoreboard leaders' },
+    { id: 'p-mvp', title: 'MVP System', desc: 'Active cycle scores, winners, and rewards', url: '/mvp', icon: 'nero-i-trophy', group: 'Navigation', keywords: 'mvp scoreboard leaders' },
     { id: 'p-leveling', title: 'Leveling & Rewards', desc: 'XP curves, voice/chat multipliers, and role rewards', url: '/leveling', icon: 'nero-i-star', group: 'Navigation', keywords: 'levels xp rank rewards' },
     { id: 'p-economy', title: 'Economy System', desc: 'Currency names, exchange rates, and bank settings', url: '/economy', icon: 'nero-i-coins', group: 'Navigation', keywords: 'coins diamonds bank cash' },
     { id: 'p-shop', title: 'Server Shop', desc: 'Manage items, colors, titles, and member purchases', url: '/shop', icon: 'nero-i-bag', group: 'Navigation', keywords: 'store shop buy items' },

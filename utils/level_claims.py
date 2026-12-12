@@ -185,19 +185,17 @@ async def ensure_tables(db: aiosqlite.Connection | None = None) -> None:
         await connection.execute(_CREATE_MIGRATIONS)
         cursor = await connection.execute("PRAGMA table_info(level_reward_claims)")
         columns = {row[1] for row in await cursor.fetchall()}
+        # The bot and dashboard can reach this last init_db step together.
+        from database import add_column_if_missing
         if "source" not in columns:
-            await connection.execute(
-                "ALTER TABLE level_reward_claims "
-                "ADD COLUMN source TEXT NOT NULL DEFAULT ''")
+            await add_column_if_missing(connection, 'level_reward_claims', 'source', "TEXT NOT NULL DEFAULT ''")
         # Which administrative XP operation caused this entitlement, if any.
         # A rollback can then cancel exactly the entitlements an erroneous grant
         # created and leave the ones the member earned independently. NULL for
         # ordinary play and for every row created before this column existed -
         # those cannot be attributed, and nothing pretends otherwise.
         if "operation_id" not in columns:
-            await connection.execute(
-                "ALTER TABLE level_reward_claims "
-                "ADD COLUMN operation_id TEXT")
+            await add_column_if_missing(connection, 'level_reward_claims', 'operation_id', 'TEXT')
         await connection.execute("""
             CREATE INDEX IF NOT EXISTS idx_lrc_owner
             ON level_reward_claims(guild_id, user_id, status)
@@ -1123,7 +1121,18 @@ async def _strip_booster_roles_locked(member, guild_id: int, user_id: int) -> di
             result["preserved"].append((role_id, kept))
             continue
         try:
-            await member.remove_roles(role, reason="Server boost ended")
+            from utils.permissions import check_bot_role_position
+            allowed, warning = check_bot_role_position(guild, role)
+            if not allowed:
+                raise RuntimeError(warning)
+            current = guild.get_member(user_id) if hasattr(guild, "get_member") else member
+            if current is None or not hasattr(current, "premium_since"):
+                result["unverified"] = True
+                return result
+            if member_is_booster(current):
+                result["still_boosting"] = True
+                return result
+            await current.remove_roles(role, reason="Server boost ended")
             result["removed"].append(role_id)
         except Exception as exc:  # deleted role, hierarchy, permissions, rate limit
             result["failed"].append((role_id, str(exc)))

@@ -11,7 +11,7 @@
                color:var(--text2);font-size:13px;font-weight:500;
                cursor:pointer;border-bottom:2px solid transparent;
                transition:all .15s;margin-bottom:-1px;min-height:44px;"
-        class="tab-btn"><svg class="tab-icon" aria-hidden="true"><use href="#nero-i-trophy"></use></svg> Today</button>
+        class="tab-btn"><svg class="tab-icon" aria-hidden="true"><use href="#nero-i-trophy"></use></svg> Active Cycle</button>
     <button onclick="switchTab('history')" id="tab-history"
         style="padding:10px 18px;border:none;background:transparent;
                color:var(--text2);font-size:13px;font-weight:500;
@@ -26,11 +26,11 @@
         class="tab-btn"><svg class="tab-icon" aria-hidden="true"><use href="#nero-i-settings"></use></svg> Config</button>
 </div>
 
-<!-- TODAY TAB -->
+<!-- ACTIVE CYCLE TAB -->
 <div id="tab-content-scores" class="tab-content">
     <div class="card">
         <div class="card-header">
-            <div class="card-title" style="margin:0"><svg class="card-title-icon" aria-hidden="true"><use href="#nero-i-trophy"></use></svg> Today's MVP Scores</div>
+            <div class="card-title" style="margin:0"><svg class="card-title-icon" aria-hidden="true"><use href="#nero-i-trophy"></use></svg> MVP Scores · Active Cycle</div>
             <button class="btn btn-secondary"
                     hx-get="/api/mvp/scores"
                     hx-target="#mvp-scores-tbody"
@@ -57,8 +57,8 @@
                     {% set u = user_map.get(s[0], {}) %}
                     <tr>
                         <td>
-                            <div class="rank-badge {% if loop.index == 1 %}rank-1{% elif loop.index == 2 %}rank-2{% elif loop.index == 3 %}rank-3{% else %}rank-n{% endif %}">
-                                {{ loop.index }}
+                            <div class="rank-badge {% if s[4] == 1 %}rank-1{% elif s[4] == 2 %}rank-2{% elif s[4] == 3 %}rank-3{% else %}rank-n{% endif %}">
+                                {{ s[4] }}
                             </div>
                         </td>
                         <td>{{ user_identity(s[0], u.get('display_name'), u.get('username'), u.get('avatar_url')) }}</td>
@@ -67,7 +67,7 @@
                         <td><strong>{{ "%.1f"|format(s[3]) }}</strong></td>
                     </tr>
                     {% else %}
-                    <tr><td colspan="5" class="empty">No activity recorded today</td></tr>
+                    <tr><td colspan="5" class="empty">No activity in the active cycle yet</td></tr>
                     {% endfor %}
                 </tbody>
             </table>
@@ -78,25 +78,27 @@
 <!-- HISTORY TAB -->
 <div id="tab-content-history" class="tab-content" style="display:none;">
     <div class="card">
-        <div class="card-title"><svg class="card-title-icon" aria-hidden="true"><use href="#nero-i-file"></use></svg> MVP History</div>
+        <div class="card-title"><svg class="card-title-icon" aria-hidden="true"><use href="#nero-i-file"></use></svg> MVP History · Winners</div>
         <div class="table-wrap">
             <table class="table">
                 <thead>
                     <tr>
-                        <th>Member</th><th>Score</th>
-                        <th>Cycle Start</th><th>Cycle End</th>
+                        <th>Rank</th><th>Member</th><th>Score</th><th>Coins</th>
+                        <th>Cycle Start (Cairo)</th><th>Cycle End (Cairo)</th>
                     </tr>
                 </thead>
                 <tbody>
                     {% for h in history %}
                     <tr>
-                        <td><strong>{{ h[1] }}</strong></td>
+                        <td>{{ h[5] or '—' }}</td>
+                        <td>{{ user_identity(h[0], h[1], compact=True) }}</td>
                         <td><span class="badge badge-accent">{{ "{:,}".format(h[2]) }}</span></td>
-                        <td class="text-muted">{{ h[3][:10] if h[3] else '—' }}</td>
-                        <td class="text-muted">{{ h[4][:10] if h[4] else '—' }}</td>
+                        <td>{{ "{:,}".format(h[6]) if h[6] is not none else '—' }}</td>
+                        <td class="text-muted">{{ cairo_time(h[3]) }}</td>
+                        <td class="text-muted">{{ cairo_time(h[4]) }}</td>
                     </tr>
                     {% else %}
-                    <tr><td colspan="4" class="empty">No MVP history yet</td></tr>
+                    <tr><td colspan="6" class="empty">No MVP history yet</td></tr>
                     {% endfor %}
                 </tbody>
             </table>
@@ -114,23 +116,24 @@
                 <label class="form-label">Cycle hours (how often MVP resets)</label>
                 <input class="form-input" id="mvp-cycle"
                        type="number" min="1" max="168" placeholder="6">
-                <div class="form-hint">Recommended: 6 or 8 hours</div>
+                <div class="form-hint">Cycles follow Cairo time. For example, a 6-hour cycle resets at 00:00, 06:00, 12:00 and 18:00.</div>
             </div>
             <div class="form-group">
                 <label class="form-label">MVP role</label>
                 <select class="nero-role-picker form-input" id="mvp-role-picker" data-assignable-only="true"></select>
+                <div class="form-hint">Choose a dedicated role. Only the last cycle’s winners keep it, even if another feature assigned it.</div>
             </div>
             <div class="form-group">
                 <label class="form-label">Announce channel</label>
                 <select class="nero-channel-picker form-input" id="mvp-channel-picker"></select>
             </div>
             <div class="form-group">
-                <label class="form-label">Chat word weight (XP per word)</label>
+                <label class="form-label">Chat word weight (points per word)</label>
                 <input class="form-input" id="mvp-chat-weight"
                        type="number" step="0.1" min="0" placeholder="1.0" oninput="updateMinHint()">
             </div>
             <div class="form-group">
-                <label class="form-label">Voice weight (XP per minute)</label>
+                <label class="form-label">Voice weight (points per minute)</label>
                 <input class="form-input" id="mvp-voice-weight"
                        type="number" step="0.1" min="0" placeholder="2.0" oninput="updateMinHint()">
             </div>
@@ -247,10 +250,21 @@ function mvpSetSaveEnabled(enabled) {
 let loadedRoleId = null;
 let loadedChannelId = null;
 
+function loadPicker(el, loadedId) {
+    // NeroSelect reads data-value after its own request completes. If it
+    // already finished, update the native select and Select2 immediately.
+    if (!el) return;
+    el.dataset.value = loadedId || '';
+    if (el.options.length) {
+        el.value = el.dataset.value;
+        if (typeof $ !== 'undefined') $(el).trigger('change.select2');
+    }
+}
+
 function pickerValue(el, loadedId) {
-    const v = el ? ($(el).val() || null) : null;
-    if (v) return v;
-    if (loadedId && el && !Array.from(el.options).some(o => o.value === String(loadedId))) return String(loadedId);
+    if (!el) return loadedId;
+    if (el.value) return el.value;
+    if (loadedId && !Array.from(el.options).some(o => o.value === loadedId)) return loadedId;
     return null;
 }
 
@@ -303,13 +317,8 @@ async function loadMVPConfig() {
     updateMinHint();
     loadedRoleId = c.mvp_role_id ? String(c.mvp_role_id) : null;
     loadedChannelId = c.announce_channel_id ? String(c.announce_channel_id) : null;
-    // Set Select2 values after pickers are initialized
-    setTimeout(function() {
-        const rp = document.getElementById('mvp-role-picker');
-        const cp = document.getElementById('mvp-channel-picker');
-        if (rp && c.mvp_role_id)         { $(rp).val(String(c.mvp_role_id)).trigger('change.select2'); }
-        if (cp && c.announce_channel_id) { $(cp).val(String(c.announce_channel_id)).trigger('change.select2'); }
-    }, 800);
+    loadPicker(document.getElementById('mvp-role-picker'), loadedRoleId);
+    loadPicker(document.getElementById('mvp-channel-picker'), loadedChannelId);
 }
 mvpSetSaveEnabled(false);   // disabled until a read succeeds
 loadMVPConfig();

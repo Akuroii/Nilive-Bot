@@ -594,6 +594,8 @@ async def reload(ctx, cog: str):
 
 
 async def main():
+    from utils.startup_barrier import reserve_bot_database
+    reserve_bot_database()  # also covers direct launches without start.sh
     try:
         print("Initializing database...")
         from database import init_db
@@ -615,6 +617,7 @@ async def main():
     except Exception as e:
         print(f"FATAL ERROR: {e}")
         traceback.print_exc()
+        sys.exit(1)  # in particular, never report a failed migration as success
 
 if __name__ == '__main__':
     print("Running main...")

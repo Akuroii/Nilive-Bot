@@ -21,6 +21,8 @@ class BoostRaceTests(unittest.IsolatedAsyncioTestCase):
         self.itx, self.person, self.bot, self.guild = purchase_ctx(self.old, [self.old])
         self.guild.get_role = lambda rid: {9011: self.old, 9012: self.new}.get(int(rid))
         self.person.premium_since = None
+        # The real remover checks fresh config after taking the slot lock.
+        execute('INSERT INTO boost_config(guild_id, boost1_role_id) VALUES (?,?)', (GUILD, self.old.id))
         self.started = asyncio.Event()
         self.release = asyncio.Event()
 
@@ -37,6 +39,8 @@ class BoostRaceTests(unittest.IsolatedAsyncioTestCase):
         self.person.add_roles = AsyncMock(side_effect=add)
 
     def configure(self, site):
+        if site != 'reward':
+            execute('UPDATE boost_config SET boost1_role_id=NULL WHERE guild_id=?', (GUILD,))
         if site == 'reaction':
             execute('INSERT INTO reaction_roles(guild_id,message_id,role_id,booster_only) VALUES (?,?,?,1)', (GUILD,1,self.old.id))
         if site in ('colour', 'switch'):

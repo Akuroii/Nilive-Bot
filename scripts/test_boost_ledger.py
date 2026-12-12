@@ -304,6 +304,9 @@ class _TestGuild:
     def get_member(self, uid: int):
         return self._members.get(int(uid))
 
+    async def fetch_member(self, uid: int):
+        return self.get_member(uid)
+
     def get_role(self, rid: int):
         return self._role_map.get(int(rid))
 
@@ -490,6 +493,12 @@ class BoostLedgerAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         u_double = self._member(2001, t0.isoformat())
         u_single = self._member(2002, (t0 + timedelta(minutes=1)).isoformat())
 
+        # The two session transitions were observed but Nero stopped before
+        # calling Discord. Only known undelivered rewards may be recovered.
+        for member in (u_double, u_single):
+            await self.cog._sync_rewards(self.guild, member, member.premium_since.isoformat(),
+                                         new_session=True, deliver=False)
+        self.assertEqual(self._held_ids(2001) | self._held_ids(2002), set())
         filler_author = SimpleNamespace(id=2999, premium_since=None)
         history_msgs = [
             _make_boost_sys_msg(self.guild, self.sys_ch, u_double, t0 + timedelta(seconds=2), content="", seq=1),
@@ -535,8 +544,13 @@ class BoostLedgerAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         reconciled = await self.cog.reconcile_guild_boost_ledger(self.guild)
         summary = reconciled["booster_summary"]
 
-        # Granted Level 1 from `premium_since`, NEVER invented as Level 2, and reported in unknown list!
-        self.assertEqual(self._held_ids(2003), {ROLE_BOOST1_ID})
+        # Legacy absence is ambiguous: do not undo a possible admin removal.
+        self.assertEqual(self._held_ids(2003), set())
+        # An actual new boost, even with no messages, still grants B1 only.
+        before = self._member(2004, None)
+        after = self._member(2004, t0.isoformat())
+        await self.cog.on_member_update(before, after)
+        self.assertEqual(self._held_ids(2004), {ROLE_BOOST1_ID})
         self.assertEqual(summary["unknown_history_user_ids"], [2003])
         self.assertEqual(summary["confirmed_tier2_user_ids"], [])
 
@@ -681,6 +695,8 @@ class BoostLedgerAcceptanceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(page.status_code, 200)
             html = page.get_data(as_text=True)
             self.assertIn("2nd-Boost Event Collection Warning", html)
+            self.assertIn("managed Server Booster role", html)
+            self.assertIn("same boost session", html)
             self.assertIn("No System Messages Channel is configured", html)
             self.assertIn("Send a message when someone boosts this server", html)
 
@@ -698,6 +714,26 @@ class BoostLedgerAcceptanceTests(unittest.IsolatedAsyncioTestCase):
             payload = api_res.get_json()
             self.assertTrue(payload["success"])
             self.assertGreaterEqual(len(payload["warnings"]), 2)
+
+            # The REST marker carries null, not true. A picker/API client
+            # cannot assign this special role even if `managed` is omitted.
+            native = '812345678900123456'
+            roles = _fake_discord_get(f'/guilds/{GUILD_ID}/roles').json()
+            roles.append({'id': native, 'name': 'Native', 'permissions': '0',
+                          'position': 10, 'tags': {'premium_subscriber': None}})
+            bot_member = {'user': {'id': str(BOT_USER_ID)}, 'roles': [str(ROLE_BOT_ID)]}
+            with patch('dashboard.utils.role_validation.fetch_guild_roles_and_bot_member',
+                       return_value=(roles, bot_member, None)):
+                for url, key in (('/api/settings/boost', 'boost1_role_id'),
+                                 ('/api/settings/boost', 'boost2_role_id'),
+                                 ('/api/mvp/config', 'mvp_role_id')):
+                    res = client.post(url, json={key: native}, headers={
+                        'X-CSRF-Token': 'csrf_boost_test', 'X-Guild-ID': str(GUILD_ID)})
+                    self.assertEqual(res.status_code, 400, res.get_data(as_text=True))
+                    self.assertIn('managed', res.get_json()['error'])
+            cfg = await boost_mod.get_boost_config(GUILD_ID)
+            self.assertEqual((cfg['boost1_role_id'], cfg['boost2_role_id']),
+                             (ROLE_BOOST1_ID, ROLE_BOOST2_ID))
 
     # ── 9. Partial downgrade (2 -> 1) -> documented limitation & no unsafe removal ──
     async def test_09_partial_downgrade_limitation_no_unsafe_removal(self):

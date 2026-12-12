@@ -1207,6 +1207,10 @@ async def unequip_prestige(bot, guild, member, tier: int) -> dict:
         # Attempt removal
         actor = live_member if callable(getattr(live_member, "remove_roles", None)) else member
         try:
+            from utils.permissions import check_bot_role_position
+            allowed, warning = check_bot_role_position(guild, role_obj)
+            if not allowed:
+                return {"success": False, "error": warning}
             await actor.remove_roles(role_obj, reason=f"Prestige {tier_label(tier)} unequipped")
         except Exception as e:
             # On failure, do NOT set equipped false — report error, preserve equipped true
@@ -1278,7 +1282,7 @@ async def handle_vi_full_unboost(bot, guild, member) -> dict:
         except Exception as exc:
             print(f"[PRESTIGE VI] transient fetch failed for {user_id}: {exc} — preserving VI")
             return {"removed": False, "error": "transient fetch failure, preserved", "preserved": True}
-    if fresh is None:
+    if getattr(fresh, 'id', None) != user_id or not hasattr(fresh, 'premium_since'):
         # No authoritative confirmation — preserve VI (event snapshot alone is not sufficient)
         print(f"[PRESTIGE VI] could not authoritatively resolve member {user_id} — preserving VI")
         return {"removed": False, "error": "could not resolve member, preserved", "preserved": True}
@@ -1312,30 +1316,31 @@ async def handle_vi_full_unboost(bot, guild, member) -> dict:
             roles = await get_prestige_roles(guild_id)
             role_id = next((r["role_id"] for r in roles if int(r["tier"]) == BOOSTER_TIER), None)
             role_obj = guild.get_role(int(role_id)) if role_id else None
-            # Check entitlement before removing (preserve other-system roles)
+            # A new session/activation may have started while waiting for
+            # the slot. Never delete it based on a pre-lock snapshot.
+            live_member = await _fetch_member_from_guild(guild, guild_id, user_id)
+            if booster_evidence(live_member)[0] is not False:
+                return {"removed": False, "error": "Unboost no longer confirmed", "preserved": True}
             should_remove_role = False
-            if role_obj is not None:
-                # Fetch verified member for presence check
-                fetch = getattr(guild, "fetch_member", None)
-                verified = None
-                if callable(fetch):
-                    try:
-                        verified = await fetch(user_id)
-                    except Exception:
-                        verified = None
-                live_member = verified if verified is not None else member
-                if role_obj in (getattr(live_member, "roles", None) or ()):
-                    # Is role still entitled via other non-prestige entitlement? role_removal_blocked checks other systems
-                    kept = await role_removal_blocked(guild_id, user_id, int(role_id), retiring="prestige:6", bot=bot, member=live_member)
-                    if not kept:
-                        should_remove_role = True
-                    else:
-                        should_remove_role = False
-                # else not present — still delete DB but no Discord call
+            if role_obj is not None and role_obj in live_member.roles:
+                kept = await role_removal_blocked(guild_id, user_id, int(role_id),
+                                                  retiring="prestige:6", bot=bot, member=live_member)
+                should_remove_role = not kept
             # Now perform DB deletions in same transaction
             await db.execute("BEGIN IMMEDIATE")
             try:
-                if has_vi_activation:
+                if is_booster(guild.get_member(user_id)):
+                    await db.rollback()
+                    return {"removed": False, "error": "Boost state changed", "preserved": True}
+                # The entitlement lookup can itself expire the old activation.
+                # A replacement, on the other hand, belongs to a new session.
+                current = await (await db.execute(
+                    "SELECT activated_at FROM prestige_vi_activations WHERE guild_id=? AND user_id=?",
+                    (guild_id, user_id))).fetchone()
+                if current is not None and current != row:
+                    await db.rollback()
+                    return {"removed": False, "error": "Activation changed", "preserved": True}
+                if current:
                     await db.execute("DELETE FROM prestige_vi_activations WHERE guild_id=? AND user_id=?", (guild_id, user_id))
                 for rid in vi_ids:
                     await db.execute("DELETE FROM inventory_items WHERE id=? AND guild_id=? AND user_id=?", (rid, guild_id, user_id))
@@ -1346,16 +1351,9 @@ async def handle_vi_full_unboost(bot, guild, member) -> dict:
         # Outside DB tx, attempt role removal if needed
         if should_remove_role and role_obj is not None:
             try:
-                # Re-resolve live member for removal actor
-                fetch = getattr(guild, "fetch_member", None)
-                verified2 = None
-                if callable(fetch):
-                    try:
-                        verified2 = await fetch(user_id)
-                    except Exception:
-                        verified2 = None
-                actor = verified2 if verified2 is not None and callable(getattr(verified2, "remove_roles", None)) else member
-                # Hierarchy check already implied? check again
+                actor = await _fetch_member_from_guild(guild, guild_id, user_id)
+                if booster_evidence(actor)[0] is not False or is_booster(guild.get_member(user_id)):
+                    return {"removed": True, "role_error": "Unboost no longer confirmed"}
                 can_rem, warn = check_bot_role_position(guild, role_obj)
                 if can_rem:
                     await actor.remove_roles(role_obj, reason="Prestige VI expired — boost ended")
@@ -1434,10 +1432,10 @@ async def sync_prestige_roles(bot, guild, member, effective_tier=None) -> dict:
             except Exception as exc:
                 print(f"[PRESTIGE] VI cleanup: transient fetch failed, preserving VI inventory for {member.id}: {exc}")
                 return {"success": True, "error": None, "desired_role_id": None, "preserved": True, "stale_roles": []}
-            if fresh is None:
+            if getattr(fresh, 'id', None) != member.id or not hasattr(fresh, 'premium_since'):
                 print(f"[PRESTIGE] VI cleanup: could not authoritatively resolve member {member.id}, preserving VI")
                 return {"success": True, "error": None, "desired_role_id": None, "preserved": True, "stale_roles": []}
-            if getattr(fresh, "premium_since", None) is not None:
+            if fresh.premium_since is not None or is_booster(guild.get_member(member.id)):
                 # Still boosting — not full unboost, preserve even though effective !=6
                 print(f"[PRESTIGE] VI cleanup: still boosting, preserving VI inventory for {member.id}")
                 return {"success": True, "error": None, "desired_role_id": None, "preserved": True, "stale_roles": []}
@@ -1460,7 +1458,13 @@ async def sync_prestige_roles(bot, guild, member, effective_tier=None) -> dict:
                         kept = await role_removal_blocked(guild.id, member.id, int(vi_role_id), retiring="prestige:6", bot=bot, member=member)
                         if not kept:
                             try:
-                                await member.remove_roles(role_obj, reason="Prestige VI expired")
+                                from utils.permissions import check_bot_role_position
+                                allowed, warning = check_bot_role_position(guild, role_obj)
+                                if not allowed:
+                                    raise RuntimeError(warning)
+                                live = guild.get_member(member.id) or member
+                                if getattr(live, "premium_since", None) is None:
+                                    await live.remove_roles(role_obj, reason="Prestige VI expired")
                             except Exception as _re:
                                 print(f"[PRESTIGE] Failed to remove stale VI role: {_re}")
             except Exception as _e2:

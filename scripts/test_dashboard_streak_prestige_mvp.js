@@ -152,10 +152,54 @@ function fillValid(page, over = {}) {
         const p = loadMvpPage({ mvp_role_id: '777', announce_channel_id: '888', winner_ranks: 2,
                                 rank_rewards: [1, 1], cycle_hours: 6, chat_word_weight: 1, voice_minute_weight: 2 });
         await settle();
-        fillValid(p);                       // pickers have no options yet (timer not fired)
+        fillValid(p);                       // pickers have no options yet
         await p.sandbox.saveMVPConfig({});
         assert.strictEqual(p.sent[0].payload.mvp_role_id, '777');
         assert.strictEqual(p.sent[0].payload.announce_channel_id, '888');
+    });
+
+    for (const optionsFirst of [false, true]) {
+        await test(`MVP saves the loaded IDs when ${optionsFirst ? 'config arrives' : 'options arrive'} late`, async () => {
+            const role = '777777777777777777', channel = '888888888888888888';
+            const p = loadMvpPage({ mvp_role_id: role, announce_channel_id: channel });
+            const rp = p.byId.get('mvp-role-picker'), cp = p.byId.get('mvp-channel-picker');
+            if (!optionsFirst) {
+                await settle();
+                p.timers.forEach(fn => fn());
+            }
+            // NeroSelect.initOne reads data-value only after fetching options.
+            for (const [el, value] of [[rp, role], [cp, channel]]) {
+                el.options = [{value: ''}, {value}];
+                el.value = el.dataset.value === value ? value : '';
+            }
+            await settle();
+            assert.strictEqual(rp.value, role);
+            assert.strictEqual(cp.value, channel);
+            await p.sandbox.saveMVPConfig({});
+            assert.strictEqual(p.sent[0].payload.mvp_role_id, role);
+            assert.strictEqual(p.sent[0].payload.announce_channel_id, channel);
+        });
+    }
+
+    await test('Boost keeps pending or unavailable IDs but accepts deliberate edits and clearing', async () => {
+        const { document, byId } = makeDom();
+        const form = byId.get('boost-form');
+        form.querySelector = selector => byId.get(selector.slice(6, -1));
+        const fields = ['boost1_role_id', 'boost2_role_id', 'boost2_channel_id'];
+        const stored = ['771', '772', '889'];
+        fields.forEach((field, i) => { byId.get(field).dataset.value = stored[i]; });
+        const sent = [];
+        const page = { document, $: el => ({val: () => el.value}),
+            ajaxSave: async (url, payload) => { sent.push(fields.map(k => payload[k])); return { success: true }; } };
+        page.window = page;
+        vm.runInNewContext(/<script>([\s\S]*?)<\/script>/.exec(read('dashboard/templates/config/boost.html'))[1], page);
+        await page.saveBoost({});
+        assert.deepStrictEqual(sent[0], stored);
+        byId.get(fields[0]).options = [{value: '771'}]; // admin cleared role 1
+        byId.get(fields[1]).options = [{value: '999'}]; // saved role missing from results
+        byId.get(fields[2]).value = '888';
+        await page.saveBoost({});
+        assert.deepStrictEqual(sent[1], ['', '772', '888']);
     });
 
     await test('clearing a populated picker still clears the role', async () => {

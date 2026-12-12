@@ -5,26 +5,12 @@ import aiosqlite
 from datetime import datetime, timezone
 from discord.ext import tasks
 from database import DB_PATH
-from utils.formatters import snapshot_user, now_iso
-from utils.timezone import get_cairo_daily_key
+from utils.mvp_engine import (
+    MAX_CYCLE_HOURS, MAX_WEIGHT, active_scores, get_config as get_mvp_config,
+    pending_activity, record_activity,
+)
 from utils.emoji import CHECK_EMOJI
 from utils.task_lifecycle import ensure_started, wait_until_client_ready
-
-
-async def get_mvp_config(guild_id: int) -> dict:
-    async with aiosqlite.connect(DB_PATH) as db:
-        cursor = await db.execute(
-            "SELECT * FROM mvp_config WHERE guild_id = ?", (guild_id,))
-        row = await cursor.fetchone()
-        if row:
-            cols = [d[0] for d in cursor.description]
-            return dict(zip(cols, row))
-    return {
-        "enabled": 1, "cycle_hours": 6,
-        "mvp_role_id": None, "announce_channel_id": None,
-        "chat_word_weight": 1.0, "voice_minute_weight": 2.0,
-        "winner_ranks": 1, "rank_rewards": "[]", "min_activity_words": 0,
-    }
 
 
 class MVP(commands.Cog):
@@ -46,72 +32,37 @@ class MVP(commands.Cog):
                                    word_count: int):
         if message.author.bot or not message.guild:
             return
-        config = await get_mvp_config(message.guild.id)
-        if not config.get("enabled", 1):
-            return
-
-        weight = float(config.get("chat_word_weight", 1.0))
-        score  = word_count * weight
-        today  = get_cairo_daily_key()
-
-        async with aiosqlite.connect(DB_PATH) as db:
-            await db.execute("""
-                INSERT INTO mvp_scores
-                    (guild_id, user_id, date, message_score, total_score)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(guild_id, user_id, date) DO UPDATE SET
-                    message_score = message_score + ?,
-                    total_score   = total_score + ?
-            """, (message.guild.id, message.author.id, today,
-                  score, score, score, score))
-            await db.commit()
-        # Per-cycle score (the daily table above is left exactly as it was).
-        from utils.mvp_engine import record_activity
-        await record_activity(
-            message.guild.id, message.author.id, message_score=score,
-            cycle_hours=int(config.get("cycle_hours") or 6))
+        at = getattr(message, "created_at", None) or datetime.now(timezone.utc)
+        async with pending_activity(message.guild.id, at):
+            config = await get_mvp_config(message.guild.id)
+            if not config["enabled"]:
+                return
+            await record_activity(
+                message.guild.id, message.author.id, now=at,
+                message_score=word_count * config["chat_word_weight"],
+                cycle_hours=config["cycle_hours"])
 
     # ─── SCORE VOICE (Phase 3 / E1: now driven by the Activity
     # Engine's activity_voice_tick event instead of MVP's own
     # join/leave session timer.
     #
-    # Worth flagging: this also fixes a real gap MVP had on its own —
-    # the old on_voice_state_update/_credit_voice_score session timer
-    # had NO anti-farming guards at all (unlike leveling's poll loop),
-    # so a member could sit alone, deafened, or in the AFK channel
-    # and still rack up MVP voice score. The engine's tick already
-    # excludes all of that before MVP ever sees the tick, so this is
-    # a side-effect security/fairness improvement, not just a
-    # refactor. The old voice_sessions-based join/leave bookkeeping
-    # is gone entirely — a tick-based model doesn't need it. ────────
+    # Eligibility, including the guild's voice farming guard, belongs to
+    # the Activity Engine. Each dispatched tick counts once. ───────────
     @commands.Cog.listener()
     async def on_activity_voice_tick(self, guild: discord.Guild,
                                       member: discord.Member,
                                       flags: dict):
         try:
-            config = await get_mvp_config(guild.id)
-            if not config.get("enabled", 1):
-                return
-
-            weight = float(config.get("voice_minute_weight", 2.0))
-            score  = 1 * weight  # one tick == one minute
-            today  = get_cairo_daily_key()
-
-            async with aiosqlite.connect(DB_PATH) as db:
-                await db.execute("""
-                    INSERT INTO mvp_scores
-                        (guild_id, user_id, date,
-                         voice_minutes, total_score)
-                    VALUES (?, ?, ?, 1, ?)
-                    ON CONFLICT(guild_id, user_id, date) DO UPDATE SET
-                        voice_minutes = voice_minutes + 1,
-                        total_score   = total_score   + ?
-                """, (guild.id, member.id, today, score, score))
-                await db.commit()
-            from utils.mvp_engine import record_activity
-            await record_activity(
-                guild.id, member.id, voice_minutes=1, voice_score=score,
-                cycle_hours=int(config.get("cycle_hours") or 6))
+            from cogs.activity_engine import voice_tick_at
+            at = voice_tick_at.get() or datetime.now(timezone.utc)
+            async with pending_activity(guild.id, at):
+                config = await get_mvp_config(guild.id)
+                if not config["enabled"]:
+                    return
+                await record_activity(
+                    guild.id, member.id, now=at, voice_minutes=1,
+                    voice_score=config["voice_minute_weight"],
+                    cycle_hours=config["cycle_hours"])
         except Exception as e:
             print(f"[MVP] voice tick error for member {member.id} "
                   f"in guild {guild.id}: {e}")
@@ -119,18 +70,25 @@ class MVP(commands.Cog):
     # ─── MVP CYCLE TASK ──────────────────────────────────
     @tasks.loop(minutes=5)
     async def mvp_cycle_task(self):
-        """Settles each guild's cycle once its configured duration has elapsed.
-
-        Idempotent: utils.mvp_engine.settle_cycle commits payout + history +
-        the move to the next cycle in one transaction, so a repeated or
-        overlapping pass cannot pay twice, and downtime is not replayed.
-        """
+        """Bounded catch-up for populated periods; never replay downtime."""
         from utils.mvp_engine import settle_cycle
+        from utils.mvp_roles import reconcile_mvp_role
         for guild in self.bot.guilds:
+            settled = None
             try:
-                await settle_cycle(self.bot, guild)
+                for _ in range(8):
+                    settled = await settle_cycle(self.bot, guild)
+                    if not settled or not settled["overdue"]:
+                        break
             except Exception as e:
                 print(f"[MVP CYCLE] Error for guild {guild.id}: {e}")
+            # A commit already attempted this. Otherwise retry the latest
+            # confirmed award, even after restart or a failed new settlement.
+            if not settled:
+                try:
+                    await reconcile_mvp_role(guild)
+                except Exception as e:
+                    print(f"[MVP] guild={guild.id} role reconciliation unresolved: {e}")
 
     @mvp_cycle_task.before_loop
     async def before_mvp_task(self):
@@ -141,27 +99,20 @@ class MVP(commands.Cog):
 
     # ─── SLASH COMMANDS ──────────────────────────────────
     @app_commands.command(name="mvp_scores",
-                          description="View today's MVP scores")
+                          description="View MVP scores for the active cycle")
     async def mvp_scores(self, interaction: discord.Interaction):
-        today = get_cairo_daily_key()
         async with aiosqlite.connect(DB_PATH) as db:
-            cursor = await db.execute("""
-                SELECT user_id, message_score, voice_minutes, total_score
-                FROM mvp_scores
-                WHERE guild_id = ? AND date = ?
-                ORDER BY total_score DESC LIMIT 10
-            """, (interaction.guild.id, today))
-            rows = await cursor.fetchall()
+            rows = await active_scores(db, interaction.guild.id, limit=10)
 
         if not rows:
             await interaction.response.send_message(
-                "No scores today yet.", ephemeral=True)
+                "No scores in the active MVP cycle yet.", ephemeral=True)
             return
 
-        embed = discord.Embed(title="🏆 Today's MVP Scores",
+        embed = discord.Embed(title="🏆 MVP Scores · Active Cycle",
                               color=0xFFD700)
         medals = ["🥇", "🥈", "🥉"]
-        for i, (uid, msg, voice, total) in enumerate(rows, 1):
+        for uid, msg, voice, total, i in rows:
             medal  = medals[i-1] if i <= 3 else f"#{i}"
             member = interaction.guild.get_member(uid)
             name   = member.display_name if member else f"User {uid}"
@@ -182,6 +133,17 @@ class MVP(commands.Cog):
                         cycle_hours: int = 6,
                         chat_weight: float = 1.0,
                         voice_weight: float = 2.0):
+        if mvp_role:
+            from utils.permissions import check_bot_role_position
+            valid, warning = check_bot_role_position(interaction.guild, mvp_role)
+            if not valid:
+                return await interaction.response.send_message(warning, ephemeral=True)
+        if not 1 <= cycle_hours <= MAX_CYCLE_HOURS:
+            return await interaction.response.send_message(
+                f"Cycle length must be between 1 and {MAX_CYCLE_HOURS} hours.", ephemeral=True)
+        if not (0 <= chat_weight <= MAX_WEIGHT and 0 <= voice_weight <= MAX_WEIGHT):
+            return await interaction.response.send_message(
+                f"Weights must be between 0 and {MAX_WEIGHT:,}.", ephemeral=True)
         async with aiosqlite.connect(DB_PATH) as db:
             await db.execute("""
                 INSERT INTO mvp_config
@@ -222,8 +184,16 @@ class MVP(commands.Cog):
     async def mvp_force(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True)
         from utils.mvp_engine import settle_cycle
-        settled = await settle_cycle(self.bot, interaction.guild, force=True)
-        if not settled or not settled["winners"]:
+        try:
+            settled = await settle_cycle(self.bot, interaction.guild, force=True)
+        except Exception as exc:
+            print(f"[MVP] force failed guild={interaction.guild.id}: {type(exc).__name__}: {exc}")
+            await interaction.followup.send("Could not confirm settlement. Check MVP history and the bot log.")
+            return
+        if not settled:
+            await interaction.followup.send("No cycle was closed. Check MVP settings or retry.")
+            return
+        if not settled["winners"]:
             await interaction.followup.send("No eligible winners this cycle.")
             return
         names = ", ".join(f"{w['rank']}- <@{w['user_id']}>" for w in settled["winners"])

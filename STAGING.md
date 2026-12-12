@@ -6,19 +6,38 @@ member data.
 
 ## How it works
 
-`database.py` resolves `DB_PATH` from environment variables, checked
-in this order:
+`utils/db_config.py` resolves the file used by the bot and dashboard:
 
-1. `DATABASE_PATH` (if set) — explicit override, always wins.
-2. `NERO_ENVIRONMENT=staging` + `STAGING_DATABASE_PATH` (if set) —
-   staging points at that exact path.
-3. `NERO_ENVIRONMENT=staging`, no `STAGING_DATABASE_PATH` set — falls
-   back to `/app/data/nero_staging.db`.
-4. Default (`NERO_ENVIRONMENT` unset, or `production`) —
-   `/app/data/nero.db`, same as before this feature existed.
+- `NERO_ENVIRONMENT=staging` selects `STAGING_DATABASE_PATH` or
+  `/app/data/nero_staging.db`. In this mode `DATABASE_PATH` identifies
+  the production file **for the separation check**, not a staging override.
+- Otherwise `DATABASE_PATH` selects the database, default `/app/data/nero.db`.
 
-If you never set `NERO_ENVIRONMENT`, nothing changes — the current
-deploy behaves exactly as it did before this.
+## One gateway per SQLite file
+
+Run **one** `bash start.sh` (Docker default) on a local Linux volume. That
+starts one supervised bot and one threaded dashboard. For separate launches
+use one `python3 main.py` and one `python3 dashboard/app.py`. The dashboard
+can read scores and write settings while the bot owns the file; it does
+not ingest gateway activity or settle cycles.
+
+- Both bot launch paths require a nonblocking Linux `flock` on the actual
+  SQLite file, separate from SQLite's POSIX transaction locks. The supervisor
+  keeps the reservation from the first authorization barrier through bot
+  restarts and final cleanup. The dashboard does not inherit it.
+- A second owner exits nonzero **before** resetting authorization, running
+  migrations or connecting to Discord. On `FATAL: another bot or supervisor`
+  check for an existing service, including one restarting its bot. Stop it
+  and wait for shutdown before starting the replacement. The kernel releases
+  the reservation when its last owner exits, including after a crash. There
+  is no stale lock file to delete.
+- Stop older, unguarded builds **before** upgrading. Use a stable regular
+  file on a filesystem supporting local Linux `flock` and SQLite WAL. Do not
+  swap, rename, unlink or restore the database under a running service.
+  Use one path for the database and its WAL. No SQLite URIs, memory DBs,
+  network shares, rolling overlap, multi-host replicas, multiple gateway
+  event loops or independent scoring workers. The lock is advisory: direct
+  SQLite writes or custom entry points bypassing startup aren't supported.
 
 ## Running in staging mode
 
@@ -54,7 +73,7 @@ The dashboard also shows it visually:
 
 ## Safety guard
 
-If `NERO_ENVIRONMENT=staging` ever resolves to the production path
+If `NERO_ENVIRONMENT=staging` selects the same absolute pathname as production
 (e.g. `STAGING_DATABASE_PATH` set to the prod file by mistake), both
 processes refuse to start with a `FATAL` error instead of silently
 reading/writing real data:
@@ -65,6 +84,8 @@ FATAL: NERO_ENVIRONMENT=staging but DB_PATH resolves to the
 ```
 
 If you see that, check `STAGING_DATABASE_PATH` and `DATABASE_PATH`.
+This comparison is by absolute path, not inode: never alias the files with
+links or bind mounts. A bot lock is not production/staging separation.
 
 ## Getting realistic test data into staging
 

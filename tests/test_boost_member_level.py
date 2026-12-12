@@ -106,6 +106,9 @@ class _GuildDouble:
     def get_member(self, mid):
         return self.members.get(mid)
 
+    async def fetch_member(self, mid):
+        return self.get_member(mid)
+
     def get_channel(self, cid):
         return None
 
@@ -120,6 +123,14 @@ async def _lifecycle_checks():
 
     cog = Boost.__new__(Boost)          # no client needed for these helpers
     boost1, boost2 = _Role(900000000000000001), _Role(900000000000000002)
+
+    async def configure(rid):
+        import aiosqlite
+        async with aiosqlite.connect(database.DB_PATH) as db:
+            await db.execute("INSERT OR REPLACE INTO boost_config(guild_id,boost1_role_id,boost2_role_id) "
+                             "VALUES(?,?,?)", (GUILD, rid, boost2.id))
+            await db.commit()
+    await configure(boost1.id)
 
     # 1. new boost assigns boost1 exactly once
     m = _MemberDouble(USER)
@@ -157,14 +168,16 @@ async def _lifecycle_checks():
     high = _Role(900000000000000003, position=500)
     m4 = _MemberDouble(USER + 3)
     g4 = _GuildDouble([high], me_position=100, member=m4)
-    await cog._give_role(g4, m4, high.id)
+    await configure(high.id)
+    await cog._handle_new_boost(g4, m4, high.id, boost2.id, None, {})
     check("a role above the bot's top role is refused, not silently skipped",
           not m4.added, f"added={m4.added}")
 
     # 7. a missing role is a no-op, never a crash
     m5 = _MemberDouble(USER + 4)
     g5 = _GuildDouble([], member=m5)
-    await cog._give_role(g5, m5, 999999)
+    await configure(999999)
+    await cog._handle_new_boost(g5, m5, 999999, boost2.id, None, {})
     await cog._retire_booster_role(g5, m5, None, "role", log_failure=True)
     check("absent roles are handled without raising", not m5.added and not m5.removed)
 
@@ -172,8 +185,9 @@ async def _lifecycle_checks():
     m6 = _MemberDouble(USER + 5)
     m6.fail_add = RuntimeError("Missing Permissions")
     g6 = _GuildDouble([boost1], member=m6)
+    await configure(boost1.id)
     try:
-        await cog._give_role(g6, m6, boost1.id)
+        await cog._handle_new_boost(g6, m6, boost1.id, boost2.id, None, {})
         raised = False
     except Exception:
         raised = True

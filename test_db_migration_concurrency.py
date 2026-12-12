@@ -38,6 +38,79 @@ class InitMigrationRaceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(column, {r[1] for r in rows(f'PRAGMA table_info({table})')})
         self.assertEqual(rows('PRAGMA integrity_check'), [('ok',)])
 
+    async def test_mvp_checkpoint_duplicate_column_race(self):
+        await self._race_column('mvp_cycle_state', 'last_settled_end', 'TEXT')
+
+    async def test_mvp_boost_additions_preserve_existing_data_and_constraints(self):
+        self.assertEqual(rows('PRAGMA journal_mode'), [('wal',)])
+        self.assertEqual(rows('PRAGMA table_info(mvp_cycle_state)')[-1][1:5],
+                         ('last_settled_end', 'TEXT', 0, None))
+        # Recreate the pre-change schema in phase1_support's scratch DB.
+        execute('ALTER TABLE mvp_cycle_state DROP COLUMN last_settled_end')
+        execute('DROP TABLE member_boost_role_state')
+        execute("INSERT INTO mvp_cycle_state VALUES (1,'2026-11-14T04:00:00+00:00',6)")
+        execute("INSERT INTO mvp_cycle_scores(guild_id,cycle_start,user_id,total_score) "
+                "VALUES (1,'2026-11-14T04:00:00+00:00',2,42.5)")
+        execute("INSERT INTO mvp_payouts(guild_id,cycle_end,rank,user_id) VALUES (1,'earlier',1,2)")
+        execute("INSERT INTO member_boost_events VALUES(1,2,3,1,'start','time')")
+        execute("INSERT INTO economy(guild_id,user_id,balance) VALUES(1,2,333)")
+        execute('CREATE INDEX sentinel_mvp ON mvp_cycle_state(cycle_start)')
+        schema = rows("SELECT name,sql FROM sqlite_master WHERE name!='mvp_cycle_state'")
+        old = {name: rows('SELECT * FROM ' + name) for name in (
+            'economy', 'mvp_cycle_scores', 'mvp_payouts', 'member_boost_events')}
+        await database.init_db()
+        self.assertEqual(rows('SELECT * FROM mvp_cycle_state'),
+                         [(1, '2026-11-14T04:00:00+00:00', 6, None)])
+        execute("INSERT INTO member_boost_role_state VALUES(1,2,3,'start','suppressed','time')")
+        await database.init_db()
+        self.assertEqual(rows('SELECT status FROM member_boost_role_state'), [('suppressed',)])
+        self.assertEqual(rows("SELECT name,sql FROM sqlite_master WHERE name!='mvp_cycle_state' "
+                              "AND tbl_name!='member_boost_role_state'"), schema)
+        for name, values in old.items():
+            self.assertEqual(rows('SELECT * FROM ' + name), values)
+        for sql in ("INSERT INTO member_boost_role_state VALUES (1,2,3,'start','pending','time')",
+                    "INSERT INTO member_boost_role_state VALUES (1,2,3,'later','bad','time')",
+                    "INSERT INTO mvp_payouts(guild_id,cycle_end,rank,user_id) VALUES (1,'earlier',1,2)",
+                    "INSERT INTO member_boost_events VALUES(1,2,3,1,'start','time')"):
+            with self.assertRaises(sqlite3.IntegrityError):
+                execute(sql)
+        execute("INSERT INTO member_boost_role_state VALUES (1,2,3,'later','pending','time')")
+        self.assertEqual(rows('PRAGMA journal_mode'), [('wal',)])
+        self.assertEqual(rows('PRAGMA integrity_check'), [('ok',)])
+        self.assertEqual(rows('PRAGMA foreign_key_check'), [])
+
+    async def test_incompatible_partial_delivery_table_is_not_silently_accepted_or_rebuilt(self):
+        execute('DROP TABLE member_boost_role_state')
+        execute('CREATE TABLE member_boost_role_state(guild_id INTEGER PRIMARY KEY)')
+        execute('INSERT INTO member_boost_role_state VALUES (123)')
+        with self.assertRaisesRegex(sqlite3.OperationalError, 'incompatible member_boost_role_state'):
+            await database.init_db()
+        self.assertEqual(rows('SELECT * FROM member_boost_role_state'), [(123,)])
+
+    async def test_nonnullable_checkpoint_is_not_evidence_of_a_settlement(self):
+        execute('ALTER TABLE mvp_cycle_state DROP COLUMN last_settled_end')
+        execute('ALTER TABLE mvp_cycle_state ADD COLUMN last_settled_end INTEGER NOT NULL DEFAULT 0')
+        with self.assertRaisesRegex(sqlite3.OperationalError, 'incompatible mvp_cycle_state'):
+            await database.init_db()
+
+    async def test_delivery_table_requires_unique_four_column_session_key(self):
+        execute('DROP TABLE member_boost_role_state')
+        execute('''CREATE TABLE member_boost_role_state (
+            guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL, role_id INTEGER NOT NULL,
+            session_premium_since TEXT NOT NULL, status TEXT NOT NULL, updated_at TEXT NOT NULL,
+            extra INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (guild_id, user_id, role_id, session_premium_since, extra))''')
+        execute("INSERT INTO member_boost_role_state VALUES(1,2,3,'session','suppressed','now',0)")
+        with self.assertRaisesRegex(sqlite3.OperationalError, 'incompatible member_boost_role_state'):
+            await database.init_db()
+        self.assertEqual(rows('SELECT status FROM member_boost_role_state'), [('suppressed',)])
+
+    async def test_parallel_claim_table_source_add_during_init(self):
+        await self._race_column('level_reward_claims', 'source', "TEXT NOT NULL DEFAULT ''")
+
+    async def test_parallel_claim_table_operation_id_add_during_init(self):
+        await self._race_column('level_reward_claims', 'operation_id', 'TEXT')
+
     async def test_boost_origin_duplicate_column_race(self):
         await self._race_column('leveling_active_boosts', 'origin_op_id', 'TEXT')
 
