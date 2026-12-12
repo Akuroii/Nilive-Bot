@@ -348,6 +348,30 @@ async def _execute_trade_locked(guild_id: int, user_a: int, offer_a: dict,
     return {"success": True, "trade_id": trade_id}
 
 
+async def count_recent_trades(guild_id: int, user_id: int, days: int = 7) -> int:
+    """Rolling-window count of completed trades involving ``user_id`` in
+    ``guild_id`` within the last ``days`` days, used by cogs/trade.py's
+    weekly trade-frequency limit.
+
+    This is a rolling window read straight off trade_history.created_at,
+    not a separate per-user counter with its own reset timestamp: no new
+    table or schema change needed, and the limit frees up one slot at a
+    time as each of a user's trades ages past the window, rather than all
+    four resetting together on a fixed calendar boundary.
+    """
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute(
+            """
+            SELECT COUNT(*) FROM trade_history
+            WHERE guild_id = ? AND (user_a = ? OR user_b = ?)
+              AND created_at >= datetime('now', ?)
+            """,
+            (guild_id, user_id, user_id, f"-{int(days)} days"),
+        )
+        row = await cursor.fetchone()
+    return row[0] if row else 0
+
+
 async def get_trade_history(guild_id: int, user_id: int = None, limit: int = 50) -> list[dict]:
     query = """
         SELECT id, user_a, user_b, offer_a, offer_b, created_at
