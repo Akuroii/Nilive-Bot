@@ -1,12 +1,13 @@
 import asyncio
 import copy
+from datetime import datetime, timedelta, timezone
 import discord
 from discord.ext import commands
 from discord import app_commands
 from database import DB_PATH
 from utils.trade_engine import (
     ensure_trade_table, execute_trade, _empty_offer, TradeError,
-    MAX_ITEM_LINES_PER_SIDE,
+    MAX_ITEM_LINES_PER_SIDE, count_recent_trades,
 )
 from utils.inventory import has_item, get_inventory
 from utils.economy_safe import get_balance
@@ -16,6 +17,25 @@ from utils.currency import (
 from utils.emoji import CHECK_EMOJI, as_partial_emoji as _as_button_emoji
 
 TRADE_TIMEOUT_SECONDS = 600  # 10 minutes
+
+# Security gate on /trade: new members can't trade right away, and no one
+# can trade an unlimited number of times per week. Both are checked for
+# BOTH participants (initiator and target) before a trade session opens.
+MIN_SERVER_MEMBERSHIP_DAYS = 7
+WEEKLY_TRADE_LIMIT = 4
+WEEKLY_TRADE_WINDOW_DAYS = 7
+
+
+def _meets_membership_age(member: discord.Member) -> bool:
+    """True once ``member`` has been in the server at least
+    MIN_SERVER_MEMBERSHIP_DAYS. Fails closed (returns False) if Discord
+    didn't give us a joined_at — a slash command's target Member should
+    always have one, but a missing value is treated as "not eligible yet"
+    rather than silently allowed."""
+    joined_at = getattr(member, "joined_at", None)
+    if joined_at is None:
+        return False
+    return (datetime.now(timezone.utc) - joined_at) >= timedelta(days=MIN_SERVER_MEMBERSHIP_DAYS)
 
 # guild-scoped active-session guard — one open trade per pair of users
 # at a time, mirroring how cogs/reactionroles.py/etc keep transient UI
@@ -596,7 +616,27 @@ class Trade(commands.Cog):
             await interaction.response.send_message("You cannot trade with a bot.", ephemeral=True)
             return
 
+        for participant in (interaction.user, member):
+            if not _meets_membership_age(participant):
+                await interaction.response.send_message(
+                    f"{participant.mention} needs to be a member of this server for at least "
+                    f"{MIN_SERVER_MEMBERSHIP_DAYS} days before trading.",
+                    ephemeral=True)
+                return
+
         guild_id = interaction.guild.id
+
+        for participant in (interaction.user, member):
+            trades_this_week = await count_recent_trades(
+                guild_id, participant.id, days=WEEKLY_TRADE_WINDOW_DAYS)
+            if trades_this_week >= WEEKLY_TRADE_LIMIT:
+                await interaction.response.send_message(
+                    f"{participant.mention} has reached the weekly trade limit "
+                    f"({WEEKLY_TRADE_LIMIT} trades per {WEEKLY_TRADE_WINDOW_DAYS} days). "
+                    "The limit frees up as their oldest trade from this week ages out.",
+                    ephemeral=True)
+                return
+
         key = (guild_id, frozenset({interaction.user.id, member.id}))
         if key in _active_trades:
             await interaction.response.send_message(

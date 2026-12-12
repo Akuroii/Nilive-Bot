@@ -1,8 +1,8 @@
-# File manifest — /convert and /trade public-access fix
-# Base commit: 0e3e9db52476636c5caf1963df13476c91d7f931 (origin/main)
-# Tested commit: 3981fe6 on local unpushed branch fix/public-convert-trade
+# File manifest — /trade security gate (membership age + weekly limit)
+# Base commit: 8019bb352e2f2d1f0a89e2f24b5e5fd0cf2fbfb3 (origin/main)
+# Tested commit: 7b453e3 on local unpushed branch feat/trade-security-gate
 
-README-APPLY.md  (7050 bytes)
-main.py  (25479 bytes)
-tests/test_public_convert_trade.py  (6242 bytes)
-tests/test_slash_command_default_permissions.py  (27057 bytes)
+README-APPLY.md  (7458 bytes)
+cogs/trade.py  (33460 bytes)
+tests/test_trade_security_gate.py  (9620 bytes)
+utils/trade_engine.py  (19756 bytes)
