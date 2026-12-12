@@ -125,6 +125,8 @@ class NeroCommandTree(discord.app_commands.CommandTree):
         "wallet",
         "missions",
         "richest",
+        "convert",
+        "trade",
     })
 
     def __init__(self, client):
