@@ -1,170 +1,127 @@
-# README-APPLY — Command Visibility + Only Server Owner (ported to latest main)
+# README-APPLY — Make /convert and /trade public by default
 
-## Base commit
+## Commits
 
-- **Base:** `d8f94bb38ae00db40313837cd8892f3177a8d9e7` — "Add files via upload (#174)"
-  — this is `origin/main` on `Akuroii/Nilive-Bot` at the time this package was
-  built (fresh clone, working tree clean, no unpushed local commits found).
-- The two feature commits were applied on top of that base in an isolated
-  local branch (`feat/unified-command-visibility-ported`), never pushed, never
-  merged:
-  - `0f63840` — dashboard(commands): one unified Command Visibility surface
-  - `18e638a` — feat(commands): Only Server Owner audience tier (execution
-    gate + config authority)
+- **Base:** `0e3e9db52476636c5caf1963df13476c91d7f931` (`origin/main`,
+  "Add files via upload (#175)") — confirmed identical to current
+  `origin/main` at packaging time; PR #178 is not merged into `main` and is
+  not part of this base or this diff.
+- **Tested commit:** `3981fe6` on local, unpushed branch
+  `fix/public-convert-trade` (one commit on top of the base above).
 
-These are the same two commits that originally made up
-`feat/unified-command-visibility` (old tip `cd1515a1`, old base `6adf1cc7`,
-merge commit for PR #163). The old base (`6adf1cc7`) is an ancestor of the
-current main, so this was a straight port, not a reconciliation of diverged
-history.
+## Root cause
 
-## What changed on main since the old implementation, and how it was handled
-
-Between the old base and the current base, only one file in the feature's
-footprint changed on main: `dashboard/app.py`, via the Shop/Shop-Designer
-work (`fa3146a`, with an intermediate revert/reapply `0e3362c`/`1c0e68e`
-touching the same function). That change is in the unrelated `shop()` route
-(adding an `option_of_id` column to the items query and a parent/child
-picker) — a completely different function from the ones this feature edits
-(`commands_dashboard()`, `_is_actual_guild_owner()`,
-`api_command_owner_only_save()`, `api_command_settings_save()`). A cherry-pick
-of both commits onto current main applied cleanly with only line-number
-context shifts; the resulting diff content is byte-identical to the original
-feature diff. No manual conflict resolution in `app.py` was required.
-
-The other seven files in the feature's footprint (`database.py`,
-`utils/command_gating.py`, the two JS files, the CSS file, and the template)
-had **zero** commits touching them on main between the old base and the
-current base, so they ported verbatim.
+`main.py`'s `NeroCommandTree.PUBLIC_SLASH_COMMANDS` omitted `convert` and
+`trade`. `NeroCommandTree.add_command()` therefore assigned
+`discord.Permissions()` (value `0`) to both at registration — Discord's
+admin-only default — and `utils/command_gating.py`'s
+`resolve_command_default_access()` independently agreed with `admin_only`
+via the same allowlist. Neither command has an
+`@app_commands.checks.has_permissions` decorator. Both were already
+classified `CATEGORY_E_DELEGABLE` in
+`dashboard/utils/discord_command_permissions.py` (the same tier as `give`,
+`wallet`, `streak`, etc.) — this was drift between that intended
+classification and the actual registration allowlist, not a disagreement
+about whether these commands should be public.
 
 ## Files included and why they changed
 
-| File | Why |
+| File | Change |
 |---|---|
-| `dashboard/app.py` | `commands_dashboard()` now computes and passes `is_actual_guild_owner`; new `_is_actual_guild_owner()` helper (reads `bot_guilds.owner_id`, fails closed); new `POST /api/commands/owner-only/<command>` endpoint, gated to the real guild owner only, that writes `command_toggles.owner_only` in a single-column upsert. |
-| `database.py` | Ensures the `command_toggles.owner_only` column/schema path used by the above exists (no new table, no destructive migration — see "Schema" below). |
-| `utils/command_gating.py` | `evaluate_toggle_row()` gains the "Only Server Owner" execution branch: real guild owner → allow; explicit `DEV_ID` → allow; `OWNER_ID` alone → deny; all other Discord Administrators → deny; DM invocation → deny (no guild owner to resolve). Channel restrictions, cooldowns, bot-permission and target-hierarchy checks are untouched and still apply. |
-| `dashboard/templates/manage/commands.html` | Replaces the old Command Groups box + per-command Visibility section + per-category "Restrict" role field with one Command Visibility surface: category selector, search, flat command list, one audience selector per row (Everyone / Administrators only / Specific roles / Only Server Owner), role picker revealed only for "Specific roles," multi-select + bulk apply. Blocked Roles and Allowed/Blocked Channels remain as a separate, collapsed-by-default "Advanced restrictions" block with an active-state indicator. No role-first grid, no "Viewing as," no duplicate Group-first panel. |
-| `dashboard/static/js/command-groups.js` | Client logic for the above: multi-select state, shared editor, role-picker fetch/reuse, optimistic UI with revision ordering, and partial-failure handling on bulk apply. |
-| `dashboard/static/css/command-manager.css` | Styling for the new single-surface layout and the collapsed Advanced-restrictions indicator. |
-| `tests/test_command_groups_ui.js` | Updated/extended UI-level test for the above (multi-selection, shared editor, role-request reuse, revision ordering, guild race, partial-failure UI). |
-| `tests/test_only_server_owner.py` (new) | New test file: unit tests for the `evaluate_toggle_row()` execution gate (guild owner, DEV_ID, OWNER_ID-alone, other admins, DM, channel/cooldown/hierarchy interaction) plus Flask-test-client tests for the configuration-authority gate on `/api/commands/owner-only/<command>`. |
+| `main.py` | Adds `"convert"` and `"trade"` to `NeroCommandTree.PUBLIC_SLASH_COMMANDS` — 2 lines, nothing else touched. |
+| `tests/test_slash_command_default_permissions.py` | `EXPECTED_PUBLIC_SLASH_COMMANDS` grows from 9 to 11 (adds `convert`, `trade`); `EXPECTED_RESTRICTED_SLASH_COUNT` becomes 85 (was 87); `EXPECTED_SLASH_COUNT` (96) and `EXPECTED_TOTAL_APP_COMMANDS` (97) are unchanged. The existing generic per-command loop in `test_public_commands_unrestricted_and_unchanged` already asserts `default_permissions_is_none` and `payload_default_member_permissions is None` for every name in that set, so it now covers both commands automatically. |
+| `tests/test_public_convert_trade.py` (new) | Focused coverage for what the file above doesn't check: `resolve_command_default_access()` resolves both commands to `"public"`; an ordinary non-administrator member with no stored `command_toggles`/`command_access_policies` row is allowed to run either; an independent advanced restriction (a disabled-role blacklist) on the same row is still enforced — this fix does not bypass it. |
 
-No schema changes beyond the existing `command_toggles.owner_only` column
-this feature already relies on (per the task's "no schema changes unless
-genuinely unavoidable" — none were needed here; this reuses the column and
-general-purpose group/sync engine already shipped in PR #163).
+No schema change, no change to `utils/command_gating.py`'s evaluation logic,
+no change to `dashboard/utils/discord_command_permissions.py`'s
+classification matrix, and no change to any other command's allowlist
+membership.
 
-## Only Server Owner — identity matrix implemented
+## Test results (run fresh at packaging time)
 
-| Identity | Can execute |
-|---|---|
-| Actual Discord guild owner (`bot_guilds.owner_id` for that guild) | YES |
-| Explicitly configured `DEV_ID` | YES |
-| `OWNER_ID` alone (not independently the guild owner or in `DEV_ID`) | NO |
-| Other Discord Administrators | NO |
-| Other members | NO |
-| DM invocation | NO (no guild owner to resolve) |
+Environment: the same isolated venv (Python 3.12.3, `pip install -r
+requirements.txt pytest`) used throughout this work.
 
-Configuration authority (who may flip the Only-Server-Owner toggle itself):
-only the real guild owner, verified server-side on every request to
-`/api/commands/owner-only/<command>` — `DEV_ID` and `OWNER_ID` alone are
-rejected with `403 only_guild_owner_can_change_owner_only`, even though both
-pass the page-level `@require_page("commands")` check that lets them into the
-rest of the page.
+- `tests/test_public_convert_trade.py` — **9 passed**.
+- `tests/test_slash_command_default_permissions.py` — **16 passed**
+  (this is the subprocess-isolated, full-tree-registration harness; it is
+  the authoritative check for the 96-total / 11-public / 85-restricted
+  counts and for both commands serializing
+  `default_member_permissions = null`).
 
-**Not included in this package** (carried over unchanged from the prior
-session, flagged there as deliberately deferred, and out of scope for this
-port): the Discord-side `DEV_ID` user-permission overwrite for per-command
-decorators such as `@app_commands.checks.has_permissions` on
-kick/ban/timeout/warn/economy/etc. Those decorators still independently
-require the underlying Discord permission and are not touched by this
-package. If you want that implemented, say so explicitly — it needs its own
-narrowly-scoped exception per decorated command and an OAuth/permission
-reconciliation step, which this package intentionally does not add.
+Related regression suites (`test_command_groups.py`,
+`test_command_access_engine.py`, `test_command_access_manager_ui.py`,
+`test_owner_dev_tiers.py`, `test_only_server_owner.py`) were run against
+this same branch in the prior turn of this session and passed (170 passed,
+1 skipped, 32 subtests passed) — included here for the record, not re-run
+in this packaging pass since none of those three files changed again.
 
-## `owner_only = 1` rows on the current project
+## Verification performed before delivery
 
-This port was built and tested in an isolated clone with no access to your
-production database (no Railway connection was made, per your working
-boundaries). **I could not inspect current `owner_only = 1` row counts** —
-the earlier session's count should not be assumed current. After deploying,
-check with:
+1. **Diff scope:** `git diff 0e3e9db fix/public-convert-trade` touches
+   exactly these 3 files (`main.py` +2/-0, `tests/test_slash_command_default_permissions.py`
+   +4/-2, new `tests/test_public_convert_trade.py`) — nothing else, confirmed
+   by both `--stat` and a full content diff read before packaging.
+2. Tests re-run fresh on the branch (see above).
+3. **Byte-for-byte extraction check:** this ZIP's 3 files were extracted onto
+   a clean checkout of base commit `0e3e9db` and diffed against the tested
+   branch (`fix/public-convert-trade` at `3981fe6`) working tree — identical,
+   no differences.
+4. Manifest and `SHA256SUMS.txt` generated from the final staged files (see
+   below); checksums re-verified by recomputation after the ZIP was built.
+5. Confirmed `origin/main` is still at `0e3e9db` (PR #178 has not merged),
+   so this base is current and nothing from #178 is or could be in this
+   diff.
 
-```sql
-SELECT guild_id, command_name FROM command_toggles WHERE owner_only = 1;
-```
+## Important: what this patch does and does not guarantee
 
-This feature does not reset, rewrite, or touch existing rows on write — the
-save endpoint is a single-column upsert — so whatever is already set is
-preserved regardless.
+This patch changes the **default**. It does not read, write, or clear:
 
-## Tests actually run and their results
+- Any existing **explicit per-guild `command_access_policies` /
+  `command_toggles` row** for `convert` or `trade` — if a guild already has
+  one (e.g. an admin previously set it to "Administrators only" or a
+  specific role list as a workaround for this bug), that row is untouched
+  and continues to take precedence over the new public default, exactly as
+  it already did over the old admin-only default. `evaluate_toggle_row`'s
+  access-policy branch is unmodified.
+- Any **Discord-side, guild-specific command permission override** a server
+  owner/admin may have set directly in that guild's own Discord Integrations
+  settings, independent of this bot's registration. This bot cannot read or
+  clear those from here, and this patch does not attempt to.
 
-Environment: fresh venv, `pip install -r requirements.txt pytest`, Python
-3.12.3; Node 22.23.5 + `jsdom` for the JS UI test. All run against the
-**ported, integrated working tree** (current main + both feature commits),
-not the old branch.
+In short: after this patch, members with no special configuration will be
+able to use `/convert` and `/trade`. A guild that already has its own
+explicit restriction on either command — set in the bot's dashboard or
+directly in Discord — will keep that restriction until someone changes it
+there. Nothing here silently overwrites it.
 
-- `tests/test_only_server_owner.py` — **22 passed** (execution-gate unit
-  tests + Flask-test-client configuration-authority tests).
-- `tests/test_command_groups.py`, `test_command_access_engine.py`,
-  `test_command_access_manager_ui.py`, `test_owner_dev_tiers.py`,
-  `test_slash_command_default_permissions.py` (closely related regression
-  suites) — **164 passed, 1 skipped, 32 subtests passed**.
-- `tests/test_command_groups_ui.js` (Node + jsdom) — **PASS**: multi-selection,
-  shared editor, role-request reuse, revision ordering, guild race,
-  partial-failure UI.
-- Broader regression pass across the rest of `tests/` (excluding a few
-  non-pytest standalone scripts and JS harnesses that need external fixtures)
-  — **188 passed** on the ported branch. I re-ran the identical broad pass on
-  an unmodified clone of current `main` for comparison: it shows the same
-  pre-existing collection errors and the same order of cross-test
-  interference when the *entire* suite is run in one process (shared
-  temp-dir/socket state across files that aren't designed to run together) —
-  213 passed on unmodified main vs. 188 on the ported branch's broad run, but
-  **every file group run in isolation passes cleanly on both**, and the
-  isolated numbers above (22 + 164 + JS pass) are the ones I'd trust. This is
-  an existing characteristic of the test suite, not something this port
-  introduced — I did not weaken or remove any assertion to make anything
-  pass.
-- `tests/test_mvp_post_restart_settlement.py` is a standalone script (calls
-  `sys.exit()` at import time), not a pytest module; run directly it passes
-  5/5 on both the ported branch and unmodified main. Unrelated to this
-  feature.
+## Known limitations (unchanged from the prior report)
 
-## Verification before delivery
+- No production database or live Discord access was available from this
+  sandbox, so no existing `owner_only`/`command_access_policies` rows or
+  guild-specific Discord permission overrides for `convert`/`trade` could be
+  inspected. Query to check after deploying:
 
-Extracted this ZIP's files into a clean checkout of base commit
-`d8f94bb38ae00db40313837cd8892f3177a8d9e7` and diffed the result against the
-tested integrated working tree (base + both commits) — identical. No required
-file is missing, nothing unrelated is included.
+  ```sql
+  SELECT guild_id, command_name, owner_only FROM command_toggles
+  WHERE command_name IN ('convert', 'trade');
+  SELECT guild_id, command_name, access_mode, role_ids FROM command_access_policies
+  WHERE command_name IN ('convert', 'trade');
+  ```
+
+- Discord will not show the new default to members until the bot's normal
+  `tree.sync()` (already runs once at startup, in `sync_startup_commands()`)
+  executes after this code is deployed.
 
 ## Application order / instructions
 
-No special order needed — these 8 files simply overwrite the same paths in
-your latest project. There is no interdependency with any file outside this
-set. After copying them in:
+No special order — these 3 files simply overwrite the same paths in the
+latest project. No DB migration, no restart-order dependency beyond a
+normal bot restart so `tree.sync()` picks up the new registration.
 
-1. Restart the dashboard process (template/static/py changes need a reload).
-2. No DB migration step is required.
-3. Recommended smoke check after deploy: open Command Visibility, confirm the
-   single surface renders (no Group-first panel), toggle one command to
-   "Only Server Owner" as the real guild owner, confirm a non-owner admin is
-   denied execution, confirm `DEV_ID` can execute it without an Administrator
-   role for commands that don't carry an independent
-   `@app_commands.checks.has_permissions` decorator (see "Not included"
-   above for the ones that still do).
+## Boundaries honored
 
-## Known limitations
-
-- Discord-side `DEV_ID` user-permission overwrite (visibility workaround for
-  per-command caller-permission decorators) is **not implemented** in this
-  package — deliberately deferred, as it was in the original session.
-- Current production `owner_only = 1` row count was not verified (no DB
-  access from this sandbox) — check manually post-deploy with the query
-  above.
-- The full `tests/` directory does not pass cleanly as one giant pytest
-  invocation on either branch (pre-existing cross-test interference,
-  unrelated to this feature); use the isolated file-group runs listed above
-  to judge this change specifically.
+Nothing was pushed, no PR was created or updated, nothing was merged or
+deployed, no production data or live Discord permissions were touched, and
+nothing from PR #178 is included (confirmed: `origin/main` is still at the
+same commit this package is based on).

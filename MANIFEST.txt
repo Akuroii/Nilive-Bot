@@ -1,13 +1,8 @@
-# File manifest — Command Visibility + Only Server Owner port
-# Base commit: d8f94bb38ae00db40313837cd8892f3177a8d9e7 (origin/main)
-# Feature commits applied: 0f63840 (unified Command Visibility surface), 18e638a (Only Server Owner tier)
+# File manifest — /convert and /trade public-access fix
+# Base commit: 0e3e9db52476636c5caf1963df13476c91d7f931 (origin/main)
+# Tested commit: 3981fe6 on local unpushed branch fix/public-convert-trade
 
-README-APPLY.md  (10676 bytes)
-dashboard/app.py  (228554 bytes)
-dashboard/static/css/command-manager.css  (29870 bytes)
-dashboard/static/js/command-groups.js  (22126 bytes)
-dashboard/templates/manage/commands.html  (109744 bytes)
-database.py  (141307 bytes)
-tests/test_command_groups_ui.js  (5847 bytes)
-tests/test_only_server_owner.py  (14014 bytes)
-utils/command_gating.py  (24855 bytes)
+README-APPLY.md  (7050 bytes)
+main.py  (25479 bytes)
+tests/test_public_convert_trade.py  (6242 bytes)
+tests/test_slash_command_default_permissions.py  (27057 bytes)
