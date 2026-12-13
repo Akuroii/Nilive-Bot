@@ -612,16 +612,10 @@ def select_guild(guild_id: int):
 
     user_id = current_user_id()
 
-    async def check():
-        async with aiosqlite.connect(DB_PATH) as db:
-            cursor = await db.execute("""
-                SELECT permission_level FROM dashboard_users
-                WHERE guild_id = ? AND user_id = ? AND enabled = 1
-            """, (guild_id, user_id))
-            return await cursor.fetchone()
-
-    row = run_async(check())
-    level = row[0] if row else None
+    # Persisted grants go through the shared resolver so a stale former-owner
+    # row (guild-owner-sync provenance) is not honoured here either.
+    from utils.permissions import get_user_permission_level
+    level = run_async(get_user_permission_level(guild_id, user_id))
 
     # Developer bypass — never writes a dashboard_users row, so the
     # developer never appears in Current Access. bot_is_in_guild is

@@ -1,4 +1,5 @@
 import asyncio
+import uuid
 import copy
 from datetime import datetime, timedelta, timezone
 import discord
@@ -56,6 +57,8 @@ class TradeSession:
         self.ready: set[int] = set()
         self.message: discord.Message | None = None
         self.finished = False
+        # Stable across receipt-edit retries in this session.
+        self.idempotency_key = uuid.uuid4().hex
         # Serializes offer mutations, public renders, Ready changes, and settlement.
         self.lock = asyncio.Lock()
 
@@ -517,7 +520,8 @@ class TradeView(discord.ui.View):
             try:
                 result = await execute_trade(
                     self.session.guild_id, a_id, self.session.offers[a_id],
-                    b_id, self.session.offers[b_id], reason="Player trade")
+                    b_id, self.session.offers[b_id], reason="Player trade",
+                    idempotency_key=self.session.idempotency_key)
             except Exception as exc:
                 print(f"[TRADE] Settlement attempt failed ({type(exc).__name__}).")
                 try:
