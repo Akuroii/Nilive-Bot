@@ -227,7 +227,9 @@ class FreeVITests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(mutation_snapshot(), before)
                 execute("DROP TRIGGER fail_insert")
 
-    async def test_actual_role_sync_removes_vi_and_restores_permanent_role(self):
+    async def test_actual_role_sync_removes_vi_and_leaves_permanent_roles_untouched(self):
+        """Confirmed full unboost removes VI state; the manual-equip model
+        (PR #150 / Policy A) never re-grants a permanent tier role."""
         self.seed_activation()
         vi_role, permanent_role = SimpleNamespace(id=606), SimpleNamespace(id=303)
         self.person.roles = [vi_role]
@@ -243,9 +245,12 @@ class FreeVITests(unittest.IsolatedAsyncioTestCase):
         self.person.premium_since = None
         with patch("utils.permissions.check_bot_role_position", return_value=(True, "")):
             await Boost(self.bot).on_member_update(member(True), self.person)
-        self.assertEqual(self.person.roles, [permanent_role])
+        self.assertEqual(
+            self.person.roles, [],
+            "the confirmed VI role must be gone and no permanent tier role "
+            "may be auto-granted; equipping goes through /inventory")
         self.person.remove_roles.assert_awaited_once()
-        self.person.add_roles.assert_awaited_once()
+        self.person.add_roles.assert_not_awaited()
         self.assertFalse(await prestige.has_vi_activation(GUILD, USER))
 
     async def test_stale_expiry_event_does_not_delete_new_current_activation(self):
