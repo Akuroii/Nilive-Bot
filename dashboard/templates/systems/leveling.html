@@ -1291,9 +1291,17 @@ const PRESTIGE_TIER_NAMES = {1:'I', 2:'II', 3:'III', 4:'IV', 5:'V', 6:'VI'};
 // load) would throw and leave the card stuck on "Loading…". Both read the same
 // window.__CURRENCY__ that base.html writes, so use it until dashboard.js is
 // there; every later render takes the dashboard.js branch.
+function currencyNameText(key) {
+    return String((typeof currencyNameFor === 'function') ? currencyNameFor(key)
+        : ((window.__CURRENCY__ || {})[key] || {}).name || key);
+}
 function currencyName(key) {
-    if (typeof currencyNameFor === 'function') return currencyNameFor(key);
-    return ((window.__CURRENCY__ || {})[key] || {}).name || key;
+    const raw = currencyNameText(key);
+    // This helper is interpolated into innerHTML. Keep configured Unicode names
+    // intact while encoding markup metacharacters. Use currencyNameText() for
+    // textContent (toasts/status) so no entities become visible.
+    return String(raw).replace(/&/g, '&amp;').replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
 function renderPrestigeMultipliers(tiers) {
@@ -1350,7 +1358,7 @@ async function savePrestigeConfig() {
         const n = Number(raw);
         if (raw === '' || !Number.isFinite(n) || n <= 0 || n > 100) {
             inp.focus();
-            fail('Prestige ' + PRESTIGE_TIER_NAMES[t] + ' ' + currencyName(cur) + ' multiplier must be greater than 0 and at most 100.');
+            fail('Prestige ' + PRESTIGE_TIER_NAMES[t] + ' ' + currencyNameText(cur) + ' multiplier must be greater than 0 and at most 100.');
             return;
         }
         if (!(t in tiers)) tiers[t] = {};

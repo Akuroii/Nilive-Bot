@@ -105,7 +105,7 @@ def economy_leaderboard_diamonds_partial():
             f"<td>{identity_html}</td>"
             f"<td><strong>{_cd_icon} {r[1]:,}</strong></td></tr>"
         )
-    return html or f"<tr><td colspan='3' class='empty'>No {_cd['name']} held yet</td></tr>"
+    return html or f"<tr><td colspan='3' class='empty'>No {_esc(_cd['name'])} held yet</td></tr>"
 
 
 # ── Currency display configuration ─────────────────────────────────────
@@ -1054,7 +1054,7 @@ def shop_temp_roles():
         html += (
             f"<tr>"
             f"<td>{identity_html}</td>"
-            f"<td><code>{r[1]}</code></td>"
+            f"<td><code>{_esc(r[1])}</code></td>"
             f"<td class='text-muted'>{str(r[2])[:16] if r[2] else '—'}</td>"
             f"<td><span class='badge badge-accent'>{_esc(r[3])}</span></td>"
             f"</tr>"
