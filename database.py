@@ -332,7 +332,7 @@ async def migrate_reaction_roles(db_path=None) -> bool:
 
 
 async def init_db():
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+    os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
 
     async with aiosqlite.connect(DB_PATH) as db:
 
@@ -1436,6 +1436,15 @@ async def init_db():
                 cycle_hours INTEGER NOT NULL
             )
         """)
+        # History has rows for winners only. NULL means no verified checkpoint
+        # yet; do not infer that the latest cycle had winners during migration.
+        await add_column_if_missing(db, 'mvp_cycle_state', 'last_settled_end', 'TEXT')
+        # A name alone is not proof that an interrupted/manual migration
+        # supplied a nullable checkpoint. Never synthesize an award boundary.
+        checkpoint = next(r for r in await (await db.execute(
+            'PRAGMA table_info(mvp_cycle_state)')).fetchall() if r[1] == 'last_settled_end')
+        if checkpoint[2].upper() != 'TEXT' or checkpoint[3] or checkpoint[4] not in (None, 'NULL'):
+            raise sqlite3.OperationalError('incompatible mvp_cycle_state.last_settled_end')
         await db.execute("""
             CREATE TABLE IF NOT EXISTS mvp_cycle_scores (
                 guild_id         INTEGER NOT NULL,
@@ -1506,6 +1515,36 @@ async def init_db():
                 updated_at              TEXT NOT NULL
             )
         """)
+
+        # Delivery, not eligibility: a positive ledger event is not permission
+        # to restore a role removed during the same continuous boost session.
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS member_boost_role_state (
+                guild_id              INTEGER NOT NULL,
+                user_id               INTEGER NOT NULL,
+                role_id               INTEGER NOT NULL,
+                session_premium_since TEXT NOT NULL,
+                status                TEXT NOT NULL CHECK(status IN
+                    ('unverified','waiting','pending','in_flight','delivered',
+                     'suppressed','removing','retired')),
+                updated_at            TEXT NOT NULL,
+                PRIMARY KEY (guild_id, user_id, role_id, session_premium_since)
+            )
+        """)
+
+        # IF NOT EXISTS also succeeds for a truncated table. Do not run
+        # delivery without its session key or destroy existing evidence.
+        columns = await (await db.execute('PRAGMA table_info(member_boost_role_state)')).fetchall()
+        shape = {r[1]: (r[2].upper(), r[3], r[5]) for r in columns}
+        required = {
+            'guild_id': ('INTEGER', 1, 1), 'user_id': ('INTEGER', 1, 2),
+            'role_id': ('INTEGER', 1, 3), 'session_premium_since': ('TEXT', 1, 4),
+            'status': ('TEXT', 1, 0), 'updated_at': ('TEXT', 1, 0),
+        }
+        # A longer key would allow two claims for the same role/session
+        # and does not support the delivery worker's four-column UPSERT.
+        if not required.items() <= shape.items() or any(r[5] > 4 for r in columns):
+            raise sqlite3.OperationalError('incompatible member_boost_role_state columns or primary key')
 
         await db.execute("""
             CREATE TABLE IF NOT EXISTS shop_items (

@@ -478,6 +478,9 @@ async def reconcile_role_retentions(bot=None, *, limit: int = 200) -> dict:
                     continue
             from utils.equip_engine import slot_lock
             async with slot_lock(guild_id, user_id):
+                member = guild.get_member(user_id) or member
+                session = getattr(member, "premium_since", None)
+                boost_state = _booster_level_for(member)
                 held_role_ids: set[int] = set()
                 for r_obj in (getattr(member, "roles", None) or ()):
                     r_id_attr = getattr(r_obj, "id", r_obj)
@@ -517,7 +520,16 @@ async def reconcile_role_retentions(bot=None, *, limit: int = 200) -> dict:
                     stats["satisfied"] += 1
                     continue
                 try:
-                    await member.remove_roles(
+                    from utils.permissions import check_bot_role_position
+                    live = guild.get_member(user_id) or member
+                    if (getattr(live, "premium_since", None) != session
+                            or _booster_level_for(live) != boost_state):
+                        stats["kept"] += 1  # changed while checking entitlements
+                        continue
+                    allowed, warning = check_bot_role_position(guild, role)
+                    if not allowed:
+                        raise RuntimeError(warning)
+                    await live.remove_roles(
                         role, reason="Booster eligibility resolved: role retired")
                     await clear_role_retention(guild_id, user_id, role_id)
                     stats["removed"] += 1
@@ -1351,45 +1363,16 @@ async def twitch_role_entitled(guild_id: int, user_id: int,
 
 async def mvp_role_entitled(guild_id: int, user_id: int,
                             role_id: int) -> str | None:
-    """The member crowned by the most recent MVP cycle holds this role.
-
-    `mvp_config.mvp_role_id` is the only role the MVP system manages, and the
-    rollover writes the winner's `mvp_history` row immediately before granting
-    it, so "most recent `mvp_history` row" is the award the system itself acts
-    on (the same row it reads to decide a cycle has elapsed). The configured role
-    ID is compared as well: after an administrator points the system at a
-    different role, the older crown says nothing about the new one.
-
-    Raises `EntitlementCheckError` when the award cannot be read.
-    """
+    """Protect every winner of the last confirmed award, including ties."""
+    from utils.mvp_roles import current_award
     try:
-        rid = int(role_id)
-        uid = int(user_id)
+        rid, uid = int(role_id), int(user_id)
     except (TypeError, ValueError):
         return None
     try:
         async with aiosqlite.connect(DB_PATH) as db:
-            cursor = await db.execute(
-                "SELECT mvp_role_id, enabled FROM mvp_config"
-                " WHERE guild_id=?", (guild_id,))
-            row = await cursor.fetchone()
-            if not row or row[0] in (None, ""):
-                return None
-            try:
-                if int(row[0]) != rid:
-                    return None
-            except (TypeError, ValueError):
-                return None
-            if row[1] is not None and int(row[1]) == 0:
-                return None
-            # Every winner of the most recent settled cycle (ties and several
-            # ranks share one cycle_end) holds the role.
-            cursor = await db.execute(
-                "SELECT 1 FROM mvp_history WHERE guild_id=? AND user_id=?"
-                " AND cycle_end=(SELECT cycle_end FROM mvp_history WHERE guild_id=?"
-                " ORDER BY created_at DESC, id DESC LIMIT 1) LIMIT 1",
-                (guild_id, uid, guild_id))
-            if await cursor.fetchone():
+            award = await current_award(db, guild_id)
+            if award and rid == award[0] and uid in award[2]:
                 return "the current MVP cycle award"
     except aiosqlite.OperationalError as exc:
         if _missing_table(exc):
@@ -1658,13 +1641,10 @@ GRANT_TOKENS = frozenset({
 #: role, the picked colour and the Booster-only Level claims with it.
 FAMILY_TOKENS = frozenset({"level", "prestige", "booster"})
 
-#: Sources whose retiring grant is already invisible by the time the removal
-#: runs: the Twitch poller writes `is_live = 0` before `_go_offline`, the MVP
-#: rollover writes the new winner's `mvp_history` row first, and ReactionRoles
-#: or CustomCommands removals ask whether Shop, Level, Prestige, Booster,
-#: Twitch or MVP still justifies the role. Excluding them would hide a SECOND
-#: live configuration of the same source that still grants the role, so they
-#: exclude nothing.
+#: The Twitch poller writes `is_live = 0` before `_go_offline`. Reaction
+#: and custom commands check every independent source. The MVP token is
+#: retained for compatibility; exclusive MVP reconciliation uses its own
+#: committed award, not a shared-ownership exemption.
 PASS_THROUGH_TOKENS = frozenset({"twitch", "mvp", "reaction_role", "custom_command"})
 
 
@@ -1735,6 +1715,29 @@ def _excluded_booster_grants(tokens: frozenset[str]) -> frozenset[str]:
     return frozenset(grants)
 
 
+async def _independent_reaction_hold(guild_id, user_id, role_id):
+    """A member's active timed claim on a non-Booster button or select.
+
+    Panel configuration alone and user_id=0 templates are not proof of a
+    grant. A Booster-only option is part of the unboost, not another owner.
+    """
+    try:
+        async with aiosqlite.connect(DB_PATH) as db:
+            rows = await (await db.execute("""
+                SELECT expires_at FROM reaction_role_expiry e
+                WHERE e.guild_id=?1 AND e.user_id=?2 AND e.user_id!=0 AND e.role_id=?3
+                AND e.message_id IN (
+                    SELECT message_id FROM reaction_roles
+                    WHERE guild_id=?1 AND role_id=?3 AND booster_only=0
+                    UNION ALL SELECT o.message_id FROM reaction_role_select_options o
+                    JOIN reaction_role_selects s ON s.id=o.select_id
+                    WHERE s.guild_id=?1 AND o.role_id=?3 AND o.booster_only=0)
+            """, (guild_id, user_id, role_id))).fetchall()
+        return any(not is_expired(expiry) for expiry, in rows)
+    except aiosqlite.Error as exc:
+        raise EntitlementCheckError(f"Failed to verify timed Reaction Role: {exc}") from exc
+
+
 async def other_role_entitlement(guild_id: int, user_id: int, role_id: int, *,
                                  exclude=frozenset(), bot=None,
                                  member=None) -> str | None:
@@ -1780,6 +1783,8 @@ async def other_role_entitlement(guild_id: int, user_id: int, role_id: int, *,
             return "an active Booster reward role"
         if rid in grants["color"] and "color" not in booster_grants:
             return "an active self-picked Booster colour"
+    if booster_grants and await _independent_reaction_hold(guild_id, user_id, rid):
+        return "an independent timed Reaction Role"
     if "twitch" not in exclude:
         reason = await twitch_role_entitled(guild_id, user_id, rid)
         if reason:

@@ -1,4 +1,5 @@
 import asyncio
+from contextvars import ContextVar
 import discord
 from discord.ext import commands, tasks
 import aiosqlite
@@ -6,6 +7,12 @@ from datetime import datetime, timezone
 from database import DB_PATH
 from utils.timezone import get_cairo_daily_key
 from utils.xp_calculator import get_leveling_config
+from utils.mvp_engine import pending_activity
+
+
+# discord.py schedules each listener in its own task, inheriting this
+# context. Keep the shared voice event's signature and flag keys unchanged.
+voice_tick_at = ContextVar("activity_voice_tick_at", default=None)
 
 
 async def get_today_activity(guild_id: int, user_id: int) -> dict:
@@ -42,19 +49,21 @@ class ActivityEngine(commands.Cog):
         word_count = len(message.content.split())
         today = get_cairo_daily_key()
 
-        async with aiosqlite.connect(DB_PATH) as db:
-            await db.execute("""
-                INSERT INTO activity_stats
-                    (guild_id, user_id, date, messages_count, words_count)
-                VALUES (?, ?, ?, 1, ?)
-                ON CONFLICT(guild_id, user_id, date) DO UPDATE SET
-                    messages_count = messages_count + 1,
-                    words_count    = words_count + ?
-            """, (message.guild.id, message.author.id, today,
-                  word_count, word_count))
-            await db.commit()
+        async with pending_activity(message.guild.id, getattr(message, "created_at", None),
+                                    dispatch=True):
+            async with aiosqlite.connect(DB_PATH) as db:
+                await db.execute("""
+                    INSERT INTO activity_stats
+                        (guild_id, user_id, date, messages_count, words_count)
+                    VALUES (?, ?, ?, 1, ?)
+                    ON CONFLICT(guild_id, user_id, date) DO UPDATE SET
+                        messages_count = messages_count + 1,
+                        words_count    = words_count + ?
+                """, (message.guild.id, message.author.id, today,
+                      word_count, word_count))
+                await db.commit()
 
-        self.bot.dispatch("activity_message", message, word_count)
+            self.bot.dispatch("activity_message", message, word_count)
 
     @commands.Cog.listener()
     async def on_thread_create(self, thread: discord.Thread):
@@ -85,7 +94,12 @@ class ActivityEngine(commands.Cog):
 
     @tasks.loop(seconds=60)
     async def voice_tick_task(self):
-        today = get_cairo_daily_key()
+        tick_at = datetime.now(timezone.utc)
+        async with pending_activity(None, tick_at):
+            await ActivityEngine._voice_minutes(self, tick_at)
+
+    async def _voice_minutes(self, tick_at):
+        today = get_cairo_daily_key(tick_at)
         for guild in self.bot.guilds:
             guard_on = None   # voice_farming_guard, read lazily once per guild per tick
             try:
@@ -152,8 +166,13 @@ class ActivityEngine(commands.Cog):
                             # without changing the listener signature the
                             # other on_activity_voice_tick consumers
                             # (missions, mvp) already bind to.
-                            self.bot.dispatch(
-                                "activity_voice_tick", guild, member, flags)
+                            token = voice_tick_at.set(tick_at)
+                            try:
+                                async with pending_activity(guild.id, tick_at, dispatch=True):
+                                    self.bot.dispatch(
+                                        "activity_voice_tick", guild, member, flags)
+                            finally:
+                                voice_tick_at.reset(token)
                             self.bot.dispatch(
                                 "activity_voice_xp_tick",
                                 guild, member, xp_flags)

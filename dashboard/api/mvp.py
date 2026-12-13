@@ -19,24 +19,16 @@ from dashboard.api import api_bp
 
 # ── MVP ───────────────────────────────────────────────────────────────────────
 
-MAX_WEIGHT = 1_000_000   # per-word / per-minute weight sanity cap
 
 @api_bp.route("/mvp/scores")
 @require_api_permission(LEVEL_ADMIN)
 def mvp_scores_partial():
-    from utils.timezone import get_cairo_daily_key
+    from utils.mvp_engine import active_scores
     guild_id = get_session_guild_id()
-    today    = get_cairo_daily_key()
 
     async def fetch():
         async with aiosqlite.connect(DB_PATH) as db:
-            cursor = await db.execute("""
-                SELECT user_id, message_score, voice_minutes, total_score
-                FROM mvp_scores
-                WHERE guild_id = ? AND date = ?
-                ORDER BY total_score DESC LIMIT 20
-            """, (guild_id, today))
-            return await cursor.fetchall()
+            return await active_scores(db, guild_id)
 
     rows = run_async(fetch())
 
@@ -48,7 +40,8 @@ def mvp_scores_partial():
 
     from dashboard.utils.user_identity import render_user_identity_html
     html = ""
-    for i, r in enumerate(rows, 1):
+    for r in rows:
+        i = r[4]
         medal = "🥇" if i == 1 else "🥈" if i == 2 else "🥉" if i == 3 else f"#{i}"
         u = user_map.get(r[0], {})
         identity_html = render_user_identity_html(
@@ -60,7 +53,7 @@ def mvp_scores_partial():
             f"<td>{r[2]:.1f}</td>"
             f"<td><strong>{r[3]:.1f}</strong></td></tr>"
         )
-    return html or "<tr><td colspan='5' class='empty'>No activity today yet</td></tr>"
+    return html or "<tr><td colspan='5' class='empty'>No activity in the active cycle yet</td></tr>"
 
 
 @api_bp.route("/mvp/config", methods=["GET"])
@@ -125,7 +118,7 @@ def _validated_mvp_numbers(data: dict, current: dict | None = None):
     partial request can never silently reset another field. A key that is
     present must be valid; blanks are errors, not silent defaults.
     """
-    from utils.mvp_engine import MAX_RANKS, MAX_REWARD, DEFAULTS
+    from utils.mvp_engine import MAX_CYCLE_HOURS, MAX_RANKS, MAX_REWARD, MAX_WEIGHT, DEFAULTS
     base = {**DEFAULTS, **(current or {})}
 
     def pick(key):
@@ -144,8 +137,8 @@ def _validated_mvp_numbers(data: dict, current: dict | None = None):
                    for i, v in enumerate(raw_rewards[:ranks], 1)]
     except ValueError as exc:
         return None, str(exc)
-    if not 1 <= cycle_hours <= 168:
-        return None, "Cycle hours must be from 1 to 168."
+    if not 1 <= cycle_hours <= MAX_CYCLE_HOURS:
+        return None, f"Cycle hours must be from 1 to {MAX_CYCLE_HOURS}."
     if not 1 <= ranks <= MAX_RANKS:
         return None, f"Winner ranks must be from 1 to {MAX_RANKS}."
     if chat_w < 0 or voice_w < 0:

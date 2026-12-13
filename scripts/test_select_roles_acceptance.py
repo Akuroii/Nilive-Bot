@@ -1042,7 +1042,8 @@ class TestSelectRoleMenus(unittest.IsolatedAsyncioTestCase):
         role_req.name = "GateRole"
         role_dep = MagicMock(id=80002)
         role_dep.name = "DepRole"
-        role_bst = MagicMock(id=80003)
+        role_bst = MagicMock(id=80003, managed=False)
+        role_bst.is_assignable.return_value = True
         role_bst.name = "BstSelectRole"
         role_map = {80001: role_req, 80002: role_dep, 80003: role_bst}
 
@@ -1067,6 +1068,7 @@ class TestSelectRoleMenus(unittest.IsolatedAsyncioTestCase):
         booster_after = MagicMock(id=self.user_id, guild=guild, premium_since=None, roles=[role_bst])
         booster_after.remove_roles = AsyncMock()
         guild.get_member.return_value = booster_after
+        guild.fetch_member = AsyncMock(return_value=booster_after)
 
         await boost_cog.on_member_update(booster_before, booster_after)
         booster_after.remove_roles.assert_called_once_with(role_bst, reason="Boost ended")

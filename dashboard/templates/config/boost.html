@@ -48,22 +48,22 @@
                 <select class="nero-role-picker form-input" id="boost-role-one"
                         name="boost1_role_id"
                         data-assignable-only="true"
-                        data-value="{{ config.get('boost1_role_id', '') }}"></select>
-                <div class="form-hint">Given on first server boost</div>
+                        data-value="{{ config.get('boost1_role_id') or '' }}"></select>
+                <div class="form-hint">A custom role for a new boost session, not Discord’s managed Server Booster role.</div>
             </div>
             <div class="form-group">
                 <label class="form-label" for="boost-role-two">2nd boost role</label>
                 <select class="nero-role-picker form-input" id="boost-role-two"
                         name="boost2_role_id"
                         data-assignable-only="true"
-                        data-value="{{ config.get('boost2_role_id', '') }}"></select>
-                <div class="form-hint">Given on second server boost</div>
+                        data-value="{{ config.get('boost2_role_id') or '' }}"></select>
+                <div class="form-hint">Requires evidence of at least two boosts in this session.</div>
             </div>
             <div class="form-group">
                 <label class="form-label" for="boost-announce-channel">Boost announce channel</label>
                 <select class="nero-channel-picker form-input" id="boost-announce-channel"
                         name="boost2_channel_id"
-                        data-value="{{ config.get('boost2_channel_id', '') }}"></select>
+                        data-value="{{ config.get('boost2_channel_id') or '' }}"></select>
                 <div class="form-hint">Where to announce new boosts</div>
             </div>
         </div>
@@ -91,10 +91,10 @@
 <div class="card">
     <div class="card-title"><svg class="card-title-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#nero-i-info"></use></svg> How Boost Roles Work</div>
     <div style="display:flex;flex-direction:column;gap:10px;font-size:13px;color:var(--text2);">
-        <div>• Member boosts server → gets <strong>1st boost role</strong> automatically via Discord's member boost state</div>
-        <div>• Member applies 2+ boosts in their current boost session (verified via Discord's boost system messages in your System Messages Channel) → gets <strong>2nd boost role</strong> automatically</div>
+        <div>• A new boost session earns the <strong>1st boost role</strong>. Nero uses boost messages in the System Messages Channel to verify the <strong>2nd boost role</strong>.</div>
+        <div>• If you remove a custom reward, Nero won’t restore it in the same boost session, even after a restart. For existing boosters, missing roles without a delivery record need manual review.</div>
         <div>• <strong>Discord API limitation:</strong> Discord does not send bot events when a member drops from 2 boosts to 1 while still boosting, so the 2nd boost role stays until all of their boosts end; boosters whose historical system messages are unavailable or deleted are kept as unknown rather than guessed</div>
-        <div>• Member removes all boosts → unowned boost roles are removed automatically and the prior session ledger is cleared</div>
+        <div>• When all boosts end, Nero clears that session’s boost messages from its ledger. Auto-remove only takes away roles the member no longer owns through another feature.</div>
         <div>• Color roles are managed via <strong>/boostcolor</strong> and <strong>Reaction Roles</strong> with the booster_only flag</div>
     </div>
 </div>
@@ -112,7 +112,14 @@ __neroGlobal.saveBoost = saveBoost;
 
 async function saveBoost(btn) {
     const form = document.getElementById('boost-form');
-    const g    = n => $(form.querySelector('[name=' + n + ']')).val() || '';
+    const picker = n => form.querySelector('[name=' + n + ']');
+    const g = n => {
+        const el = picker(n);
+        const saved = el.dataset.value;
+        // An unpopulated or incomplete list is not an explicit clear.
+        if (el.value || !saved) return el.value || '';
+        return Array.from(el.options).some(o => o.value === saved) ? '' : saved;
+    };
     const cb   = n => form.querySelector('[name=' + n + ']')?.checked ? 1 : 0;
     const payload = {
         enabled:               cb('enabled'),
@@ -122,7 +129,12 @@ async function saveBoost(btn) {
         auto_remove_on_unboost:cb('auto_remove_on_unboost'),
         color_roles_enabled:   cb('color_roles_enabled'),
     };
-    await ajaxSave('/api/settings/boost', payload, btn, 'Boost settings saved!');
+    const data = await ajaxSave('/api/settings/boost', payload, btn, 'Boost settings saved!');
+    if (data && data.success) {
+        for (const field of ['boost1_role_id', 'boost2_role_id', 'boost2_channel_id']) {
+            picker(field).dataset.value = payload[field];
+        }
+    }
 }
 
 })();

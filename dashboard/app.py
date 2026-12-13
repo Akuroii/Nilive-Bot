@@ -863,9 +863,8 @@ def index():
 
     async def get_stats():
         async with aiosqlite.connect(DB_PATH) as db:
-            mvp_count    = (await (await db.execute(
-                "SELECT COUNT(*) FROM mvp_scores WHERE guild_id=?",
-                (guild_id,))).fetchone())[0]
+            from utils.mvp_engine import active_scores
+            mvp_count = await active_scores(db, guild_id, count_only=True)
             member_count = (await (await db.execute(
                 "SELECT COUNT(*) FROM levels WHERE guild_id=?",
                 (guild_id,))).fetchone())[0]
@@ -1513,23 +1512,23 @@ def custom_commands():
 @app.route("/mvp")
 @require_page("mvp")
 def mvp():
-    from utils.timezone import get_cairo_daily_key
+    from utils.mvp_engine import active_scores
+    from utils.timezone import utc_to_cairo_display
     guild_id = get_session_guild_id()
-    today    = get_cairo_daily_key()
 
     async def get_data():
         async with aiosqlite.connect(DB_PATH) as db:
-            cursor = await db.execute("""
-                SELECT user_id, message_score, voice_minutes, total_score
-                FROM mvp_scores WHERE guild_id=? AND date=?
-                ORDER BY total_score DESC LIMIT 20
-            """, (guild_id, today))
-            scores = await cursor.fetchall()
+            scores = await active_scores(db, guild_id)
             hist_cursor = await db.execute("""
-                SELECT user_id, user_display_name, score,
-                       cycle_start, cycle_end
-                FROM mvp_history WHERE guild_id=?
-                ORDER BY created_at DESC LIMIT 20
+                SELECT h.user_id, h.user_display_name, COALESCE(s.total_score, h.score),
+                       h.cycle_start, h.cycle_end, h.rank, p.coins_credited
+                FROM mvp_history h
+                LEFT JOIN mvp_cycle_scores s ON s.guild_id=h.guild_id
+                    AND s.cycle_start=h.cycle_start AND s.user_id=h.user_id
+                LEFT JOIN mvp_payouts p ON p.guild_id=h.guild_id AND p.cycle_end=h.cycle_end
+                    AND p.rank=h.rank AND p.user_id=h.user_id
+                WHERE h.guild_id=?
+                ORDER BY h.cycle_end DESC, h.rank, h.id LIMIT 20
             """, (guild_id,))
             history = await hist_cursor.fetchall()
         return scores, history
@@ -1546,7 +1545,7 @@ def mvp():
     user_map = run_async(resolve())
     ctx      = get_current_user_context()
     return render("systems/mvp.html", scores=scores, history=history,
-                  user_map=user_map, **ctx)
+                  user_map=user_map, cairo_time=utc_to_cairo_display, **ctx)
 
 
 # ── Leveling ───────────────────────────────────────────────────────────────────
@@ -2382,7 +2381,7 @@ COMMAND_METADATA = {
     "massban": {"desc": "Ban multiple users by ID at once", "params": ["user_ids", "reason"]},
     "lockdown": {"desc": "Lock all channels across the server", "params": ["reason"]},
     "unlockdown": {"desc": "Unlock all channels across the server", "params": []},
-    "mvp_scores": {"desc": "View today's MVP scores", "params": []},
+    "mvp_scores": {"desc": "View MVP scores for the active cycle", "params": []},
     "mvp_setup": {"desc": "Configure the MVP system", "params": ["mvp_role", "announce_channel", "cycle_hours", "chat_weight", "voice_weight"]},
     "mvp_force": {"desc": "Force a new MVP cycle immediately (admin)", "params": []},
     "reactionrole_create": {"desc": "Create a reaction role message with buttons", "params": ["channel", "title", "description", "exclusive", "max_roles", "require_confirmation"]},

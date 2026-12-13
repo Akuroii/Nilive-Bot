@@ -456,7 +456,7 @@ class AuditCase(actions.InventoryActionCase):
         if hasattr(self.member, "premium_subscription_count"):
             del self.member.premium_subscription_count
         for table in ("boost_color_roles", "boost_config", "mvp_history",
-                      "mvp_config"):
+                      "mvp_config", "mvp_cycle_state"):
             execute(f"DELETE FROM {table}")
 
 
@@ -1734,6 +1734,8 @@ class EquipAfterRoleStepTests(AuditCase):
             execute("INSERT INTO mvp_history (guild_id,user_id,user_display_name,"
                     "cycle_start,cycle_end,score) VALUES (?,?,'M','2026-11-12',"
                     "'2026-11-13',1)", (GUILD, USER))
+            execute("INSERT INTO mvp_cycle_state (guild_id,cycle_start,cycle_hours,last_settled_end)"
+                    " VALUES (?, '2026-11-13', 6, '2026-11-13')", (GUILD,))
         on_discord = self.discord_state(echo=False, during_add=crown)
         self.assertIsNone(await self.real_entitlement())
         result, log = await self.equip_with_failed_write()
@@ -2402,13 +2404,15 @@ class UnequipRoleObservationTests(AuditCase):
                 "cycle_start,cycle_end,score) VALUES (?,?,?,?,?,?)",
                 (GUILD, USER, "Phase One", "2026-01-01T00:00:00+00:00",
                  "2026-01-02T00:00:00+00:00", 10))
+        execute("INSERT INTO mvp_cycle_state (guild_id,cycle_start,cycle_hours,last_settled_end)"
+                " VALUES (?, '2026-01-02T00:00:00+00:00', 6, '2026-01-02T00:00:00+00:00')", (GUILD,))
         self.assertTrue((await equip_engine.equip_role(
             self.bot, GUILD, USER, "Flame"))["success"])
         result = await equip_engine.unequip_role(self.bot, GUILD, USER, "Flame")
         self.assertTrue(result["success"], result)
         self.assertTrue(result["role_kept"])
         self.assertEqual((slot(), worn(self.member)), ([], ["Flame"]))
-        for table in ("mvp_history", "mvp_config"):
+        for table in ("mvp_history", "mvp_config", "mvp_cycle_state"):
             execute(f"DELETE FROM {table}")
 
     async def test_an_unknown_row_keeps_the_role_and_the_slot(self):

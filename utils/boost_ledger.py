@@ -202,6 +202,7 @@ async def clear_member_boost_session(
     user_id: int,
     *,
     keep_session_premium_since: str | None = None,
+    ended_session: str | None = None,
     db: aiosqlite.Connection | None = None,
 ) -> int:
     """Delete ledger rows for `(guild_id, user_id)` when a boost session ends
@@ -209,10 +210,16 @@ async def clear_member_boost_session(
     """
     async def _run(conn: aiosqlite.Connection) -> int:
         await ensure_boost_ledger_tables(conn)
-        if keep_session_premium_since:
+        if ended_session:
             cur = await conn.execute(
                 "DELETE FROM member_boost_events "
-                "WHERE guild_id = ? AND user_id = ? AND session_premium_since != ?",
+                "WHERE guild_id = ? AND user_id = ? AND session_premium_since = ?",
+                (int(guild_id), int(user_id), ended_session),
+            )
+        elif keep_session_premium_since:
+            cur = await conn.execute(
+                "DELETE FROM member_boost_events "
+                "WHERE guild_id = ? AND user_id = ? AND session_premium_since < ?",
                 (int(guild_id), int(user_id), str(keep_session_premium_since)),
             )
         else:
@@ -228,6 +235,23 @@ async def clear_member_boost_session(
         deleted = await _run(conn)
         await conn.commit()
         return deleted
+
+
+def _session_floor(session):
+    # Snowflakes have millisecond precision, premium_since may be finer.
+    since = parse_iso_utc(session)
+    return since.replace(microsecond=since.microsecond // 1000 * 1000)
+
+
+async def _session_totals(db, guild_id, user_id, session):
+    # Older imports accepted messages in the pre-session scan lookback.
+    # Preserve those rows without treating them as verified tier evidence.
+    return await (await db.execute(
+        "SELECT COALESCE(SUM(boost_delta), 0), COUNT(*) FROM member_boost_events "
+        "WHERE guild_id=? AND user_id=? AND session_premium_since=? "
+        "AND boost_delta>0 AND julianday(created_at)>=julianday(?)",
+        (int(guild_id), int(user_id), session, _session_floor(session).isoformat()),
+    )).fetchone()
 
 
 async def get_session_boost_count(
@@ -260,14 +284,7 @@ async def get_session_boost_count(
 
     async def _query(conn: aiosqlite.Connection) -> tuple[int, int]:
         await ensure_boost_ledger_tables(conn)
-        cur = await conn.execute(
-            "SELECT COALESCE(SUM(boost_delta), 0), COUNT(*) "
-            "FROM member_boost_events "
-            "WHERE guild_id = ? AND user_id = ? AND session_premium_since = ?",
-            (int(guild_id), int(user_id), norm_session),
-        )
-        row = await cur.fetchone()
-        return (int(row[0] or 0), int(row[1] or 0)) if row else (0, 0)
+        return await _session_totals(conn, guild_id, user_id, norm_session)
 
     if db is not None:
         total_delta, event_rows = await _query(db)
@@ -328,7 +345,8 @@ async def _resolve_live_booster_member(
 ) -> Any:
     """Resolve the guild `Member` for `user_id` so `premium_since` can be read."""
     member = guild.get_member(int(user_id)) if hasattr(guild, "get_member") else None
-    if member is not None and getattr(member, "premium_since", None) is not None:
+    if member is not None:
+        # A stale message author cannot reverse a cached full unboost.
         return member
     if (
         fallback_author is not None
@@ -352,6 +370,7 @@ async def record_boost_system_message(
     *,
     member: Any = None,
     allow_member_fetch: bool = True,
+    live_event: bool = False,
 ) -> dict[str, Any]:
     """Idempotently process a single boost system message (used identically for
     live `on_message` events and historical channel backfill).
@@ -410,7 +429,14 @@ async def record_boost_system_message(
         }
 
     msg_created_at = getattr(message, "created_at", None)
-    if not message_belongs_to_session(msg_created_at, message_id, norm_session):
+    author_session = normalize_premium_since(getattr(author, "premium_since", None))
+    # discord.py may resolve even a *historical* author to the current
+    # Member. Keep the scan lookback, but don't credit ambiguous messages
+    # preceding this session. Snowflakes have millisecond precision.
+    earliest = _session_floor(norm_session)
+    if ((author_session and author_session != norm_session)
+            or not message_belongs_to_session(msg_created_at, message_id, earliest,
+                                               clock_skew_seconds=0)):
         return {
             "recorded": False,
             "duplicate": False,
@@ -428,12 +454,18 @@ async def record_boost_system_message(
     )
 
     async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("BEGIN IMMEDIATE")
         await ensure_boost_ledger_tables(db)
+        current = guild.get_member(user_id) if hasattr(guild, "get_member") else None
+        if current is not None and normalize_premium_since(current.premium_since) != norm_session:
+            return {"recorded": False, "duplicate": False, "skipped_reason": "session_changed",
+                    "user_id": user_id, "boost_delta": delta, "session_count": 0,
+                    "session_premium_since": None}
         # Clean up any leftover rows from an older `premium_since` session for
         # this member so only the current continuous session is retained.
         await db.execute(
             "DELETE FROM member_boost_events "
-            "WHERE guild_id = ? AND user_id = ? AND session_premium_since != ?",
+            "WHERE guild_id = ? AND user_id = ? AND session_premium_since < ?",
             (guild_id, user_id, norm_session),
         )
         cur = await db.execute(
@@ -445,13 +477,16 @@ async def record_boost_system_message(
             (guild_id, user_id, message_id, int(delta), norm_session, created_iso),
         )
         inserted = int(cur.rowcount or 0) > 0
-        sum_cur = await db.execute(
-            "SELECT COALESCE(SUM(boost_delta), 0) FROM member_boost_events "
-            "WHERE guild_id = ? AND user_id = ? AND session_premium_since = ?",
-            (guild_id, user_id, norm_session),
-        )
-        sum_row = await sum_cur.fetchone()
-        session_total = int(sum_row[0] or 0) if sum_row else 0
+        session_total, _ = await _session_totals(db, guild_id, user_id, norm_session)
+        if inserted and live_event:
+            # Persist the actual eligibility edge with the evidence. A crash
+            # before the HTTP request leaves known-pending work, not an
+            # undocumented absence. Never bootstrap from a replayed message.
+            from utils.boost_roles import observe
+            earned = {n for n in (1, 2) if session_total - delta < n <= session_total}
+            if (parse_iso_utc(created_iso) - parse_iso_utc(norm_session)).total_seconds() > 120:
+                earned.discard(1)  # a later boost doesn't re-earn the first reward
+            await observe(db, guild, user_id, norm_session, earned=earned)
         await db.commit()
 
     return {
@@ -620,34 +655,6 @@ async def _upsert_scan_state(
         await db.commit()
 
 
-async def advance_scan_cursor_on_live_message(
-    guild_id: int, channel_id: int, message_id: int
-) -> None:
-    """Advance `last_scanned_message_id` monotonically only when the guild's
-    scan state is already caught up (`status == 'ok'`) on the same channel, so
-    an unfinished bootstrap/backfill never skips an earlier historical gap.
-    """
-    now = now_iso()
-    async with aiosqlite.connect(DB_PATH) as db:
-        await ensure_boost_ledger_tables(db)
-        await db.execute(
-            """
-            UPDATE member_boost_scan_state
-               SET last_scanned_message_id = CASE
-                       WHEN last_scanned_message_id IS NULL OR last_scanned_message_id < ?
-                       THEN ?
-                       ELSE last_scanned_message_id
-                   END,
-                   updated_at = ?
-             WHERE guild_id = ?
-               AND channel_id = ?
-               AND status = 'ok'
-            """,
-            (int(message_id), int(message_id), now, int(guild_id), int(channel_id)),
-        )
-        await db.commit()
-
-
 async def scan_guild_boost_history(
     guild: Any,
     *,
@@ -672,7 +679,7 @@ async def scan_guild_boost_history(
         `Forbidden` / `NotFound` / `HTTPException`: records explicit diagnostic
         `status` in `member_boost_scan_state` and never raises or invents counts.
     """
-    if guild is None:
+    if guild is None or getattr(guild, 'unavailable', False) is True:
         return {"status": "guild_unavailable", "scanned": 0, "recorded": 0, "upgraded_users": set()}
 
     guild_id = int(guild.id)
@@ -681,38 +688,46 @@ async def scan_guild_boost_history(
         return {"status": "busy", "scanned": 0, "recorded": 0, "upgraded_users": set()}
 
     async with lock:
-        # Also prune ledger rows for cached members who are confirmed non-boosters
-        # (for example if they unboosted while the bot was offline).
+        # A partial gateway cache cannot establish the earliest current
+        # premium_since. Don't anchor past an uncached booster's evidence.
+        if getattr(guild, 'chunked', True) is False:
+            try:
+                await asyncio.wait_for(guild.chunk(cache=True), timeout=30)
+            except Exception as exc:
+                print(f"[BOOST] guild={guild_id} member chunk failed: {exc}")
+            if not guild.chunked:
+                return {"status": "incomplete_members", "scanned": 0, "recorded": 0,
+                        "upgraded_users": set()}
+        # A stale negative cache entry must not erase the only evidence of a
+        # second boost. Confirm full losses outside any write transaction.
         members_iter = list(getattr(guild, "members", None) or ())
         if members_iter:
+            from utils.boost_roles import verified_member
             async with aiosqlite.connect(DB_PATH) as db:
                 await ensure_boost_ledger_tables(db)
-                cur = await db.execute(
+                tracked = await (await db.execute(
                     "SELECT DISTINCT user_id, session_premium_since "
-                    "FROM member_boost_events WHERE guild_id = ?",
-                    (guild_id,),
-                )
-                tracked_rows = await cur.fetchall()
-                dirty = False
-                for uid, saved_session in tracked_rows:
-                    m_obj = guild.get_member(int(uid)) if hasattr(guild, "get_member") else None
-                    if m_obj is None:
+                    "FROM member_boost_events WHERE guild_id=?", (guild_id,))).fetchall()
+            expired = []
+            for uid, saved_session in tracked:
+                member = guild.get_member(uid)
+                if not hasattr(member, 'premium_since'):
+                    continue
+                if member.premium_since is None:
+                    try:
+                        if not await verified_member(guild, uid, None):
+                            continue
+                    except Exception as exc:
+                        print(f"[BOOST] guild={guild_id} user={uid} unboost unverified: {exc}")
                         continue
-                    live_norm = normalize_premium_since(getattr(m_obj, "premium_since", None))
-                    if not live_norm:
-                        await db.execute(
-                            "DELETE FROM member_boost_events WHERE guild_id = ? AND user_id = ?",
-                            (guild_id, int(uid)),
-                        )
-                        dirty = True
-                    elif live_norm != str(saved_session):
-                        await db.execute(
-                            "DELETE FROM member_boost_events "
-                            "WHERE guild_id = ? AND user_id = ? AND session_premium_since != ?",
-                            (guild_id, int(uid), live_norm),
-                        )
-                        dirty = True
-                if dirty:
+                elif (normalize_premium_since(member.premium_since) or '') <= saved_session:
+                    continue
+                expired.append((guild_id, uid, saved_session))
+            if expired:
+                async with aiosqlite.connect(DB_PATH) as db:
+                    await db.executemany(
+                        "DELETE FROM member_boost_events WHERE guild_id=? AND user_id=? "
+                        "AND session_premium_since=?", expired)
                     await db.commit()
 
         health = evaluate_bot_guild_boost_collection_health(guild)
@@ -908,15 +923,7 @@ async def summarize_guild_boosters_verification(guild: Any) -> dict[str, Any]:
             norm_s = normalize_premium_since(getattr(m, "premium_since", None))
             if not norm_s:
                 continue
-            cur = await db.execute(
-                "SELECT COALESCE(SUM(boost_delta), 0), COUNT(*) "
-                "FROM member_boost_events "
-                "WHERE guild_id = ? AND user_id = ? AND session_premium_since = ?",
-                (guild_id, int(m.id), norm_s),
-            )
-            row = await cur.fetchone()
-            total_delta = int(row[0] or 0) if row else 0
-            row_count = int(row[1] or 0) if row else 0
+            total_delta, row_count = await _session_totals(db, guild_id, m.id, norm_s)
             if total_delta >= 2:
                 confirmed_tier2.append(int(m.id))
             elif row_count > 0:

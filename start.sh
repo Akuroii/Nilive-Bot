@@ -5,6 +5,12 @@ set -m
 echo "Starting Nilive-Bot container..."
 cd "${APP_DIR:-/app}"
 
+# The first barrier takes the nonblocking flock on this open description.
+# Keep it through all later barriers, bot restarts and shutdown cleanup.
+bot_db=$(python3 -m utils.startup_barrier --database-path) || { echo "$bot_db" >&2; exit 1; }
+exec 9<>"$bot_db"
+export _NILIVE_SUPERVISOR_FD=9
+
 cleanup_and_exit() {
     local target_exit_code=$1
     echo "[start.sh] Reaping service process groups..."
@@ -87,7 +93,7 @@ echo "[start.sh] Bot supervisor started with PGID: $BOT_SUPERVISOR_PID"
 
 # 3. Dashboard Daemon (PGID = DASHBOARD_PID)
 echo "[start.sh] Starting dashboard..."
-python3 -u dashboard/app.py &
+python3 -u dashboard/app.py 9>&- &
 DASHBOARD_PID=$!
 echo "[start.sh] Dashboard started with PGID: $DASHBOARD_PID"
 

@@ -280,7 +280,7 @@ def compute_role_assignability(
     for r in roles:
         rid_str = str(r["id"])
         is_everyone = rid_str == guild_id_str
-        is_managed = bool(r.get("managed", False))
+        is_managed = bool(r.get("managed", False)) or "premium_subscriber" in (r.get("tags") or {})
         try:
             role_perms = int(r.get("permissions") or 0)
         except (ValueError, TypeError):

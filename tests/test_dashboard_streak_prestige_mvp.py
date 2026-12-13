@@ -12,6 +12,8 @@ import sys
 import tempfile
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -61,6 +63,66 @@ def rows(sql, *args):
 
 MVP_OK = {"cycle_hours": 6, "winner_ranks": 3, "rank_rewards": [100, 50, 25],
           "chat_word_weight": 1.0, "voice_minute_weight": 2.0, "min_activity_words": 40}
+
+
+class MvpBoard(unittest.TestCase):
+    def test_mixed_key_excluded_before_cutover_and_clean_successor_visible(self):
+        from utils import mvp_engine
+        opened, end = '2026-11-18T03:05:00+00:00', '2026-11-18T04:00:00+00:00'
+        with sqlite3.connect(DB) as db:
+            db.execute("INSERT INTO mvp_cycle_state VALUES (?,?,6,NULL)", (G2, opened))
+            for uid, key, last in ((81121, opened, end), (81122, opened, opened), (81123, end, end)):
+                db.execute("INSERT INTO mvp_cycle_scores(guild_id,cycle_start,user_id,total_score,last_activity_at) "
+                           "VALUES (?,?,?,40,?)", (G2, key, uid, last))
+        c = client(G2)
+        with patch('utils.discord_user_cache.resolve_users', AsyncMock(return_value={})), \
+             patch.object(mvp_engine, 'datetime', wraps=datetime) as clock:
+            for start, expected in ((opened, 'No activity in the active cycle'), (end, '81123')):
+                clock.now.return_value = datetime.fromisoformat(start)
+                for path in ('/mvp', '/api/mvp/scores'):
+                    response = c.get(path)
+                    self.assertEqual(response.status_code, 200)
+                    page = response.get_data(as_text=True)
+                    self.assertNotIn('81121', page)
+                    self.assertNotIn('81122', page)
+                    self.assertIn(expected, page)
+        self.assertEqual(rows('SELECT cycle_start FROM mvp_cycle_state WHERE guild_id=?', G2), [(opened,)])
+        self.assertEqual(rows('SELECT COUNT(*) FROM mvp_cycle_scores WHERE guild_id=?', G2), [(3,)])
+
+    def test_refresh_active_cycle_only_history_retained_after_boundary(self):
+        from utils import mvp_engine
+        now = datetime(2026, 11, 14, 7, tzinfo=timezone.utc)
+        old, start = '2026-11-13T22:00:00+00:00', '2026-11-14T04:00:00+00:00'
+        with sqlite3.connect(DB) as db:
+            db.execute("INSERT INTO mvp_cycle_state VALUES (?,?,6,?)", (G1, start, start))
+            for uid, key in ((42121, old), (42122, start)):
+                db.execute("INSERT INTO mvp_cycle_scores(guild_id,cycle_start,user_id,total_score,last_activity_at) "
+                           "VALUES (?,?,?,?,?)", (G1, key, uid, 44.5, key))
+            db.execute("INSERT INTO mvp_history (guild_id,user_id,user_display_name,cycle_start,cycle_end,score,rank) "
+                       "VALUES (?,42121,'Winner snapshot',?,?,44,1)", (G1, old, start))
+            db.execute("INSERT INTO mvp_scores (guild_id,user_id,date,total_score) VALUES (?,42123,'2026-11-14',400)", (G1,))
+        a = client(G1)
+        with patch('utils.discord_user_cache.resolve_users', AsyncMock(return_value={})), \
+             patch.object(mvp_engine, 'datetime', wraps=datetime) as clock:
+            clock.now.return_value = now
+            partial = a.get('/api/mvp/scores').get_data(as_text=True)
+            page = a.get('/mvp').get_data(as_text=True)
+            for scores in (partial, page.split('id="tab-content-history"')[0]):
+                self.assertIn('42122', scores)
+                self.assertIn('44.5', scores)
+                self.assertNotIn('42121', scores)
+                self.assertNotIn('42123', scores)
+            self.assertIn('Active Cycle</button>', page)
+            self.assertNotIn('Today</button>', page)
+            self.assertIn('dedicated role', page)
+            self.assertIn('Winner snapshot', page)
+            self.assertIn('2026-11-14 · 06:00', page)
+            clock.now.return_value = now + timedelta(hours=6)
+            self.assertIn('No activity in the active cycle', a.get('/api/mvp/scores').get_data(as_text=True))
+            page = a.get('/mvp').get_data(as_text=True)
+            self.assertNotIn('42122', page)
+            self.assertIn('Winner snapshot', page)
+            self.assertNotIn('42122', client(G2).get('/api/mvp/scores').get_data(as_text=True))
 
 
 class StreakDashboard(unittest.TestCase):
