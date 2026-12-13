@@ -94,18 +94,33 @@ class FakeBot:
 class FakeResponse:
     def __init__(self):
         self.sent, self.edited = [], []
+        self._done = False
 
     async def send_message(self, content=None, **kw):
+        self._done = True
         self.sent.append({"content": content, **kw})
 
     async def edit_message(self, **kw):
+        self._done = True
         self.edited.append(kw)
+
+    async def defer(self, **kw):
+        # Mirrors discord.py: a deferred response is consumed.
+        self._done = True
+
+    def is_done(self):
+        return self._done
 
 
 class FakeInteraction:
     def __init__(self, guild, member, bot):
         self.guild, self.user, self.client = guild, member, bot
         self.response = FakeResponse()
+
+    async def edit_original_response(self, **kw):
+        # The confirm flow defers, then _edit_prestige_response() edits the
+        # original response; record it where the assertions look.
+        self.response.edited.append(kw)
 
 
 def text_of(call):

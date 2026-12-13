@@ -39,8 +39,24 @@ class FreeVITests(unittest.IsolatedAsyncioTestCase):
 
     def assert_nonvi_stores_unchanged(self, before):
         after = mutation_snapshot()
-        for table in before.keys() - {"prestige_vi_activations", "purchase_history"}:
+        vi_stores = {"prestige_vi_activations", "purchase_history", "inventory_items"}
+        for table in before.keys() - vi_stores:
             self.assertEqual(after[table], before[table], table)
+        # Approved model (PR #150): VI is inventory-owned. Activation may add
+        # or refresh ONLY the canonical unequipped Prestige VI row; no other
+        # inventory row may appear, change, or disappear.
+        strip = lambda rs: [r[:8] for r in rs]  # drop created_at/updated_at
+        b = {r[0]: r for r in strip(before["inventory_items"])}
+        a = {r[0]: r for r in strip(after["inventory_items"])}
+        self.assertEqual(set(b) - set(a), set(),
+                         "inventory ownership must never be removed by VI")
+        for rid in set(a) - set(b):
+            self.assertEqual((a[rid][3], a[rid][4], a[rid][5]),
+                             ("Prestige VI", "prestige", 1), a[rid])
+        for rid in set(a) & set(b):
+            if a[rid] != b[rid]:
+                self.assertEqual((a[rid][3], a[rid][4]), ("Prestige VI", "prestige"),
+                                 a[rid])
 
     async def test_free_activation_changes_only_vi_state_and_one_zero_receipt(self):
         before = mutation_snapshot()

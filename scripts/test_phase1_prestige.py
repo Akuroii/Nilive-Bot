@@ -4,6 +4,7 @@ Run: python scripts/test_phase1_prestige.py
 No expectedFailure/skip decorators: defects must make the executable exit nonzero.
 """
 import asyncio
+import json
 import unittest
 from phase1_support import (
     GUILD, USER, execute, rows, reset_database, seed_member, seed_listing,
@@ -69,7 +70,15 @@ class PrestigePurchaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rows("SELECT item_id,price_paid,currency_paid FROM purchase_history"),
                          [(item, 0, "balance")])
         self.assertEqual(rows("SELECT amount,balance_after FROM transaction_ledger"), [])
-        self.assertEqual(rows("SELECT * FROM inventory_items"), [], "VI is not inventory")
+        # Approved model (PR #150): VI activation owns exactly one canonical,
+        # unequipped inventory row in the same transaction.
+        self.assertEqual(
+            rows("SELECT guild_id, user_id, item_name, item_type, quantity "
+                 "FROM inventory_items"),
+            [(GUILD, USER, "Prestige VI", "prestige", 1)],
+            "VI activation must own one canonical inventory row")
+        vi_meta = json.loads(rows("SELECT metadata FROM inventory_items")[0][0])
+        self.assertEqual(vi_meta, {"prestige_tier": 6, "equipped": False})
         self.assertEqual(rows("SELECT current_stock FROM shop_items WHERE id=?", (item,)),
                          [(2,)], "VI must not consume configured stock")
         self.assertIn("VI", all_embed_text(itx.response.send_message.call_args.kwargs["embed"]))
