@@ -240,6 +240,9 @@ function fillValid(page, over = {}) {
             document, console, parseInt, Number, String, Promise, JSON,
             PRESTIGE_TIER_NAMES: { 1: 'I', 2: 'II', 3: 'III', 4: 'IV', 5: 'V', 6: 'VI' },
             currencyName: k => ({ coins: 'Coins', diamonds: 'Diamonds' }[k]),
+            // leveling.html defines currencyNameText() next to currencyName();
+            // the extracted slice starts at savePrestigeConfig(), so provide it.
+            currencyNameText: k => ({ coins: 'Coins', diamonds: 'Diamonds' }[k]),
             checkIconHtml: () => '✓', showToast() {}, loadPrestigeConfig() { calls.push('reload'); },
             setTimeout: () => 0,
             fetch: async (u, o) => { calls.push(JSON.parse(o.body)); return fetchImpl ? fetchImpl() : { json: async () => ({ success: true }) }; },

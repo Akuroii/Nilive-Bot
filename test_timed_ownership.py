@@ -9595,14 +9595,29 @@ class CrossSystemRoleOwnershipTests(unittest.IsolatedAsyncioTestCase):
                       "a Prestige tier change revoked a Shop-owned role")
         self.assertEqual(self._slot()[1], "h:1")
 
-    async def test_3_old_prestige_tier_role_is_removed_without_shop_ownership(self):
+    async def test_3_old_prestige_tier_role_is_preserved_without_shop_ownership(self):
+        """Policy A / PR #150: sync performs zero I–V role mutations.
+
+        Equip and unequip through /inventory remain the only mutation path;
+        a tier change must neither remove the worn role nor grant the new one.
+        """
         from utils.prestige import sync_prestige_roles
         person, guild, bot, roles = self._world([6521, 6522], worn=[6521])
         self._prestige(1, 6521)
         self._prestige(2, 6522)
         with patch("utils.prestige.get_effective_prestige", AsyncMock(return_value=2)):
-            await sync_prestige_roles(bot, guild, person, effective_tier=2)
-        self.assertNotIn(roles[6521], person.roles)
+            out = await sync_prestige_roles(bot, guild, person, effective_tier=2)
+        self.assertIn(roles[6521], person.roles,
+                      "sync must preserve the worn tier role")
+        self.assertNotIn(roles[6522], person.roles,
+                         "sync must not auto-grant the effective tier's role")
+        person.add_roles.assert_not_awaited()
+        person.remove_roles.assert_not_awaited()
+        self.assertEqual(
+            (out["success"], out["preserved"], out["desired_role_id"],
+             out["stale_roles"]),
+            (True, True, None, []),
+            "inventory-model sync reports preserved with no desired role")
 
     # ── 4: boost role removed on unboost ────────────────────────────────
 
@@ -9982,8 +9997,8 @@ class SystemToSystemRoleOwnershipTests(unittest.IsolatedAsyncioTestCase):
         from utils.prestige import sync_prestige_roles
         out = io.StringIO()
         with redirect_stdout(out):
-            await sync_prestige_roles(bot, guild, person)
-        return out.getvalue()
+            result = await sync_prestige_roles(bot, guild, person)
+        return out.getvalue(), result
 
     def _prestige_world(self):
         person, guild, bot, roles = self._world([9704, 9705], worn=[9704])
@@ -9998,19 +10013,38 @@ class SystemToSystemRoleOwnershipTests(unittest.IsolatedAsyncioTestCase):
     async def test_3_old_prestige_tier_role_shared_with_a_live_twitch_session_is_kept(self):
         person, guild, bot, roles = self._prestige_world()
         self._twitch_live(9704)
-        log = await self._sync_prestige(person, guild, bot)
+        log, out = await self._sync_prestige(person, guild, bot)
         self.assertIn(roles[9704], person.roles,
-                      "a tier change revoked a role a live Twitch session grants")
-        self.assertIn("Keeping tier 1 role 9704", log, f"{log!r}")
-        self.assertIn(roles[9705], person.roles, "the new tier role was not granted")
+                      "a tier change must not touch a role a live Twitch session grants")
+        self.assertNotIn(roles[9705], person.roles,
+                         "sync must not auto-grant the new tier role")
+        person.add_roles.assert_not_awaited()
+        person.remove_roles.assert_not_awaited()
+        self.assertEqual(
+            (out["success"], out["preserved"], out["desired_role_id"],
+             out["stale_roles"]),
+            (True, True, None, []))
+        self.assertNotIn("Keeping tier 1 role 9704", log,
+                         "no removal is attempted, so nothing is reported kept")
         self._assert_no_shop_rows()
 
-    async def test_3_old_prestige_tier_role_is_still_removed_without_another_grant(self):
+    async def test_3_old_prestige_tier_role_is_preserved_without_another_grant(self):
         person, guild, bot, roles = self._prestige_world()
-        await self._sync_prestige(person, guild, bot)
-        self.assertNotIn(roles[9704], person.roles,
-                         "ordinary tier cleanup stopped working")
-        self.assertIn(roles[9705], person.roles)
+        log, out = await self._sync_prestige(person, guild, bot)
+        self.assertIn(roles[9704], person.roles,
+                      "sync must preserve the stale tier role; "
+                      "equip/unequip via /inventory is the only mutation path")
+        self.assertNotIn(roles[9705], person.roles,
+                         "sync must not auto-grant the effective tier role")
+        person.add_roles.assert_not_awaited()
+        person.remove_roles.assert_not_awaited()
+        self.assertEqual(
+            (out["success"], out["preserved"], out["desired_role_id"],
+             out["stale_roles"]),
+            (True, True, None, []))
+        self.assertNotIn("Keeping tier 1 role 9704", log,
+                         "no removal is attempted, so nothing is reported kept")
+        self._assert_no_shop_rows()
 
     # ── 4: Booster-only Level role on a confirmed unboost vs Twitch ──────
 
@@ -10430,19 +10464,25 @@ class GrantLevelExclusionTests(unittest.IsolatedAsyncioTestCase):
         from utils.prestige import sync_prestige_roles
         out = io.StringIO()
         with redirect_stdout(out):
-            await sync_prestige_roles(bot, guild, person)
-        return out.getvalue()
+            result = await sync_prestige_roles(bot, guild, person)
+        return out.getvalue(), result
 
-    async def test_prestige_switch_keeps_a_role_the_effective_tier_also_grants(self):
+    async def test_prestige_switch_keeps_a_role_mapped_to_both_tiers(self):
         """Assigning one role ID to two tiers must not delete it on a tier change."""
         person, guild, bot, roles = self._prestige_world(9831)
-        log = await self._sync_prestige(person, guild, bot)
+        log, out = await self._sync_prestige(person, guild, bot)
         self.assertIn(roles[9831], person.roles,
-                      "the stale-tier loop revoked a role the effective tier grants")
-        self.assertIn("Keeping tier 1 role 9831", log, f"{log!r}")
+                      "sync must not revoke a role both tier mappings share")
+        person.add_roles.assert_not_awaited()
+        person.remove_roles.assert_not_awaited()
+        self.assertEqual(
+            (out["success"], out["preserved"], out["desired_role_id"]),
+            (True, True, None))
+        self.assertNotIn("Keeping tier 1 role 9831", log,
+                         "no removal is attempted, so nothing is reported kept")
         self._assert_no_shop_rows()
 
-    async def test_prestige_switch_still_removes_a_role_only_the_stale_tier_grants(self):
+    async def test_prestige_switch_preserves_a_role_only_the_stale_tier_maps(self):
         person, guild, bot, roles = self._world([9833, 9834], worn=[9833])
         execute("UPDATE levels SET prestige=2 WHERE guild_id=? AND user_id=?",
                 (GUILD, USER))
@@ -10450,10 +10490,21 @@ class GrantLevelExclusionTests(unittest.IsolatedAsyncioTestCase):
                 (GUILD, 1, 9833))
         execute("INSERT INTO prestige_roles (guild_id,tier,role_id) VALUES (?,?,?)",
                 (GUILD, 2, 9834))
-        await self._sync_prestige(person, guild, bot)
-        self.assertNotIn(roles[9833], person.roles,
-                         "ordinary tier cleanup stopped working")
-        self.assertIn(roles[9834], person.roles)
+        log, out = await self._sync_prestige(person, guild, bot)
+        self.assertIn(roles[9833], person.roles,
+                      "sync must preserve the stale tier role; "
+                      "equip/unequip via /inventory is the only mutation path")
+        self.assertNotIn(roles[9834], person.roles,
+                         "sync must not auto-grant the effective tier role")
+        person.add_roles.assert_not_awaited()
+        person.remove_roles.assert_not_awaited()
+        self.assertEqual(
+            (out["success"], out["preserved"], out["desired_role_id"],
+             out["stale_roles"]),
+            (True, True, None, []))
+        self.assertNotIn("Keeping tier 1 role 9833", log,
+                         "no removal is attempted, so nothing is reported kept")
+        self._assert_no_shop_rows()
 
 
 class BoosterColourSelectionTests(unittest.IsolatedAsyncioTestCase):

@@ -130,18 +130,29 @@ class MVP(commands.Cog):
     async def mvp_setup(self, interaction: discord.Interaction,
                         mvp_role: discord.Role = None,
                         announce_channel: discord.TextChannel = None,
-                        cycle_hours: int = 6,
-                        chat_weight: float = 1.0,
-                        voice_weight: float = 2.0):
-        if mvp_role:
+                        cycle_hours: int = None,
+                        chat_weight: float = None,
+                        voice_weight: float = None):
+        # Discord supplies None for every omitted option. Resolve those from
+        # the existing config (or the canonical defaults for first setup),
+        # so changing one field cannot erase the rest.
+        current = await get_mvp_config(interaction.guild.id)
+        role_id = mvp_role.id if mvp_role is not None else current["mvp_role_id"]
+        channel_id = (announce_channel.id if announce_channel is not None
+                      else current["announce_channel_id"])
+        resolved_cycle = cycle_hours if cycle_hours is not None else current["cycle_hours"]
+        resolved_chat = chat_weight if chat_weight is not None else current["chat_word_weight"]
+        resolved_voice = voice_weight if voice_weight is not None else current["voice_minute_weight"]
+
+        if mvp_role is not None:
             from utils.permissions import check_bot_role_position
             valid, warning = check_bot_role_position(interaction.guild, mvp_role)
             if not valid:
                 return await interaction.response.send_message(warning, ephemeral=True)
-        if not 1 <= cycle_hours <= MAX_CYCLE_HOURS:
+        if not 1 <= resolved_cycle <= MAX_CYCLE_HOURS:
             return await interaction.response.send_message(
                 f"Cycle length must be between 1 and {MAX_CYCLE_HOURS} hours.", ephemeral=True)
-        if not (0 <= chat_weight <= MAX_WEIGHT and 0 <= voice_weight <= MAX_WEIGHT):
+        if not (0 <= resolved_chat <= MAX_WEIGHT and 0 <= resolved_voice <= MAX_WEIGHT):
             return await interaction.response.send_message(
                 f"Weights must be between 0 and {MAX_WEIGHT:,}.", ephemeral=True)
         async with aiosqlite.connect(DB_PATH) as db:
@@ -157,25 +168,19 @@ class MVP(commands.Cog):
                     cycle_hours         = excluded.cycle_hours,
                     chat_word_weight    = excluded.chat_word_weight,
                     voice_minute_weight = excluded.voice_minute_weight
-            """, (
-                interaction.guild.id,
-                mvp_role.id if mvp_role else None,
-                announce_channel.id if announce_channel else None,
-                cycle_hours,
-                chat_weight,
-                voice_weight,
-            ))
+            """, (interaction.guild.id, role_id, channel_id,
+                  resolved_cycle, resolved_chat, resolved_voice))
             await db.commit()
 
         embed = discord.Embed(title="MVP System Configured",
                               color=0x57F287)
-        embed.add_field(name="Cycle", value=f"Every {cycle_hours}h")
-        embed.add_field(name="Chat Weight", value=f"{chat_weight}x")
-        embed.add_field(name="Voice Weight", value=f"{voice_weight}x")
-        if mvp_role:
-            embed.add_field(name="MVP Role", value=mvp_role.mention)
-        if announce_channel:
-            embed.add_field(name="Announce", value=announce_channel.mention)
+        embed.add_field(name="Cycle", value=f"Every {resolved_cycle}h")
+        embed.add_field(name="Chat Weight", value=f"{resolved_chat}x")
+        embed.add_field(name="Voice Weight", value=f"{resolved_voice}x")
+        if role_id is not None:
+            embed.add_field(name="MVP Role", value=f"<@&{role_id}>")
+        if channel_id is not None:
+            embed.add_field(name="Announce", value=f"<#{channel_id}>")
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
     @app_commands.command(name="mvp_force",
