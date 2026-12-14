@@ -23,6 +23,34 @@ from utils import command_gating
 from cogs.command_aliases import AliasGateError
 
 
+def _is_prestige_vi_row(row) -> bool:
+    """The one legitimate write a successful VI purchase makes to inventory.
+
+    The merged Prestige design records each successful activation as a single
+    unequipped `Prestige VI` item (item_type='prestige') in the same
+    transaction; a repeat attempt refreshes that same row's updated_at.
+    """
+    return len(row) > 4 and row[3] == "Prestige VI" and row[4] == "prestige"
+
+
+def assert_only_vi_inventory_delta(testcase, before, after) -> None:
+    """Every store except the canonical unequipped VI ownership row is untouched.
+
+    Snapshot comparisons for a SUCCESSFUL purchase must exempt exactly that
+    row — its identity and quantity are asserted, its timestamp may move —
+    and nothing else, so an extra or converted inventory write still fails.
+    """
+    for table in before.keys() - {"prestige_vi_activations",
+                                  "purchase_history", "inventory_items"}:
+        testcase.assertEqual(after[table], before[table])
+    testcase.assertEqual(
+        [r for r in after["inventory_items"] if not _is_prestige_vi_row(r)],
+        [r for r in before["inventory_items"] if not _is_prestige_vi_row(r)])
+    vi_rows = [r for r in after["inventory_items"] if _is_prestige_vi_row(r)]
+    testcase.assertEqual(len(vi_rows), 1,
+                         f"expected exactly one Prestige VI ownership row, got {vi_rows}")
+
+
 class AuthoritativePurchaseTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         await reset_database()
@@ -78,14 +106,18 @@ class AuthoritativePurchaseTests(unittest.IsolatedAsyncioTestCase):
                 execute("UPDATE shop_items SET current_stock=?", (stock,))
                 before = mutation_snapshot()
                 itx = interaction(True)
-                await process_purchase(itx, self.item)
-                after = mutation_snapshot()
-                for table in before.keys() - {"prestige_vi_activations", "purchase_history"}:
-                    self.assertEqual(after[table], before[table])
-                self.assertEqual(rows("SELECT COUNT(*) FROM prestige_vi_activations"), [(1,)])
-                execute("DELETE FROM prestige_vi_activations")
-                itx.response.send_message.assert_awaited_once()
-                self.assertIn("Free", itx.response.send_message.call_args.kwargs["embed"].description)
+                try:
+                    await process_purchase(itx, self.item)
+                    after = mutation_snapshot()
+                    assert_only_vi_inventory_delta(self, before, after)
+                    self.assertEqual(rows("SELECT COUNT(*) FROM prestige_vi_activations"), [(1,)])
+                    itx.response.send_message.assert_awaited_once()
+                    self.assertIn("Free", itx.response.send_message.call_args.kwargs["embed"].description)
+                finally:
+                    # Never let one subtest's activation row leak into the
+                    # next: a failed assertion used to skip this cleanup and
+                    # cascade into unrelated subtest failures.
+                    execute("DELETE FROM prestige_vi_activations")
 
     async def test_unlimited_stock_is_preserved(self):
         execute("UPDATE shop_items SET max_stock=NULL,current_stock=NULL")
@@ -162,8 +194,7 @@ for label, (field, value) in BAD_CANONICAL.items():
                 before = mutation_snapshot()
                 self.assertTrue((await self.buy())["success"])
                 after = mutation_snapshot()
-                for table in before.keys() - {"prestige_vi_activations", "purchase_history"}:
-                    self.assertEqual(after[table], before[table])
+                assert_only_vi_inventory_delta(self, before, after)
             else:
                 await self.rejected()
         return test
@@ -181,8 +212,7 @@ for table, operation in (("shop_items", "UPDATE"), ("economy", "UPDATE"),
                 before = mutation_snapshot()
                 self.assertTrue((await self.buy())["success"])
                 after = mutation_snapshot()
-                for untouched in before.keys() - {"prestige_vi_activations", "purchase_history"}:
-                    self.assertEqual(after[untouched], before[untouched])
+                assert_only_vi_inventory_delta(self, before, after)
             else:
                 await self.rejected()
                 before = mutation_snapshot()

@@ -5,14 +5,17 @@ Prestige is a rank, and a grant never changes what an owned item is.
 Two rules, both driven through the real code on a scratch SQLite database
 (only Discord is stubbed):
 
-  1. PRESTIGE IS A PROGRESSION RANK, NOT AN EQUIPPABLE ITEM.
+  1. PRESTIGE IS A PROGRESSION RANK WHOSE OWNERSHIP IS MANUAL-EQUIP.
      One permanent tier per member on levels.prestige (I-V, bought in
      order), plus a Booster-only VI activation that sits on top of it while
      the boost lasts. Exactly one tier is in effect at a time and it is
      DERIVED from that state: its multipliers are that tier's alone (never
-     combined with a lower tier's), the member wears that tier's role and no
-     other Prestige role, and nothing about Prestige lives in the Inventory
-     or in an equip slot.
+     combined with a lower tier's). Since the merged manual-equip design
+     (Policy A), each purchase records an UNEQUIPPED Prestige inventory
+     item and the member wears that tier's role only through the explicit
+     /inventory equip path — sync never auto-grants or auto-removes I-V,
+     and there is no prestige slot table; the equip flag lives on the
+     inventory row's metadata.
 
   2. ITEM TYPE COLLISIONS.
      inventory_items is one row per (guild, user, item_name). A grant whose
@@ -108,7 +111,8 @@ class PrestigeIsARankTests(unittest.IsolatedAsyncioTestCase):
         return found[0][0] if found else None
 
     # ── architecture ────────────────────────────────────────────────────
-    async def test_prestige_is_stored_as_one_rank_per_member_not_as_items(self):
+    async def test_prestige_is_stored_as_one_rank_with_unequipped_items(self):
+        import json
         seed_member(balance=9000, tier=0)
         for tier in (1, 2, 3):
             execute("UPDATE economy SET balance=9000 WHERE guild_id=? AND user_id=?",
@@ -120,22 +124,46 @@ class PrestigeIsARankTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rows("SELECT prestige FROM levels WHERE guild_id=? "
                               "AND user_id=?", (GUILD, USER)), [(3,)])
         self.assertEqual(await prestige.get_permanent_prestige(GUILD, USER), 3)
-        # Nothing was put in the Inventory and no equip slot was used.
-        self.assertEqual(rows("SELECT * FROM inventory_items"), [])
+        # The merged manual-equip design records each purchased tier as an
+        # UNEQUIPPED Inventory item (the ownership record the /inventory
+        # Prestige tab equips from); the rank itself stays a single value.
+        inv = rows("SELECT item_name, item_type, metadata "
+                   "FROM inventory_items ORDER BY id")
+        self.assertEqual([(n, t) for n, t, _ in inv],
+                         [("Prestige I", "prestige"),
+                          ("Prestige II", "prestige"),
+                          ("Prestige III", "prestige")])
+        self.assertEqual([json.loads(m) for _, _, m in inv],
+                         [{"prestige_tier": 1, "equipped": False},
+                          {"prestige_tier": 2, "equipped": False},
+                          {"prestige_tier": 3, "equipped": False}])
+        entries = await inventory.get_inventory_entries(GUILD, USER)
+        self.assertEqual(sorted(e["item_name"] for e in entries),
+                         ["Prestige I", "Prestige II", "Prestige III"])
+        # No equip slot, no timed holding and no role was consumed by buying:
+        # equipping is a separate, explicit /inventory action.
         self.assertEqual(rows("SELECT * FROM timed_holdings"), [])
         self.assertEqual(rows("SELECT * FROM equipped_roles"), [])
         self.assertEqual(rows("SELECT * FROM equipped_titles"), [])
-        self.assertEqual(await inventory.get_inventory_entries(GUILD, USER), [])
 
-    def test_there_is_no_prestige_equip_surface(self):
-        # No slot table and no equip API: the tier in effect is always derived.
+    def test_prestige_equip_surface_is_the_manual_inventory_path(self):
+        # Equip state lives on the Inventory row's metadata flag; there is no
+        # prestige slot table. The only equip API is the manual /inventory
+        # path (equip_prestige / unequip_prestige in this module, driven by
+        # cogs/wallet.py), exactly as the approved manual-equip design has it.
         tables = {r[0] for r in rows(
             "SELECT name FROM sqlite_master WHERE type='table'")}
         self.assertFalse({t for t in tables if "prestige" in t and "equip" in t})
         self.assertFalse({t for t in tables if t.startswith("equipped_")}
                          - {"equipped_roles", "equipped_titles"})
-        for name in dir(prestige):
-            self.assertNotIn("equip", name.lower())
+        equip_surface = {name for name in dir(prestige)
+                         if "equip" in name.lower()}
+        self.assertEqual(equip_surface,
+                         {"equip_prestige", "unequip_prestige",
+                          "_set_prestige_equipped"})
+        # The generic wallet/inventory equip lists still do not take prestige:
+        # prestige equips through its own ownership-aware path, not the
+        # role-item slot machinery.
         self.assertNotIn("prestige", wallet.EQUIPPABLE_TYPES)
         self.assertNotIn("prestige", inventory.FUNCTIONAL_ITEM_TYPES)
 
@@ -264,30 +292,49 @@ class PrestigeIsARankTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rows("SELECT balance FROM economy WHERE guild_id=? "
                               "AND user_id=?", (GUILD, USER)), [(300,)])
 
-    async def test_member_wears_exactly_the_role_of_the_effective_tier(self):
+    async def test_sync_never_auto_wears_and_effective_tier_stays_derived(self):
         seed_member(balance=9000, tier=1)
         configure_tier_roles()
         listing = seed_listing(tier=6, stock=None)
         member, guild, bot = prestige_world(boosting=True)
 
+        # No Inventory ownership yet: the legacy automatic I-V grant path is
+        # removed by design — sync must not create any role.
         await prestige.sync_prestige_roles(bot, guild, member)
-        self.assertEqual(worn_tier_roles(member), [TIER_ROLES[1]])
+        self.assertEqual(worn_tier_roles(member), [])
+        self.assertEqual(
+            await prestige.get_effective_prestige(GUILD, USER, bot=bot), 1)
 
         await prestige.purchase_prestige(GUILD, USER, 2, 2500)
         await prestige.sync_prestige_roles(bot, guild, member)
-        self.assertEqual(worn_tier_roles(member), [TIER_ROLES[2]])   # I replaced
+        # Ownership rows exist now, but I-V are manual /inventory equip only:
+        # sync still wears nothing while the derived tier changes.
+        self.assertEqual(worn_tier_roles(member), [])
+        self.assertEqual(
+            await prestige.get_effective_prestige(GUILD, USER, bot=bot), 2)
 
         await prestige.activate_booster_prestige(
             GUILD, USER, 0, item_id=listing, bot=bot)
         await prestige.sync_prestige_roles(bot, guild, member)
-        self.assertEqual(worn_tier_roles(member), [TIER_ROLES[6]])   # II replaced
-        self.assertEqual(self.stored_tier(), 2)                      # ...but kept
+        # VI is manual-equip too: a live boost changes the DERIVED tier only.
+        self.assertEqual(worn_tier_roles(member), [])
+        self.assertEqual(
+            await prestige.get_effective_prestige(GUILD, USER, bot=bot), 6)
+        self.assertEqual(self.stored_tier(), 2)                  # permanent kept
 
         member.premium_since = None
         await prestige.sync_prestige_roles(bot, guild, member)
-        self.assertEqual(worn_tier_roles(member), [TIER_ROLES[2]])   # back to II
+        # Confirmed full unboost: sync's VI cleanup removes the stale VI
+        # ownership record (and the VI role if it were worn) — never I-V.
+        self.assertEqual(worn_tier_roles(member), [])
+        self.assertEqual(
+            [r[0] for r in rows(
+                "SELECT item_name FROM inventory_items ORDER BY id")],
+            ["Prestige II"])
+        self.assertEqual(
+            await prestige.get_effective_prestige(GUILD, USER, bot=bot), 2)
 
-    async def test_a_stray_prestige_role_grants_nothing_and_is_removed(self):
+    async def test_a_stray_prestige_role_grants_nothing_and_is_preserved(self):
         seed_member(balance=9000, tier=1)
         configure_tier_roles()
         await prestige.set_prestige_multipliers(GUILD, tiers={
@@ -297,12 +344,17 @@ class PrestigeIsARankTests(unittest.IsolatedAsyncioTestCase):
         member, guild, bot = prestige_world()
         member.roles.append(guild.get_role(TIER_ROLES[4]))   # handed out by hand
 
+        # The rank and its multipliers come from the DB, never from a worn
+        # role: the stray tier-4 role grants nothing.
         self.assertEqual(await prestige.get_effective_prestige(GUILD, USER, bot=bot), 1)
         self.assertEqual(
             await prestige.get_effective_prestige_multipliers(GUILD, USER, bot=bot),
             {"coins": 1.0, "diamonds": 1.0})
+        # And sync performs no blanket removal and no grant: without
+        # Inventory ownership the legacy path is gone, and with ownership
+        # I-V are manual-equip only. The stray stays exactly as handed out.
         await prestige.sync_prestige_roles(bot, guild, member)
-        self.assertEqual(worn_tier_roles(member), [TIER_ROLES[1]])
+        self.assertEqual(worn_tier_roles(member), [TIER_ROLES[4]])
 
     async def test_rank_is_per_member_and_per_guild(self):
         seed_member(balance=9000, tier=0)
