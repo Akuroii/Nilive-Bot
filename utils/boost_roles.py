@@ -77,7 +77,11 @@ async def _config(db, gid):
     if not row:
         return {}, False
     # If both tiers share an ID, tier one is sufficient and losing tier two
-    # must not retire that reward.
+    # must not retire that reward. Either role MAY be Discord's own native,
+    # integration-managed Server Booster role (an admin can point either
+    # config slot at it); is_discord_managed_role() is what guards against
+    # Nero ever granting/removing it in that case -- see observe(),
+    # deliver_pending(), retire_locked() and assignable().
     return {int(rid): level for rid, level in ((row[1], 2), (row[0], 1)) if rid}, bool(row[2])
 
 
@@ -289,8 +293,24 @@ async def reconcile_inactive_locked(guild, uid, rid, session, status, stamp):
         await retire_locked(guild, uid, role, 'role', session=session, reward=True)
 
 
-async def retire_locked(guild, uid, role, label, *, session=None, required_level=None, reward=False):
-    """Retire a reward, colour or Booster-only reaction role under slot_lock."""
+async def retire_locked(guild, uid, role, label, *, session=None, required_level=None,
+                         reward=False, grandfather_unknown=True):
+    """Retire a reward, colour or Booster-only reaction role under slot_lock.
+
+    `grandfather_unknown` controls what happens when the ledger cannot
+    independently confirm the member's current level for a required_level
+    retirement (`known=False` from resolve_effective_booster_level):
+
+    - True (default): keep the role. This protects an ONGOING session where
+      the 2nd-boost system message simply may be missing/deleted/inaccessible
+      -- the member may legitimately have earned it and Nero just can't prove
+      it right now.
+    - False: proceed with retirement. Used only for a session-boundary
+      retirement (a brand-new `session` has started): a fresh session starts
+      with nothing earned, so a held reward from a PRIOR session is not
+      grandfathered across the boundary merely because the new session
+      hasn't (yet, or ever will) accumulate its own 2-boost evidence.
+    """
     rid = role.id
     expected = session if required_level else None
     member = current_member(guild, uid, expected)
@@ -338,7 +358,9 @@ async def retire_locked(guild, uid, role, label, *, session=None, required_level
             return
         if required_level:
             level, known = await resolve_effective_booster_level(guild.id, uid, member=member, db=db)
-            if not known or level >= required_level or level >= rewards.get(rid, required_level):
+            if level >= required_level or level >= rewards.get(rid, required_level):
+                return
+            if not known and grandfather_unknown:
                 return
         if session and rid in rewards:
             previous = await _latest(db, *key[:3])
@@ -353,8 +375,13 @@ async def retire_locked(guild, uid, role, label, *, session=None, required_level
     member = current_member(guild, uid, expected)
     role = assignable(guild, rid)
     live_level, known = _booster_level_for(member)
+    # Only a POSITIVE, fresh reconfirmation (a very-late re-boost to level)
+    # aborts here -- mere uncertainty must not, or this late race check would
+    # silently defeat the ledger-based decision already made above for every
+    # real discord.Member (which never carries a verifiable per-member count,
+    # so `known` is always False for one).
     if (not authorized or not member or not role or not holds(member, rid)
-            or (required_level and (not known or live_level >= required_level))):
+            or (required_level and known and live_level >= required_level)):
         if stamp:
             await _finish(key, 'removing', stamp, 'retired' if member and not holds(member, rid) else 'delivered')
         return

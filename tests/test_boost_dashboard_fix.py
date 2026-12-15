@@ -130,7 +130,7 @@ class BoostDashboardFixTests(unittest.TestCase):
             html=r.get_data(as_text=True)
             self.assertIn("Boost Roles", html)
             # Failure must be visible, not silent
-            self.assertIn("Health check temporarily unavailable", html, "Health failure must show visible safe warning")
+            self.assertIn("connectivity check to Discord is temporarily unavailable", html, "Health failure must show visible safe warning")
 
     def test_boost_stays_200_when_health_raises(self):
         c=client(G1, ADMIN)
@@ -139,7 +139,7 @@ class BoostDashboardFixTests(unittest.TestCase):
             self.assertEqual(r.status_code, 200, "Boost GET must stay 200 even if inspect_dashboard_boost_health raises")
             html=r.get_data(as_text=True)
             self.assertIn("Boost Roles", html)
-            self.assertIn("Health check temporarily unavailable", html)
+            self.assertIn("connectivity check to Discord is temporarily unavailable", html)
 
     def test_api_save_succeeds_even_when_health_raises(self):
         c=client(G1, ADMIN)
@@ -148,7 +148,7 @@ class BoostDashboardFixTests(unittest.TestCase):
             self.assertEqual(r.status_code, 200)
             data=r.get_json()
             self.assertTrue(data.get("success"), "Save must succeed even if diagnostics fail")
-            self.assertIn("Health check temporarily unavailable", str(data.get("warnings", [])) + str(data.get("boost_health", {}).get("warnings", [])))
+            self.assertIn("connectivity check to Discord is temporarily unavailable", str(data.get("warnings", [])) + str(data.get("boost_health", {}).get("warnings", [])))
 
     def test_boost_link_visible_in_nav(self):
         html=open("dashboard/templates/base.html", encoding="utf-8").read()
