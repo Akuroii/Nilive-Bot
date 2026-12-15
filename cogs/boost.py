@@ -7,7 +7,8 @@ from datetime import datetime, timezone
 from utils.permissions import check_bot_role_position
 from utils.equip_engine import slot_lock
 from utils.boost_roles import (
-    assignable, conflicts_with_mvp, current_member, deliver_pending, observe,
+    _config as _boost_rewards_config, _latest as _latest_role_state,
+    assignable, conflicts_with_mvp, current_member, deliver_pending, holds, observe,
     reconcile_inactive_locked, retire_locked, verified_member, warn,
 )
 from utils.emoji import CHECK_EMOJI
@@ -372,6 +373,13 @@ class Boost(commands.Cog):
         session = normalize_premium_since(member.premium_since)
         if not session or not current_member(guild, member.id, session):
             return
+        # Must run BEFORE _sync_rewards(): observe() marks any role the
+        # member already physically holds as "delivered" for the new session
+        # the moment it sees it (it isn't itself re-checking eligibility for
+        # an already-held role) -- which would erase the only signal
+        # (a PRIOR session's delivery record) this holdover check relies on.
+        if config.get("auto_remove_on_unboost", 1):
+            await self._retire_stale_session_holdovers(guild, member, session)
         await self._sync_rewards(guild, member, session, new_session=True)
 
         if channel_id and current_member(guild, member.id, session):
@@ -391,10 +399,63 @@ class Boost(commands.Cog):
                 except Exception as exc:
                     print(f"[BOOST] guild={guild.id} announcement failed: {exc}")
 
+    async def _retire_stale_session_holdovers(self, guild, member, session):
+        """A brand-new boost session starts with nothing earned under it yet.
+
+        Discord never emits an event for a silent 2-boosts -> 1-boost drop
+        within one continuous session, but a member who fully un-boosts and
+        then re-boosts with fewer boosts DOES get a fresh, lower `premium_since`
+        (a real on_member_update fires). If they still physically hold a
+        reward/colour role delivered under the PRIOR session, and this new
+        session's own ledger evidence doesn't independently confirm the tier
+        it requires, retire it now. Unlike a mid-session evidence gap (where
+        a missing/deleted boost message is treated as unconfirmed-but-possible
+        and the role is kept), a session boundary is definitive: nothing is
+        grandfathered across it, so `grandfather_unknown=False` here.
+        """
+        async with aiosqlite.connect(DB_PATH) as db:
+            rewards, auto_remove = await _boost_rewards_config(db, guild.id)
+        if not auto_remove:
+            return
+        for rid, tier in rewards.items():
+            if not holds(member, rid):
+                continue
+            async with aiosqlite.connect(DB_PATH) as db:
+                previous = await _latest_role_state(db, guild.id, member.id, rid)
+            if not previous or previous[0] >= session:
+                continue  # not a holdover -- already tracked under this session, or never tracked
+            role = guild.get_role(rid)
+            if not role:
+                continue
+            await Boost._retire_booster_role(
+                guild, member, role, "2nd-boost role", log_failure=True,
+                session=session, required_level=tier, reward=True,
+                grandfather_unknown=False)
+        for cr in await get_boost_color_roles(guild.id):
+            rid = cr["role_id"]
+            if not holds(member, rid):
+                continue
+            async with aiosqlite.connect(DB_PATH) as db:
+                previous = await _latest_role_state(db, guild.id, member.id, rid)
+            if not previous or previous[0] >= session:
+                continue
+            role = guild.get_role(rid)
+            if not role:
+                continue
+            needed = int(cr.get("requires_boost_level") or 1)
+            await Boost._retire_booster_role(
+                guild, member, role, "colour role", log_failure=True,
+                session=session, required_level=needed,
+                grandfather_unknown=False)
+
     async def _handle_unboost(self, guild, member, boost1_id, boost2_id, config, *, ended_session=None):
         if not config.get("auto_remove_on_unboost", 1):
             return
 
+        # Either role may be Discord's own native, integration-managed Server
+        # Booster role -- _retire_booster_role -> retire_locked ->
+        # assignable() already refuses to touch it via is_discord_managed_role,
+        # so it is safe to include both configured tiers here unconditionally.
         retired = {rid for rid in (boost1_id, boost2_id) if rid}
         for role_id in retired:
             await Boost._retire_booster_role(
@@ -434,7 +495,8 @@ class Boost(commands.Cog):
 
     @staticmethod
     async def _retire_booster_role(guild, member, role, label, *, log_failure=False,
-                                   session=None, required_level=None, reward=False):
+                                   session=None, required_level=None, reward=False,
+                                   grandfather_unknown=True):
         if role is None:
             if log_failure:
                 warn((guild.id, label), f"guild={guild.id} {label} no longer exists")
@@ -442,19 +504,21 @@ class Boost(commands.Cog):
         async with slot_lock(guild.id, member.id):
             try:
                 await retire_locked(guild, member.id, role, label, session=session,
-                                    required_level=required_level, reward=reward)
+                                    required_level=required_level, reward=reward,
+                                    grandfather_unknown=grandfather_unknown)
             except Exception as exc:
                 print(f"[BOOST] guild={guild.id} user={member.id} role={role.id} retirement failed: {exc}")
 
     @staticmethod
     async def _retire_level_dropped_booster_role(
-        guild, member, role, label, *, required_level=2, log_failure=False, reward=False
+        guild, member, role, label, *, required_level=2, log_failure=False, reward=False,
+        grandfather_unknown=True,
     ):
         session = normalize_premium_since(member.premium_since)
         if session:
             await Boost._retire_booster_role(
                 guild, member, role, label, session=session, required_level=required_level,
-                log_failure=log_failure, reward=reward)
+                log_failure=log_failure, reward=reward, grandfather_unknown=grandfather_unknown)
 
     @app_commands.command(name="boost_setup", description="Configure boost roles")
     @app_commands.checks.has_permissions(administrator=True)
