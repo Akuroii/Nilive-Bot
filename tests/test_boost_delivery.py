@@ -285,7 +285,7 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rows('SELECT * FROM member_boost_events'), [])
         self.assertEqual((self.state(), self.state(B2)), ('retired', 'retired'))
 
-    async def test_offline_unboost_already_satisfied_does_not_strip_a_later_manual_grant(self):
+    async def test_offline_unboost_already_satisfied_still_removes_a_later_manual_grant(self):
         await self.start(self.person)
         self.client()
         ended = self.member(at=None)
@@ -293,7 +293,8 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.state(), 'retired')
         ended.roles.append(self.roles[B1])
         await self.scan()
-        ended.remove_roles.assert_not_awaited()
+        # Policy: a manual grant does not exempt a non-booster.
+        ended.remove_roles.assert_awaited_once()
 
     async def test_full_loss_while_offline_and_deterministic_retirement_failure(self):
         await self.start(self.person)

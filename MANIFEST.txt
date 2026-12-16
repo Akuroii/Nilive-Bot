@@ -1,8 +1,15 @@
-# File manifest — /trade security gate (membership age + weekly limit)
-# Base commit: 8019bb352e2f2d1f0a89e2f24b5e5fd0cf2fbfb3 (origin/main)
-# Tested commit: 7b453e3 on local unpushed branch feat/trade-security-gate
-
-README-APPLY.md  (7458 bytes)
-cogs/trade.py  (33460 bytes)
-tests/test_trade_security_gate.py  (9620 bytes)
-utils/trade_engine.py  (19756 bytes)
+Repository: Akuroii/Nilive-Bot
+Original PR head: 9008a25b682c46ee766384e134d30b6b796c4e7a
+Main/base: 2680212d8c361b524c2a088951dd9707306c81bb
+Final commit: b02d950f399b38145d7b2c52c3ae10d20f6a8391
+Changed files (vs original PR head):
+cogs/boost.py
+dashboard/api/misc.py
+dashboard/app.py
+tests/test_boost_dashboard_fix.py
+tests/test_boost_delivery.py
+tests/test_boost_entitlement.py
+tests/test_boost_tier2_followup.py
+tests/test_boost_tier2_session_boundary.py
+utils/boost_roles.py
+Tests (Python 3.11.15, local doubles): dashboard 10, delivery 40, entitlement 20, ledger script 10: OK; event path 16/16, member level 18/18, follow-up 18/18, session boundary 8/8
