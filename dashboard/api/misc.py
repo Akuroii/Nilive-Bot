@@ -258,11 +258,11 @@ def save_settings_boost():
     try:
         health = inspect_dashboard_boost_health(guild_id, scan_state=scan_state)
         if scan_state_failed and not health.get("warnings"):
-            health = {**health, "warnings": ["Health check temporarily unavailable — settings are still saved. Diagnostics will retry."], "status": "unknown"}
+            health = {**health, "warnings": ["The Booster health check is temporarily unavailable. Your settings are saved. Reload the page later to check again."], "status": "unknown"}
     except Exception as exc:
         logging.getLogger(__name__).warning("inspect_dashboard_boost_health failed for guild=%s: %s", guild_id, type(exc).__name__)
         print(f"[BOOST] inspect_dashboard_boost_health failed for guild={guild_id}: {exc}")
-        health = {"warnings": ["Health check temporarily unavailable — settings are still saved. Diagnostics will retry."], "status": "unknown"}
+        health = {"warnings": ["The Booster health check is temporarily unavailable. Your settings are saved. Reload the page later to check again."], "status": "unknown"}
     # Save succeeded even if diagnostics failed — do not mark as failed
     return jsonify({"success": True, "warnings": health.get("warnings", []), "boost_health": health})
 

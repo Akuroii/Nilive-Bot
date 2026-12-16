@@ -2264,12 +2264,12 @@ def config_boost():
         # unavailable, surface a visible safe warning even if inspect itself
         # succeeded with an empty result (e.g. no DISCORD_TOKEN).
         if scan_state_failed and not boost_health.get("warnings"):
-            boost_health = {**boost_health, "warnings": ["Health check temporarily unavailable — settings are still saved. Diagnostics will retry."], "status": "unknown"}
+            boost_health = {**boost_health, "warnings": ["The Booster health check is temporarily unavailable. Your settings are saved. Reload the page later to check again."], "status": "unknown"}
     except Exception as exc:
         logging.getLogger(__name__).warning("inspect_dashboard_boost_health failed for guild=%s: %s", guild_id, type(exc).__name__)
         print(f"[BOOST] inspect_dashboard_boost_health failed for guild={guild_id}: {exc}")
         # Safe, non-sensitive diagnostic message — visible to admin, not internal details
-        boost_health = {"warnings": ["Health check temporarily unavailable — settings are still saved. Diagnostics will retry."], "status": "unknown"}
+        boost_health = {"warnings": ["The Booster health check is temporarily unavailable. Your settings are saved. Reload the page later to check again."], "status": "unknown"}
     ctx        = get_current_user_context()
     return render("config/boost.html",
                   config=config, boost_health=boost_health,
