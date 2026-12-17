@@ -8,9 +8,10 @@ from database import DB_PATH
 from datetime import datetime, timezone
 from utils.permissions import check_bot_role_position
 from utils.equip_engine import slot_lock
+from utils import boost_roles
 from utils.boost_roles import (
     assignable, conflicts_with_mvp, current_member, deliver_pending, enforce, expect_removal, observe, requirements, reset_runtime_state, take_removal,
-    reconcile_inactive_locked, retire_locked, verified_member, warn,
+    managed_roles, reconcile_inactive_locked, retire_locked, session_statuses, verified_member, warn,
 )
 from utils.emoji import CHECK_EMOJI
 from utils.task_lifecycle import ensure_started, wait_until_client_ready
@@ -37,7 +38,24 @@ async def _get_warn_channel_id(guild_id: int) -> int | None:
         row = await (await db.execute(
             "SELECT value FROM guild_settings_kv WHERE guild_id=? AND key='boost:warn_channel_id'",
             (guild_id,))).fetchone()
-    return int(row[0]) if row and row[0] else None
+    if not row or not row[0]:
+        return None
+    try:
+        return int(row[0])
+    except (TypeError, ValueError):
+        warn((guild_id, 'tamper_channel'),
+             f"guild={guild_id} Booster warning channel setting is malformed; ignored")
+        return None
+
+
+def _as_id(raw):
+    """Role/channel snowflakes come back as TEXT from the dashboard forms."""
+    if raw in (None, '', 0, '0'):
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
 
 
 async def get_boost_config(guild_id: int) -> dict:
@@ -47,8 +65,21 @@ async def get_boost_config(guild_id: int) -> dict:
         row = await cursor.fetchone()
         if row:
             cols = [d[0] for d in cursor.description]
-            return dict(zip(cols, row))
+            config = dict(zip(cols, row))
+            # SQLite is dynamically typed and the Dashboard stores picker
+            # values as TEXT while /boost_setup stores integers. Every consumer
+            # (tamper detection, offline retirement, role lookups) compares
+            # these ids against discord.Role.id, so normalize once, here.
+            for key in ('boost1_role_id', 'boost2_role_id', 'boost2_channel_id'):
+                if key in config:
+                    config[key] = _as_id(config[key])
+            return config
     return {}
+
+
+def _configured_rewards(config) -> set[int]:
+    return {rid for rid in (_as_id(config.get('boost1_role_id')),
+                            _as_id(config.get('boost2_role_id'))) if rid}
 
 
 async def _claim_welcome(guild_id, user_id, session, channel_id):
@@ -131,14 +162,14 @@ class Boost(commands.Cog):
         await wait_until_client_ready(self.bot)
 
     async def reconcile_guild_boost_ledger(self, guild) -> dict:
-        """Collect evidence, detect offline removals and recover known pending work."""
+        """Collect evidence, restore documented rewards, retire unearned roles."""
         scan_result = await scan_guild_boost_history(guild)
         config = await get_boost_config(guild.id)
         if not config.get('enabled') or getattr(guild, 'unavailable', False) is True:
             return scan_result
         if scan_result.get('status') == 'incomplete_members':
             warn((guild.id, 'members'), f"guild={guild.id} incomplete member cache; retrying history next pass")
-        rewards = {rid for rid in (config.get('boost1_role_id'), config.get('boost2_role_id')) if rid}
+        rewards = _configured_rewards(config)
         if not rewards:
             await self._reconcile_holders(guild)
             scan_result['booster_summary'] = await summarize_guild_boosters_verification(guild)
@@ -150,7 +181,13 @@ class Boost(commands.Cog):
             if not session:
                 continue
             try:
-                await self._sync_rewards(guild, member, session)
+                # Only a reward the member does NOT hold can be a restoration,
+                # so the extra read is skipped for the common (complete) case.
+                missing = {rid for rid in rewards if not boost_roles.holds(member, rid)}
+                prior = await session_statuses(guild.id, member.id, session, missing) if missing else {}
+                outcomes = await self._sync_rewards(guild, member, session)
+                await self._warn_restorations(guild, member, session, prior, outcomes,
+                                              live=False)
             except Exception as exc:
                 print(f"[BOOST] guild={guild.id} user={member.id} reconciliation failed: {exc}")
         if config.get('auto_remove_on_unboost'):
@@ -375,37 +412,28 @@ class Boost(commands.Cog):
             previous, was_known = _booster_level_for(before)
             level, known = _booster_level_for(after)
             gained = known and level >= 2 and previous < 2
-            tampered = removed.intersection((r for r in (b1, b2) if r))
-            if gained or added or tampered:
-                restored = await self._sync_rewards(
-                    guild, after, session, removed=removed,
-                    earned={2} if gained else (), deliver=(gained or bool(tampered)))
-                for rid in tampered.intersection(restored or ()):
-                    role = guild.get_role(rid)
-                    if role:
-                        await self._notify_admin_tamper(guild, after, role)
-            # Colour roles aren't on the b1/b2 ledger; restore them directly
-            # when a still-eligible member's role was stripped by someone else.
-            if removed and known:
-                for cr in await get_boost_color_roles(guild.id):
-                    rid = cr['role_id']
-                    needed = int(cr.get('requires_boost_level') or 1)
-                    if rid in removed and level >= needed:
-                        role = guild.get_role(rid)
-                        if not role:
-                            continue
-                        try:
-                            await after.add_roles(
-                                role, reason="Nero: restoring colour role removed while still eligible")
-                        except discord.HTTPException as exc:
-                            print(f"[BOOST] guild={guild.id} user={after.id} "
-                                  f"colour role={rid} restore failed: {exc}")
-                            continue
-                        await self._notify_admin_tamper(guild, after, role)
+            tampered = {rid for rid in removed if rid in _configured_rewards(config)}
+            # A verified tier drop (only a wrapper carrying a per-member count
+            # can produce one) needs its own retirement pass even when no role
+            # changed in this event.
+            verified_drop = known and was_known and level < previous
+            if not (gained or added or tampered or verified_drop):
+                return
+            # A reward that was documented as delivered in this session and is
+            # now missing is a RESTORATION, not a first grant: snapshot the
+            # ledger before observe() rewrites it, so a warning can never be
+            # raised for something Nero has not actually restored.
+            prior = (await session_statuses(guild.id, after.id, session, tampered)
+                     if tampered else {})
+            outcomes = await self._sync_rewards(
+                guild, after, session, removed=removed,
+                earned={2} if gained else (), deliver=(gained or bool(tampered)))
+            await self._warn_restorations(guild, after, session, prior, outcomes,
+                                          live=True)
             if known and was_known and level < previous and config.get('auto_remove_on_unboost', 1):
                 if b2 and level < 2:
                     await Boost._retire_level_dropped_booster_role(
-                        guild, after, guild.get_role(int(b2)), '2nd-boost role',
+                        guild, after, guild.get_role(b2), '2nd-boost role',
                         required_level=2, log_failure=True, reward=True)
                 for cr in await get_boost_color_roles(guild.id):
                     needed = int(cr.get('requires_boost_level') or 1)
@@ -417,33 +445,59 @@ class Boost(commands.Cog):
     async def _sync_rewards(self, guild, member, session, *, new_session=False,
                             earned=(), removed=(), deliver=True):
         # Like live ledger evidence, pure observation is serialized by SQLite.
-        # A removal must be able to suppress pending work while its worker
+        # A removal must be able to invalidate pending work while its worker
         # holds slot_lock for a slow REST preflight. Mutations still take it.
         async with aiosqlite.connect(DB_PATH) as db:
             await db.execute('BEGIN IMMEDIATE')
             pending = await observe(db, guild, member.id, session, new_session=new_session,
-                                    earned=earned, removed=removed)
+                                    earned=earned, removed=removed, deliver=deliver)
             await db.commit()
         # Every sync path lands here, so unearned roles are removed (or retried) here.
         await enforce(guild, member.id)
-        delivered = set()
+        outcomes = {}
         if deliver:
             for rid in pending:
-                await self._give_role(guild, member, rid, session=session)
-                delivered.add(rid)
-        return delivered
+                outcomes[rid] = await self._give_role(guild, member, rid, session=session)
+        return outcomes
 
     async def _give_role(self, guild, member, role_id, *, session=None):
+        """Deliver one reserved reward and report what Discord confirmed."""
         if not role_id:
-            return
+            return boost_roles.NOT_PENDING
         session = session or normalize_premium_since(member.premium_since)
         if not session:
-            return
+            return boost_roles.NOT_PENDING
         async with slot_lock(guild.id, member.id):
             try:
-                await deliver_pending(guild, member.id, int(role_id), session)
+                return await deliver_pending(guild, member.id, int(role_id), session)
             except Exception as exc:
                 print(f"[BOOST] guild={guild.id} user={member.id} role={role_id} delivery failed: {exc}")
+                return boost_roles.UNCERTAIN
+
+    async def _warn_restorations(self, guild, member, session, prior, outcomes,
+                                 *, live):
+        """Warn only for a documented delivery whose restoration is confirmed.
+
+        ``prior`` is the pre-pass ledger snapshot; ``outcomes`` is what
+        deliver_pending() actually got back from Discord. A role that was
+        never documented as delivered in this session (first grant), an
+        ambiguous/failed request, or a role Nero did not re-add produces no
+        alert. Warning failures never escape into reconciliation.
+        """
+        for rid, outcome in (outcomes or {}).items():
+            if outcome != boost_roles.DELIVERED:
+                continue
+            if prior.get(int(rid)) != 'delivered':
+                continue
+            role = guild.get_role(int(rid))
+            if role is None:
+                continue
+            try:
+                await self._notify_admin_tamper(guild, member, role,
+                                                restored=True, live=live)
+            except Exception as exc:
+                warn((guild.id, member.id, int(rid), 'alert'),
+                     f"guild={guild.id} user={member.id} role={rid} warning failed: {exc}")
 
     async def _handle_new_boost(self, guild, member, boost1_id, boost2_id, channel_id, config):
         session = normalize_premium_since(member.premium_since)
@@ -472,46 +526,23 @@ class Boost(commands.Cog):
         if not config.get("auto_remove_on_unboost", 1):
             return
 
-        # Either role may be Discord's own native, integration-managed Server
-        # Booster role -- _retire_booster_role -> retire_locked ->
-        # assignable() already refuses to touch it via is_discord_managed_role,
-        # so it is safe to include both configured tiers here unconditionally.
-        retired = {rid for rid in (boost1_id, boost2_id) if rid}
-        for role_id in retired:
-            await Boost._retire_booster_role(
-                guild, member, guild.get_role(int(role_id)), "role", log_failure=True,
-                session=ended_session, reward=True)
-
+        # Every Booster-governed role in one pass: the configured reward tiers,
+        # the self-picked colour roles and the Booster-only Reaction Roles.
+        # Either reward slot may be Discord's own native, integration-managed
+        # Server Booster role -- _retire_booster_role -> retire_locked ->
+        # assignable() refuses to touch it via is_discord_managed_role, so it
+        # is safe to include it here unconditionally. A role that is both a
+        # reward and a colour is retired once.
         async with aiosqlite.connect(DB_PATH) as db:
-            cursor = await db.execute("""
-                SELECT DISTINCT role_id FROM reaction_roles
-                WHERE guild_id = ? AND booster_only = 1
-                UNION
-                SELECT DISTINCT o.role_id FROM reaction_role_select_options o
-                JOIN reaction_role_selects s ON s.id = o.select_id
-                WHERE s.guild_id = ? AND o.booster_only = 1
-            """, (guild.id, guild.id))
-            booster_roles = await cursor.fetchall()
-
-        for (role_id,) in booster_roles:
-            if role_id in retired:
+            managed = await managed_roles(db, guild.id)
+        for rid, info in managed.items():
+            if not boost_roles.holds(member, rid):
                 continue
-            retired.add(role_id)
+            label = boost_roles._label(info)
             await Boost._retire_booster_role(
-                guild, member, guild.get_role(role_id), "booster-only role",
-                log_failure=True)
-
-        # FEATURE (dark-fixes pass #2, boost_color_roles): a self-picked
-        # color role is a boost perk too, so it comes off on unboost
-        # under the same auto_remove_on_unboost setting checked above
-        # (this function already returned early if that's disabled).
-        color_roles = await get_boost_color_roles(guild.id)
-        for cr in color_roles:
-            if cr["role_id"] in retired:
-                continue
-            await Boost._retire_booster_role(
-                guild, member, guild.get_role(cr["role_id"]), "colour role",
-                log_failure=True)
+                guild, member, guild.get_role(rid), label, log_failure=True,
+                session=ended_session if boost_roles.REWARD_KIND in info['kinds'] else None,
+                reward=boost_roles.REWARD_KIND in info['kinds'])
 
     @staticmethod
     async def _retire_booster_role(guild, member, role, label, *, log_failure=False,
@@ -537,75 +568,135 @@ class Boost(commands.Cog):
                 guild, member, role, label, session=session, required_level=required_level,
                 log_failure=log_failure, reward=reward)
 
-    async def _notify_admin_tamper(self, guild, member, role):
-        """A protected Booster role was removed from a still-eligible member
-        and Nero restored it. Identify the actor via the Audit Log when
-        possible and warn the configured channel. Never guesses, never
-        accuses, never alarms about Nero's own expected changes."""
-        dedupe_key = (guild.id, member.id, role.id)
-        now = _time.monotonic()
-        last = _tamper_alerted.get(dedupe_key)
-        if last is not None and now - last < _TAMPER_DEDUPE_SECONDS:
-            return
-        _tamper_alerted[dedupe_key] = now
-        if len(_tamper_alerted) > 4096:
-            _tamper_alerted.pop(next(iter(_tamper_alerted)))
+    async def _notify_admin_tamper(self, guild, member, role, *, restored, live=False):
+        """Report a CONFIRMED restoration of a removed Booster reward role.
 
-        channel_id = await _get_warn_channel_id(guild.id)
-        if not channel_id:
-            return
-        channel = guild.get_channel(channel_id)
-        if (channel is None or not hasattr(channel, 'send')
-                or not channel.permissions_for(guild.me).send_messages):
-            warn((guild.id, 'tamper_channel'),
-                 f"guild={guild.id} configured Booster warning channel {channel_id} unusable")
-            return
+        Callers must pass ``restored=True`` only after Discord confirmed the
+        role is on the member (``deliver_pending`` returned DELIVERED). The
+        actor is attributed from the Audit Log only for a live removal, only
+        when exactly one matching entry is inside a tight window, and never
+        when it is Nero itself. Everything else reports "unknown"; nothing is
+        guessed and nothing is accused. Returns True when a warning was sent.
+        Failure to warn never affects reconciliation (the caller also guards).
+        """
+        try:
+            if not restored:
+                return False
+            dedupe_key = (guild.id, member.id, role.id)
+            now = _time.monotonic()
+            last = _tamper_alerted.get(dedupe_key)
+            if last is not None and now - last < _TAMPER_DEDUPE_SECONDS:
+                return False
+            if len(_tamper_alerted) > 4096:
+                _tamper_alerted.pop(next(iter(_tamper_alerted)))
+            channel_id = await _get_warn_channel_id(guild.id)
+            if not channel_id:
+                return False
+            channel = guild.get_channel(channel_id)
+            me = getattr(guild, 'me', None)
+            usable = (channel is not None and hasattr(channel, 'send')
+                      and me is not None and hasattr(channel, 'permissions_for'))
+            if usable:
+                try:
+                    usable = bool(channel.permissions_for(me).send_messages)
+                except Exception:
+                    usable = False
+            if not usable:
+                warn((guild.id, 'tamper_channel'),
+                     f"guild={guild.id} configured Booster warning channel {channel_id} unusable")
+                return False
 
-        actor = None
-        audit_unavailable = False
+            actor = None
+            audit_unavailable = False
+            if live:
+                # Only a live removal can be correlated with confidence: the
+                # Audit Log entry is written within seconds of the gateway
+                # event. A delayed/offline removal is reported as unattributed
+                # instead of guessing from whatever entry is newest.
+                try:
+                    actor, audit_unavailable = await self._audit_removal_actor(
+                        guild, member, role)
+                except Exception as exc:
+                    audit_unavailable = True
+                    print(f"[BOOST] guild={guild.id} audit log lookup failed: {exc}")
+                if actor is not None and getattr(actor, 'bot', False) and me and actor.id == me.id:
+                    return False  # Nero's own removal is not administrator tampering
+
+            embed = discord.Embed(title="Booster Role Protection", color=0xED4245,
+                                   timestamp=datetime.now(timezone.utc))
+            embed.add_field(name="Member", value=getattr(member, 'mention', str(member.id)),
+                            inline=False)
+            embed.add_field(name="Role", value=getattr(role, 'mention', str(role.id)),
+                            inline=False)
+            if actor is not None:
+                embed.add_field(name="Audit actor",
+                                value=f"{actor.mention} (verified via Audit Log)", inline=False)
+            elif not live:
+                embed.add_field(name="Audit actor",
+                                value="Unknown — the removal was detected by periodic "
+                                      "reconciliation, so the actor cannot be verified",
+                                inline=False)
+            elif audit_unavailable:
+                embed.add_field(name="Audit actor",
+                                value="Unknown — Audit Log is unavailable to Nero "
+                                      "(grant View Audit Log to enable attribution)",
+                                inline=False)
+            else:
+                embed.add_field(name="Audit actor",
+                                value="Unknown — Audit Log could not verify the action",
+                                inline=False)
+            embed.add_field(
+                name="Result",
+                value="The role had been delivered and was removed while the member "
+                      "still qualified. Nero restored it (confirmed by Discord). "
+                      "Configured removal is not a valid opt-out for Booster rewards.",
+                inline=False)
+            try:
+                await channel.send(embed=embed)
+            except Exception as exc:
+                print(f"[BOOST] guild={guild.id} Booster tampering warning send failed: {exc}")
+                return False
+            _tamper_alerted[dedupe_key] = now
+            return True
+        except Exception as exc:
+            print(f"[BOOST] guild={getattr(guild, 'id', '?')} Booster warning path failed: {exc}")
+            return False
+
+    @staticmethod
+    async def _audit_removal_actor(guild, member, role, *, limit=15, max_age=120):
+        """(actor, audit_unavailable) for THIS member and THIS role removal.
+
+        discord.py maps a member_role_update entry's ``$remove`` roles into
+        ``entry.before.roles`` (and ``$add`` into ``entry.after.roles``), so an
+        entry is only accepted when the role is in ``before`` and absent from
+        ``after``. The first such entry wins ONLY if it is inside the window;
+        otherwise attribution stops (unknown) rather than blaming a neighbour.
+        """
+        if not hasattr(guild, 'audit_logs'):
+            return None, True
         try:
             async for entry in guild.audit_logs(
-                    limit=15, action=discord.AuditLogAction.member_role_update):
-                if not entry.target or entry.target.id != member.id:
+                    limit=limit, action=discord.AuditLogAction.member_role_update):
+                target = getattr(entry, 'target', None)
+                if target is None or getattr(target, 'id', None) != member.id:
                     continue
                 before_ids = {r.id for r in (getattr(entry.before, 'roles', None) or [])}
                 after_ids = {r.id for r in (getattr(entry.after, 'roles', None) or [])}
                 if role.id in before_ids and role.id not in after_ids:
-                    age = (datetime.now(timezone.utc) - entry.created_at).total_seconds()
-                    if 0 <= age <= 120:
-                        actor = entry.user
-                    break  # never attribute to the latest entry merely because it's recent
+                    created = getattr(entry, 'created_at', None)
+                    if created is None:
+                        return None, False
+                    age = (datetime.now(timezone.utc) - created).total_seconds()
+                    return (entry.user if 0 <= age <= max_age else None), False
         except discord.Forbidden:
-            audit_unavailable = True
             warn((guild.id, 'audit_log_perm'),
                  f"guild={guild.id} missing View Audit Log permission; "
                  f"Booster tampering actor cannot be verified")
+            return None, True
         except discord.HTTPException as exc:
-            audit_unavailable = True
             print(f"[BOOST] guild={guild.id} audit log lookup failed: {exc}")
-
-        if actor is not None and getattr(actor, 'bot', False) and guild.me and actor.id == guild.me.id:
-            return  # Nero's own removal is not administrator tampering
-
-        embed = discord.Embed(title="Booster Role Protection", color=0xED4245,
-                               timestamp=datetime.now(timezone.utc))
-        embed.add_field(name="Member", value=member.mention, inline=False)
-        embed.add_field(name="Role", value=role.mention, inline=False)
-        if actor is not None:
-            embed.add_field(name="Audit actor", value=f"{actor.mention} (verified)", inline=False)
-        elif audit_unavailable:
-            embed.add_field(name="Audit actor",
-                             value="Unknown — Audit Log is unavailable to Nero", inline=False)
-        else:
-            embed.add_field(name="Audit actor",
-                             value="Unknown — Audit Log could not verify the action", inline=False)
-        embed.add_field(name="Result",
-                         value="The role was removed while the member still qualified. "
-                               "Nero restored the role.", inline=False)
-        try:
-            await channel.send(embed=embed)
-        except discord.HTTPException as exc:
-            print(f"[BOOST] guild={guild.id} Booster tampering warning send failed: {exc}")
+            return None, True
+        return None, False
 
     @app_commands.command(name="boost_warnchannel",
                            description="Set the channel for Booster role tampering warnings")
