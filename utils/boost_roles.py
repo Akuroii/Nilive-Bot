@@ -320,6 +320,13 @@ async def observe(db, guild, uid, session, *, new_session=False, earned=(), remo
             continue  # Nero's own removal/late gateway echo, not an admin opt-out
         elif present:
             target = 'delivered'
+        elif rid in removed and eligible and status == 'delivered':
+            # A verified admin/mod stripped a *confirmed-delivered* reward from
+            # a still-eligible member. Restore it. Scoped to status=='delivered'
+            # so a removal racing an in-flight/pending delivery (no confirmed
+            # grant yet) still falls through to the suppress branch below --
+            # see test_removal_seen_during_pending_preflight_blocks_the_add.
+            target = 'pending'
         elif rid in removed or status == 'delivered':
             target = 'suppressed'  # includes a removal while Nero was offline
         elif status == 'in_flight':

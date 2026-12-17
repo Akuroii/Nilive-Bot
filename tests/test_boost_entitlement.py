@@ -315,14 +315,18 @@ class Entitlement(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("suppressed", await self.status(m))
         self.assertIn(AURA, self.held(m))
 
-    async def test_human_removal_stays_suppressed(self):  # 19
+    async def test_human_removal_of_delivered_role_is_restored(self):  # 19
+        # A confirmed-delivered reward stripped by someone other than Nero,
+        # from a still-eligible member, must be restored -- see the
+        # production Infinity Aura bug this supersedes the old
+        # suppress-forever behavior for.
         m = await self.delivered()
         m.roles = [r for r in m.roles if r.id != AURA]
         await self.update(m, [AURA])
         await self.scan()
         await self.scan()
-        self.assertNotIn(AURA, self.held(m))
-        self.assertEqual(await self.status(m), ["suppressed"])
+        self.assertIn(AURA, self.held(m))
+        self.assertEqual(await self.status(m), ["delivered"])
 
     # -- retry, restart, load ----------------------------------------------
     async def test_failed_then_successful_removal(self):  # 21

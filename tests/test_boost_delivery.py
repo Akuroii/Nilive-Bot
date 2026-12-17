@@ -64,24 +64,37 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
                      'AND role_id=? AND session_premium_since=?', (GUILD, uid, rid, start.isoformat()))
         return found[0][0] if found else None
 
-    async def test_admin_removal_suppresses_both_tiers_despite_messages_and_reconnect(self):
+    async def test_admin_removal_of_delivered_role_restores_a_still_eligible_member(self):
+        # A confirmed-delivered reward stripped by someone other than Nero,
+        # while the member remains eligible, must be restored -- not left
+        # suppressed indefinitely (production bug: Infinity Aura not
+        # restored after an admin manually removed it).
         m = self.person
         msg = self.message(m, 2)
         await self.cog.on_message(msg)
         self.assertEqual((self.state(), self.state(B2)), ('delivered', 'delivered'))
         before = NS(premium_since=START, roles=list(m.roles))
+        baseline_awaits = m.add_roles.await_count
         m.roles.clear()
         await self.cog.on_member_update(before, m)
-        self.assertEqual((self.state(), self.state(B2)), ('suppressed', 'suppressed'))
-        self.client()
-        m = self.member()
-        await self.cog.on_ready()
-        await self.cog.on_message(self.message(m, 2))  # duplicate
-        await self.cog.on_message(self.message(m, 1, seconds=70))  # genuine additional boost
-        await self.start(m)  # redelivered transition, same session
-        await self.scan()
-        m.add_roles.assert_not_awaited()
-        self.assertEqual(await boost_ledger.get_session_boost_count(GUILD, USER, START), (3, True))
+        self.assertEqual((self.state(), self.state(B2)), ('delivered', 'delivered'))
+        self.assertEqual(sorted(r.id for r in m.roles), sorted((B1, B2)))
+        self.assertEqual(m.add_roles.await_count - baseline_awaits, 2)
+        self.assertEqual(await boost_ledger.get_session_boost_count(GUILD, USER, START), (2, True))
+
+    async def test_admin_removal_of_an_ineligible_members_role_stays_suppressed(self):
+        # Contrast case: a member who only ever qualified for tier 1 loses a
+        # tier-2 role they should never have held -- that must stay removed.
+        m = self.person
+        await self.start(m)  # tier 1 only, no boost-count evidence
+        self.assertEqual(self.state(), 'delivered')
+        before = NS(premium_since=START, roles=list(m.roles))
+        # Simulate B2 having been present (e.g. manually granted) then pulled.
+        m.roles.append(self.roles[B2])
+        before2 = NS(premium_since=START, roles=list(m.roles))
+        m.roles.remove(self.roles[B2])
+        await self.cog.on_member_update(before2, m)
+        self.assertEqual(self.state(B2), 'suppressed')
 
     async def test_offline_missing_delivery_suppressed_then_new_offline_session_eligible(self):
         await self.start(self.person)

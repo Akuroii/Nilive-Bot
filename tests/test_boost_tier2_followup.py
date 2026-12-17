@@ -111,7 +111,12 @@ async def main():
     new.roles = [r for r in new.roles if r.id != T.BOOST2_ROLE]
     await cog.on_member_update(before, new)
     await cog.reconcile_guild_boost_ledger(g)
-    T.check("genuine manual removal stays suppressed", not has(new) and await state(2001) == ("suppressed",))
+    # A confirmed-delivered Aura stripped by someone other than Nero, from a
+    # still-eligible member (2001 has confirmed tier-2 evidence), must be
+    # restored -- not left suppressed forever. See the production bug this
+    # supersedes the old suppress-forever behavior for.
+    T.check("genuine manual removal of a delivered role is restored",
+            has(new) and await state(2001) == ("delivered",))
 
     # F2: other sync paths run first
     g, old, new = await setup(2002)
