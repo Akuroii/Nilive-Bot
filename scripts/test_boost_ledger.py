@@ -544,8 +544,12 @@ class BoostLedgerAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         reconciled = await self.cog.reconcile_guild_boost_ledger(self.guild)
         summary = reconciled["booster_summary"]
 
-        # Legacy absence is ambiguous: do not undo a possible admin removal.
-        self.assertEqual(self._held_ids(2003), set())
+        # POLICY CHANGE: tier-1 eligibility is proven by premium_since itself, so
+        # an eligible member with no delivery record gets the tier-1 reward even
+        # when the boost message was deleted (it can never be duplicated, and a
+        # removal is not a valid permanent opt-out). The *count* stays unknown,
+        # so no tier-2 reward is invented -- that is what this test guards.
+        self.assertEqual(self._held_ids(2003), {ROLE_BOOST1_ID})
         # An actual new boost, even with no messages, still grants B1 only.
         before = self._member(2004, None)
         after = self._member(2004, t0.isoformat())
