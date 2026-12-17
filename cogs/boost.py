@@ -1,3 +1,5 @@
+import time as _time
+
 import discord
 from discord.ext import commands, tasks
 from discord import app_commands
@@ -22,6 +24,20 @@ from utils.boost_ledger import (
     scan_guild_boost_history,
     summarize_guild_boosters_verification,
 )
+
+
+# Admin-tampering warning dedupe: suppress a repeat alert for the same
+# guild/member/role within this window (duplicate/delayed gateway events).
+_TAMPER_DEDUPE_SECONDS = 300
+_tamper_alerted: dict[tuple[int, int, int], float] = {}
+
+
+async def _get_warn_channel_id(guild_id: int) -> int | None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        row = await (await db.execute(
+            "SELECT value FROM guild_settings_kv WHERE guild_id=? AND key='boost:warn_channel_id'",
+            (guild_id,))).fetchone()
+    return int(row[0]) if row and row[0] else None
 
 
 async def get_boost_config(guild_id: int) -> dict:
@@ -359,9 +375,33 @@ class Boost(commands.Cog):
             previous, was_known = _booster_level_for(before)
             level, known = _booster_level_for(after)
             gained = known and level >= 2 and previous < 2
-            if gained or added or removed.intersection((b1, b2)):
-                await self._sync_rewards(guild, after, session, removed=removed,
-                                         earned={2} if gained else (), deliver=gained)
+            tampered = removed.intersection((r for r in (b1, b2) if r))
+            if gained or added or tampered:
+                restored = await self._sync_rewards(
+                    guild, after, session, removed=removed,
+                    earned={2} if gained else (), deliver=(gained or bool(tampered)))
+                for rid in tampered.intersection(restored or ()):
+                    role = guild.get_role(rid)
+                    if role:
+                        await self._notify_admin_tamper(guild, after, role)
+            # Colour roles aren't on the b1/b2 ledger; restore them directly
+            # when a still-eligible member's role was stripped by someone else.
+            if removed and known:
+                for cr in await get_boost_color_roles(guild.id):
+                    rid = cr['role_id']
+                    needed = int(cr.get('requires_boost_level') or 1)
+                    if rid in removed and level >= needed:
+                        role = guild.get_role(rid)
+                        if not role:
+                            continue
+                        try:
+                            await after.add_roles(
+                                role, reason="Nero: restoring colour role removed while still eligible")
+                        except discord.HTTPException as exc:
+                            print(f"[BOOST] guild={guild.id} user={after.id} "
+                                  f"colour role={rid} restore failed: {exc}")
+                            continue
+                        await self._notify_admin_tamper(guild, after, role)
             if known and was_known and level < previous and config.get('auto_remove_on_unboost', 1):
                 if b2 and level < 2:
                     await Boost._retire_level_dropped_booster_role(
@@ -386,9 +426,12 @@ class Boost(commands.Cog):
             await db.commit()
         # Every sync path lands here, so unearned roles are removed (or retried) here.
         await enforce(guild, member.id)
+        delivered = set()
         if deliver:
             for rid in pending:
                 await self._give_role(guild, member, rid, session=session)
+                delivered.add(rid)
+        return delivered
 
     async def _give_role(self, guild, member, role_id, *, session=None):
         if not role_id:
@@ -493,6 +536,102 @@ class Boost(commands.Cog):
             await Boost._retire_booster_role(
                 guild, member, role, label, session=session, required_level=required_level,
                 log_failure=log_failure, reward=reward)
+
+    async def _notify_admin_tamper(self, guild, member, role):
+        """A protected Booster role was removed from a still-eligible member
+        and Nero restored it. Identify the actor via the Audit Log when
+        possible and warn the configured channel. Never guesses, never
+        accuses, never alarms about Nero's own expected changes."""
+        dedupe_key = (guild.id, member.id, role.id)
+        now = _time.monotonic()
+        last = _tamper_alerted.get(dedupe_key)
+        if last is not None and now - last < _TAMPER_DEDUPE_SECONDS:
+            return
+        _tamper_alerted[dedupe_key] = now
+        if len(_tamper_alerted) > 4096:
+            _tamper_alerted.pop(next(iter(_tamper_alerted)))
+
+        channel_id = await _get_warn_channel_id(guild.id)
+        if not channel_id:
+            return
+        channel = guild.get_channel(channel_id)
+        if (channel is None or not hasattr(channel, 'send')
+                or not channel.permissions_for(guild.me).send_messages):
+            warn((guild.id, 'tamper_channel'),
+                 f"guild={guild.id} configured Booster warning channel {channel_id} unusable")
+            return
+
+        actor = None
+        audit_unavailable = False
+        try:
+            async for entry in guild.audit_logs(
+                    limit=15, action=discord.AuditLogAction.member_role_update):
+                if not entry.target or entry.target.id != member.id:
+                    continue
+                before_ids = {r.id for r in (getattr(entry.before, 'roles', None) or [])}
+                after_ids = {r.id for r in (getattr(entry.after, 'roles', None) or [])}
+                if role.id in before_ids and role.id not in after_ids:
+                    age = (datetime.now(timezone.utc) - entry.created_at).total_seconds()
+                    if 0 <= age <= 120:
+                        actor = entry.user
+                    break  # never attribute to the latest entry merely because it's recent
+        except discord.Forbidden:
+            audit_unavailable = True
+            warn((guild.id, 'audit_log_perm'),
+                 f"guild={guild.id} missing View Audit Log permission; "
+                 f"Booster tampering actor cannot be verified")
+        except discord.HTTPException as exc:
+            audit_unavailable = True
+            print(f"[BOOST] guild={guild.id} audit log lookup failed: {exc}")
+
+        if actor is not None and getattr(actor, 'bot', False) and guild.me and actor.id == guild.me.id:
+            return  # Nero's own removal is not administrator tampering
+
+        embed = discord.Embed(title="Booster Role Protection", color=0xED4245,
+                               timestamp=datetime.now(timezone.utc))
+        embed.add_field(name="Member", value=member.mention, inline=False)
+        embed.add_field(name="Role", value=role.mention, inline=False)
+        if actor is not None:
+            embed.add_field(name="Audit actor", value=f"{actor.mention} (verified)", inline=False)
+        elif audit_unavailable:
+            embed.add_field(name="Audit actor",
+                             value="Unknown — Audit Log is unavailable to Nero", inline=False)
+        else:
+            embed.add_field(name="Audit actor",
+                             value="Unknown — Audit Log could not verify the action", inline=False)
+        embed.add_field(name="Result",
+                         value="The role was removed while the member still qualified. "
+                               "Nero restored the role.", inline=False)
+        try:
+            await channel.send(embed=embed)
+        except discord.HTTPException as exc:
+            print(f"[BOOST] guild={guild.id} Booster tampering warning send failed: {exc}")
+
+    @app_commands.command(name="boost_warnchannel",
+                           description="Set the channel for Booster role tampering warnings")
+    @app_commands.checks.has_permissions(administrator=True)
+    async def boost_warnchannel(self, interaction: discord.Interaction,
+                                 channel: discord.TextChannel = None):
+        async with aiosqlite.connect(DB_PATH) as db:
+            if channel is None:
+                await db.execute(
+                    "DELETE FROM guild_settings_kv WHERE guild_id=? AND key='boost:warn_channel_id'",
+                    (interaction.guild.id,))
+                await db.commit()
+                return await interaction.response.send_message(
+                    "Booster tampering warnings disabled.", ephemeral=True)
+            if not channel.permissions_for(interaction.guild.me).send_messages:
+                return await interaction.response.send_message(
+                    f"I can't send messages in {channel.mention}.", ephemeral=True)
+            await db.execute("""
+                INSERT INTO guild_settings_kv (guild_id, key, value, updated_at)
+                VALUES (?, 'boost:warn_channel_id', ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(guild_id, key) DO UPDATE SET
+                    value = excluded.value, updated_at = CURRENT_TIMESTAMP
+            """, (interaction.guild.id, str(channel.id)))
+            await db.commit()
+        await interaction.response.send_message(
+            f"Booster tampering warnings will be sent to {channel.mention}.", ephemeral=True)
 
     @app_commands.command(name="boost_setup", description="Configure boost roles")
     @app_commands.checks.has_permissions(administrator=True)
