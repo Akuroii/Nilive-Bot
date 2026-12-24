@@ -288,5 +288,21 @@ Runtime entry points (verified): `start.sh` -> `main.py` (loads `cogs.*` by stri
 | `__init__.py` (root) | repo-root package marker; left alone to avoid changing pytest/import behavior. |
 | root docs referenced from code comments (`CURRENCY_AUDIT.md`, `ALIAS_INVESTIGATION.md`, `DEBUG_GUIDE.md`, `INVENTORY_ACTIVITY_STATUS.md`, `LEVELING_FOLLOWUP_AUDIT.md`, `MANIFEST.md`, `MINIGAMES_V2_PLAN.md`, `STATUS.md`, `XP_PACING_SIMULATION.md`, `STAGING.md`) | referenced by source or still current. |
 | `REVIEW/`, `docs/`, `tools/`, `scripts/` | documentation, probes and harnesses; no dead-module evidence. |
-| `python-Levenshtein` in `requirements.txt` | never imported directly; `thefuzz` may use it as an optional accelerator. Not removed without a production dependency check. |
+| `python-Levenshtein` in `requirements.txt` | not imported by the project, and `thefuzz` 0.22.1 depends only on `rapidfuzz` (verified in a clean venv: `thefuzz` imports and runs without it). Removal looks safe but is a production dependency change, so it is left for a separate PR validated by an image build. (An earlier draft of this manifest wrongly called it a possible `thefuzz` accelerator.) |
 | the 12 rank-card fonts | live runtime assets, moved to `assets/rank_card/fonts/` (the renderer prefers that path; all 11 font names verified to resolve). `varsity_regular.ttf` was the one unreferenced font and is deleted (section A). |
+
+## I. Residual items after final review (2026-12-24)
+
+Base check: `origin/main` was still `bf8a274` (cleanup branch 1 ahead, 0 behind). No integration work was needed. Branches `cleanup/repo-dead-code` (`5ecdaf2`) and `cleanup/final-integration` (cleanup plus a docs/ignore-only follow-up) both exist.
+
+| Item | Class | Evidence / next step |
+|---|---|---|
+| root `phase1_support.py` vs `scripts/phase1_support.py` | Safe to fix, deferred (shared test fixture; owner nod) | Same functions; root is 34 lines shorter and lacks the Guild-Install-gate fixtures. In a scratch copy with root set equal to the scripts version, every consumer (12 root tests + 5 `tests/` files) gave identical exit codes, and the 3 root tests that already fail at baseline fail with identical errors. Fix: replace the root file with the scripts version or a shim. |
+| root vs `scripts/test_shop_options.py` | Requires future investigation | Same test names, different bodies. Root alone asserts that option rows are hidden from the listing and checks direct-buy button ids. Port those assertions into the scripts version, then remove the root file. |
+| `python-Levenshtein` | Safe to fix, deferred | See section H. |
+| test-only dependencies (`pytest`, `playwright`, `bs4`) absent from `requirements.txt` | Requires future investigation | Imported by some tests/scripts; a separate dev requirements file would document them. Not added here. |
+| generated preview PNGs | Safe to fix, **done** | `scripts/test_rank_integration.py` and `scripts/verify_currency_font_color.py` write into the current directory. `.gitignore` now ignores `/preview_p4_*.png`, `/verify_*.png` and `/.cache/`. Several deleted PNGs had no writer left in the repo. |
+| `MINIGAMES_V2_PLAN.md` status | Safe to fix, **done** (note only) | Banner added; original text untouched. Phase 6 and decision conformance remain unverified. |
+| `Discord ring.png`, `mailbox_trimmed.png` | Intentionally preserved | Named fallbacks in `utils/rank_card_renderer.py` (lines 60, 90); unreachable while `assets/rank_card/` is present. |
+| `REVIEW/` (5 patch/diff files plus reports), `docs/history/`, `docs/preserved/` | Intentionally preserved | Historical records and unique unapplied work. |
+| unmerged remote branches | Requires future investigation | 186 remote branches. The recent ones that overlap this cleanup touch only root delivery-note files (upload-style PRs re-adding `MANIFEST.txt`, `README-APPLY.md`, `SHA256SUMS.txt`). Future upload PRs will recreate that root clutter; deliver changes as normal PRs instead. |

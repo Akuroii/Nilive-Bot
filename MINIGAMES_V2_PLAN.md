@@ -1,3 +1,8 @@
+> **Repository status note (added 2026-12-24 during the repo cleanup; the original text below is unchanged).**
+> The "No code has been written" line below predates the implementation: this plan was added in the same commit as Phase 1 code (`2cfd44c`, 2026-08-29).
+> Files for the phases in section 21 now exist — `utils/minigame_store.py`, `utils/minigame_engine.py`, `cogs/minigames.py`, `dashboard/api/minigames.py`, `dashboard/templates/systems/minigames.html` and `minigame_builder.html` — with `scripts/test_minigame_{store,engines,api,migration,spawn}.py` (all five passed in the cleanup baseline).
+> **Not verified from the repository:** whether Phase 6 (production migration and tier-code retirement) happened, and whether every decision D1–D11 matches the code. Reconcile before relying on this plan.
+
 # Minigames v2 — Final Implementation Plan (v2, all decisions locked)
 
 > **Status:** FINAL v2 — presented for the last review before the first code change.

@@ -48,12 +48,12 @@ Facts below come from reading the repository. Statements marked **(owner)** come
 - Tests: `scripts/test_minigame_{api,engines,migration,spawn,store}.py`, `scripts/preview_minigames_dashboard.py` (a preview helper, not a test).
 
 **Status**
-- Minigames have substantial engine, store, API and test code. `MINIGAMES_V2_PLAN.md` still says "No code has been written or modified yet", which is out of date and should be corrected before anyone relies on it.
+- Minigames have substantial engine, store, API and test code. `MINIGAMES_V2_PLAN.md` still says "No code has been written or modified yet", which was out of date when written; a status banner now says so (original text kept). Phase 6 and decision conformance are still unverified.
 - Events are thinner. The dashboard page is read-only, and its own text says events "will be fully configurable in Phase 5".
 - `utils/minigame_engine.py` has abstract hooks that raise `NotImplementedError` (base-class contract, not a gap by itself).
 - **(owner)** the Event System is blocked by a dependency chain: Economy Base Repair -> Economy v2 -> Engines -> Event System. Not verifiable from code.
 
-**Before resuming:** update the plan's status header, decide Events scope, finish the Economy chain first, then build the Events dashboard.
+**Before resuming:** verify Phase 6 and decisions D1–D11 against the code, decide Events scope, finish the Economy chain first, then build the Events dashboard.
 
 ## 4. Other items found during the audit
 
