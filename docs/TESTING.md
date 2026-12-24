@@ -63,7 +63,7 @@ npm test               # scripts/run_js_tests.sh: node --check + every scripts/t
 npm run test:dom       # tests/test_command_groups_ui.js (needs jsdom)
 ```
 
-- `npm test` runs only `scripts/*.js`. Three harnesses fail on `main` and on the pre-cleanup tree alike: `test_dashboard_streak_prestige_mvp.js`, `test_moderation_smooth_navigation.js`, `test_shop_designer_token_catalog.js`.
+- `npm test` runs only `scripts/*.js`. Some harnesses shell out to `python3`, so **activate the project venv first** (`test_shop_designer_token_catalog.js` fails with `No module named 'emoji'` otherwise). With the venv active, two harnesses fail on `main` and on the pre-cleanup tree alike: `test_dashboard_streak_prestige_mvp.js` and `test_moderation_smooth_navigation.js`. Their causes are not investigated.
 - `tests/test_command_shared_editor.js` is not a standalone test: `tests/test_command_groups.py` feeds it JSON on stdin. With jsdom installed that Python file runs 26 tests; without it, 25 pass and 1 is skipped.
 
 ## Generated files

@@ -304,7 +304,7 @@ Base check: `origin/main` was still `bf8a274` when reviewed (cleanup branch 1 ah
 | `python-Levenshtein` removal | Requires a real Docker build. Owner decision. |
 | 17 failing test files | Requires future investigation; recorded in `scripts/test_expectations.txt`. |
 | tests still isolated only by the runner | Running a test file directly can still touch the default `/app/data/nero.db`. Fix per file or with a root `conftest.py`. |
-| `npm test` coverage | Runs only `scripts/*.js`; 3 harnesses fail on `main` and on the pre-cleanup tree. |
+| `npm test` coverage | Runs only `scripts/*.js`; needs the project venv active (some harnesses call `python3`); 2 harnesses fail on `main` and on the pre-cleanup tree. |
 | root-level test files (11) | Could move to `tests/`; not needed. |
 | unmerged remote branches | 186 remote branches. Recent ones overlapping this cleanup touch only root delivery-note files (upload-style PRs). Future upload PRs will recreate that root clutter. |
 | `Discord ring.png`, `mailbox_trimmed.png`, `REVIEW/`, `docs/history/`, `docs/preserved/` | Intentionally preserved. |
