@@ -17,7 +17,11 @@ defaults, because ``database.py`` refuses to import without ``OWNER_ID``.
 
 ``scripts/test_expectations.txt`` records files that are skipped or already
 failing, so a run reports *new* failures separately from known ones.
-Nothing here touches a real database or Discord.
+Isolation: ``database.py`` defaults to the production path ``/app/data/nero.db``
+and many tests do not set their own. So each file runs with DATABASE_PATH and
+STAGING_DATABASE_PATH pointing into a fresh temp directory, NERO_ENVIRONMENT
+reset, and real credentials (DISCORD_TOKEN, client/API secrets, backup dir)
+removed from its environment. Use --no-isolate only if you know why.
 
 Usage (from anywhere):
     python scripts/run_python_tests.py                 # everything
@@ -33,8 +37,10 @@ import argparse
 import ast
 import concurrent.futures as cf
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -75,8 +81,21 @@ def expectations():
     return skip, known
 
 
-def run_one(rel, timeout):
+# Variables that can point a test at real data or real services.
+SCRUB = ("DATABASE_PATH", "STAGING_DATABASE_PATH", "NERO_ENVIRONMENT", "SECONDARY_BACKUP_DIR",
+         "DISCORD_TOKEN", "DISCORD_CLIENT_SECRET", "TWITCH_CLIENT_SECRET", "YOUTUBE_API_KEY",
+         "DASHBOARD_TOKEN_ENCRYPTION_KEYS")
+
+
+def run_one(rel, timeout, isolate=True):
     env = dict(os.environ, PYTHONPATH=str(ROOT), PYTHONDONTWRITEBYTECODE="1")
+    scratch = None
+    if isolate:
+        for name in SCRUB:
+            env.pop(name, None)
+        scratch = tempfile.mkdtemp(prefix="nilive_runner_")
+        env["DATABASE_PATH"] = os.path.join(scratch, "nero.db")
+        env["STAGING_DATABASE_PATH"] = os.path.join(scratch, "nero_staging.db")
     kind = style(rel)
     if kind == "pytest":
         env.setdefault("OWNER_ID", "999999999")
@@ -93,6 +112,9 @@ def run_one(rel, timeout):
         tail = (done.stdout + done.stderr).strip().splitlines()[-1:] or [""]
     except subprocess.TimeoutExpired:
         status, tail = "timeout", [f"timed out after {timeout}s"]
+    finally:
+        if scratch:
+            shutil.rmtree(scratch, ignore_errors=True)
     return rel, kind, status, round(time.time() - t0, 1), tail[0][:100]
 
 
@@ -101,6 +123,8 @@ def main():
     ap.add_argument("words", nargs="*", help="only files whose path contains all words")
     ap.add_argument("-j", "--jobs", type=int, default=1)
     ap.add_argument("--timeout", type=int, default=300, help="per-file seconds")
+    ap.add_argument("--no-isolate", action="store_true",
+                    help="keep DATABASE_PATH and credentials from the environment (not recommended)")
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--results", help="append 'status path' lines; skip files already there")
     ap.add_argument("--budget", type=int, help="stop starting new files after N seconds")
@@ -135,7 +159,7 @@ def main():
             while pending and len(running) < args.jobs and not (
                     args.budget and time.time() - start > args.budget):
                 rel = pending.pop(0)
-                running[pool.submit(run_one, rel, args.timeout)] = rel
+                running[pool.submit(run_one, rel, args.timeout, not args.no_isolate)] = rel
             if not running:
                 break
             finished, _ = cf.wait(running, return_when=cf.FIRST_COMPLETED)
