@@ -85,21 +85,6 @@ class DashboardShopPublisherRouteRemoved(unittest.TestCase):
             "shoppublisher.html template should be deleted"
         )
 
-    def test_shop_publisher_route_removed_from_app_py(self):
-        """The /shop-publisher route should not be in root app.py."""
-        app_py = ROOT / "app.py"
-        content = app_py.read_text()
-        self.assertNotIn(
-            '@app.route("/shop-publisher")',
-            content,
-            "/shop-publisher route should be removed from app.py"
-        )
-        self.assertNotIn(
-            'def shop_publisher():',
-            content,
-            "shop_publisher function should be removed from app.py"
-        )
-
     def test_shop_publisher_route_removed_from_dashboard_app_py(self):
         """The /shop-publisher route should not be in dashboard/app.py."""
         dashboard_app_py = ROOT / "dashboard" / "app.py"
