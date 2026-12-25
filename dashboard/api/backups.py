@@ -124,9 +124,23 @@ def api_trigger_backup():
         _release_backup_slot(info)
         return jsonify({"success": False, "error": str(e)}), 500
 
+    if result.get("remote_ok") is False:
+        # The local backup exists (so the cooldown stays spent — retrying would
+        # only create more local files), but it is NOT off-volume: not a success.
+        err = (result.get("remote") or {}).get("error") or "unknown error"
+        log_action(guild_id, f"Manual backup {result['filename']} created locally; off-volume upload failed", "backups")
+        return jsonify({
+            "success":    False,
+            "local_ok":   True,
+            "filename":   result["filename"],
+            "size_bytes": result["size_bytes"],
+            "error":      f"Local backup created, but the off-volume upload failed: {err}",
+        }), 502
+
     log_action(guild_id, f"Triggered manual backup ({result['filename']})", "backups")
     return jsonify({
         "success":    True,
         "filename":   result["filename"],
         "size_bytes": result["size_bytes"],
+        "off_volume": bool(result.get("remote_ok")),
     })

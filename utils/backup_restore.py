@@ -15,6 +15,86 @@ from pathlib import Path
 
 import aiosqlite
 
+# SQLite sidecar suffixes that sit next to the live database file. A
+# restore/download targeting ANY of these (or the database itself) could
+# corrupt the running database, so they are protected identically.
+LIVE_DATABASE_SUFFIXES = ("", "-wal", "-shm", "-journal")
+
+
+class ProtectedLiveDatabaseError(ValueError):
+    """A restore/download target resolved to the live database or a sidecar.
+
+    Subclasses ValueError so existing invalid-target handling keeps working.
+    Raised regardless of force/confirm_stopped: those flags must never be
+    able to overwrite the live database through a restore path.
+    """
+
+
+def _normalized_absolute(path) -> str:
+    return os.path.normpath(os.path.abspath(os.path.expanduser(str(path))))
+
+
+def _resolved_literal(path) -> str:
+    """Canonical path with symlinks resolved for existing components.
+
+    Path.resolve(strict=False) resolves symlinked files AND symlinked
+    parent directories, and still canonicalizes not-yet-existing tails
+    (e.g. a ``-wal`` suffix or ``missing-dir/../nero.db`` traversal), so
+    aliases cannot disguise the live path.
+    """
+    candidate = Path(os.path.expanduser(str(path)))
+    try:
+        return str(candidate.resolve(strict=False))
+    except (OSError, RuntimeError):
+        return os.path.realpath(str(candidate))
+
+
+def resolve_live_db_path(live_db_path=None) -> str:
+    """The live database path: explicit override, else db_config, else env."""
+    if live_db_path:
+        return str(live_db_path)
+    try:
+        from utils.db_config import DB_PATH as configured_path
+        if configured_path:
+            return str(configured_path)
+    except Exception:
+        pass
+    return os.getenv("DATABASE_PATH", "/app/data/nero.db")
+
+
+def live_database_protected_paths(live_db_path=None) -> frozenset:
+    """Normalized+resolved spellings of the live DB and every sidecar."""
+    live = resolve_live_db_path(live_db_path)
+    protected = set()
+    for suffix in LIVE_DATABASE_SUFFIXES:
+        candidate = live + suffix
+        protected.add(os.path.normcase(_normalized_absolute(candidate)))
+        protected.add(os.path.normcase(_resolved_literal(candidate)))
+    return frozenset(protected)
+
+
+def assert_destination_not_live_database(target, *, live_db_path=None) -> str:
+    """Return the normalized absolute target, or raise ProtectedLiveDatabaseError.
+
+    The comparison runs on both the lexically-normalized absolute path and
+    the symlink-resolved path, so direct paths, relative paths, ``..``
+    traversal, symlinked directories/files, and sidecar filenames
+    (``-wal``/``-shm``/``-journal``) are all caught. Legitimate targets
+    (a separate staging/restored directory) are unaffected.
+    """
+    live = resolve_live_db_path(live_db_path)
+    candidates = {
+        os.path.normcase(_normalized_absolute(target)),
+        os.path.normcase(_resolved_literal(target)),
+    }
+    if candidates & live_database_protected_paths(live):
+        raise ProtectedLiveDatabaseError(
+            f"Refusing to write to the live database path or a SQLite sidecar: "
+            f"{target} (live database: {live}). "
+            f"Restore/download to a separate staging directory instead; "
+            f"this protection cannot be bypassed with force.")
+    return _normalized_absolute(target)
+
 
 async def verify_sqlite_database(path: str) -> dict:
     """Run SQLite's integrity check against a read-only database connection."""
@@ -68,7 +148,8 @@ def _recover_interrupted_restore(dest: str) -> None:
 
 async def restore_sqlite_database(source: str, destination: str, *,
                                   force: bool = False,
-                                  confirm_stopped: bool = False) -> dict:
+                                  confirm_stopped: bool = False,
+                                  live_db_path=None) -> dict:
     """Verify and restore with rollback files for main, WAL and SHM.
 
     Nothing at the destination is touched before both integrity checks pass.
@@ -76,9 +157,17 @@ async def restore_sqlite_database(source: str, destination: str, *,
     (not deleted) into a rollback directory. Any pre-replace exception leaves
     them in place; any replacement exception restores them. A JSON journal lets
     the next invocation recover a process killed in that small critical window.
+
+    The destination may never be the live database or one of its SQLite
+    sidecars (``-wal``/``-shm``/``-journal``), under any spelling/symlink,
+    and ``force`` cannot bypass that check. Restore to a separate staging
+    directory, inspect it, then stop services and move it into place
+    manually if that is really what you intend.
     """
+    # Live-database protection FIRST, before force/confirm handling and
+    # before anything touches the filesystem at the destination.
+    dest = assert_destination_not_live_database(destination, live_db_path=live_db_path)
     src = os.path.abspath(source)
-    dest = os.path.abspath(destination)
     if src == dest:
         raise ValueError("Source and destination must be different paths")
     if os.path.exists(dest) and os.path.samefile(src, dest):
