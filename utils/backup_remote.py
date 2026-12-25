@@ -423,8 +423,10 @@ def apply_retention(cfg: RemoteConfig, *, required_key: str, now: datetime | Non
 def download_backup(cfg: RemoteConfig, key: str, out_path: str, *, force: bool = False,
                     live_db_path=None) -> dict:
     """Fetch ``key``, verify transport + content checksums, gunzip to ``out_path``.
-    Writes via a temp file in the destination directory; on any failure nothing
-    is left at ``out_path``. SQLite integrity_check is the caller's next step.
+    Writes via a private temp directory next to the destination; a failed call
+    installs nothing at ``out_path``. Without ``force`` an existing destination
+    is never overwritten, even one created during the download.
+    SQLite integrity_check is the caller's next step.
 
     ``out_path`` may never be the live database or a SQLite sidecar
     (``-wal``/``-shm``/``-journal``) under any spelling/symlink, and
@@ -439,43 +441,51 @@ def download_backup(cfg: RemoteConfig, key: str, out_path: str, *, force: bool =
         out_path = assert_destination_not_live_database(out_path, live_db_path=live_db_path)
     except ProtectedLiveDatabaseError as exc:
         raise RemoteBackupError(str(exc)) from None
+    exists_message = f"Destination exists: {out_path} (use force)"
     if os.path.exists(out_path) and not force:
-        raise RemoteBackupError(f"Destination exists: {out_path} (use force)")
-    os.makedirs(os.path.dirname(out_path), exist_ok=True)
-    gz_tmp = out_path + ".download.gz"
-    db_tmp = out_path + ".download.part"
-    try:
-        with _sanitized(cfg):
-            client = _client(cfg)
-            head = _head(client, cfg, key)
-            if head is None:
-                raise RemoteBackupError("Remote object not found")
-            client.download_file(cfg.bucket, key, gz_tmp)
-            _, gz_md5, gz_size = _hashes(gz_tmp)
-            if gz_size != head["ContentLength"]:
-                raise RemoteBackupError("Downloaded size differs from remote size")
-            etag = str(head.get("ETag", "")).strip('"')
-            if re.fullmatch(r"[0-9a-f]{32}", etag) and etag != gz_md5:
-                raise RemoteBackupError("Downloaded content does not match ETag")
-            expected = head.get("Metadata", {}).get("src-sha256")
-            if not expected:
-                raise RemoteBackupError("Remote object has no recorded checksum; not a managed backup")
-            sha = hashlib.sha256()
-            with gzip.open(gz_tmp, "rb") as fin, open(db_tmp, "wb") as fout:
-                while chunk := fin.read(_CHUNK):
-                    sha.update(chunk)
-                    fout.write(chunk)
-                fout.flush()
-                os.fsync(fout.fileno())
-            if sha.hexdigest() != expected:
-                raise RemoteBackupError("Decompressed content does not match recorded SHA-256")
+        raise RemoteBackupError(exists_message)
+    parent = os.path.dirname(out_path)
+    os.makedirs(parent, exist_ok=True)
+    # A private (0700), randomly named directory per call: nobody can pre-plant
+    # a symlink at a temp path, and concurrent downloads never share files.
+    with _sanitized(cfg), tempfile.TemporaryDirectory(prefix=".nilive-dl-", dir=parent) as tmp:
+        gz_tmp = os.path.join(tmp, "download.gz")
+        db_tmp = os.path.join(tmp, "download.part")
+        client = _client(cfg)
+        head = _head(client, cfg, key)
+        if head is None:
+            raise RemoteBackupError("Remote object not found")
+        client.download_file(cfg.bucket, key, gz_tmp)
+        _, gz_md5, gz_size = _hashes(gz_tmp)
+        if gz_size != head["ContentLength"]:
+            raise RemoteBackupError("Downloaded size differs from remote size")
+        etag = str(head.get("ETag", "")).strip('"')
+        if re.fullmatch(r"[0-9a-f]{32}", etag) and etag != gz_md5:
+            raise RemoteBackupError("Downloaded content does not match ETag")
+        expected = head.get("Metadata", {}).get("src-sha256")
+        if not expected:
+            raise RemoteBackupError("Remote object has no recorded checksum; not a managed backup")
+        sha = hashlib.sha256()
+        # "x" = O_CREAT|O_EXCL: fails on anything already there, symlinks included.
+        with gzip.open(gz_tmp, "rb") as fin, open(db_tmp, "xb") as fout:
+            while chunk := fin.read(_CHUNK):
+                sha.update(chunk)
+                fout.write(chunk)
+            fout.flush()
+            os.fsync(fout.fileno())
+        if sha.hexdigest() != expected:
+            raise RemoteBackupError("Decompressed content does not match recorded SHA-256")
+        size = os.path.getsize(db_tmp)
+        # Re-check: the destination may have changed while we were downloading.
+        assert_destination_not_live_database(out_path, live_db_path=live_db_path)
+        if force:
             os.replace(db_tmp, out_path)
-            return {"key": key, "path": out_path, "sha256": expected,
-                    "size_bytes": os.path.getsize(out_path)}
-    finally:
-        for leftover in (gz_tmp, db_tmp):
-            with contextlib.suppress(FileNotFoundError):
-                os.remove(leftover)
+        else:
+            try:
+                os.link(db_tmp, out_path)  # atomic, and never overwrites
+            except FileExistsError:
+                raise RemoteBackupError(exists_message) from None
+        return {"key": key, "path": out_path, "sha256": expected, "size_bytes": size}
 
 
 # --------------------------------------------------------------------------- async wrappers

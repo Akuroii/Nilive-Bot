@@ -26,8 +26,10 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -419,6 +421,120 @@ class StagingDownloadTests(_BucketCase):
             br.download_backup(self.cfg, f"{self.cfg.backups_prefix}{local.name}.gz",
                                str(dest), force=True, live_db_path=str(self.live_db))
         self.assertFalse(dest.exists())
+
+
+class DownloadTempFileSafetyTests(_BucketCase):
+    """Planted symlinks, late destination swaps and concurrent downloads."""
+
+    SUFFIXES = ("", "-wal", "-shm", "-journal")
+
+    def setUp(self):
+        self.prod = Path(tempfile.mkdtemp(dir=_TMP.name))
+        self.prod_db = self.prod / "nero.db"
+        self.sentinels = {Path(str(self.prod_db) + s): f"LIVE{s}".encode() * 16
+                          for s in self.SUFFIXES}
+        for path, content in self.sentinels.items():
+            path.write_bytes(content)
+
+    def _upload(self, stamp="20260101_000000_ab000001", value="probe-value"):
+        local = _make_db(self.dir / f"nero_backup_{stamp}.db", value)
+        br.upload_backup(self.cfg, str(local))
+        return local, f"{self.cfg.backups_prefix}{local.name}.gz"
+
+    def _download(self, key, dest, **kw):
+        return br.download_backup(self.cfg, key, str(dest),
+                                  live_db_path=str(self.prod_db), **kw)
+
+    def _assert_live_untouched(self):
+        for path, content in self.sentinels.items():
+            self.assertEqual(path.read_bytes(), content, f"{path} was modified!")
+        self.assertEqual(set(self.prod.iterdir()), set(self.sentinels))
+
+    def test_symlinks_at_old_temp_names_are_never_followed(self):
+        local, key = self._upload()
+        for temp_suffix in (".download.gz", ".download.part"):
+            for target in self.sentinels:
+                with self.subTest(temp=temp_suffix, target=target.name):
+                    staging = Path(tempfile.mkdtemp(dir=self.dir))
+                    dest = staging / "out.db"
+                    planted = Path(str(dest) + temp_suffix)
+                    planted.symlink_to(target)
+                    self._download(key, dest)
+                    self._assert_live_untouched()
+                    self.assertEqual(dest.read_bytes(), local.read_bytes())
+                    self.assertFalse(dest.is_symlink())
+                    # Not ours: left exactly as found.
+                    self.assertEqual(os.readlink(planted), str(target))
+                    self.assertEqual(set(staging.iterdir()), {dest, planted})
+
+    def test_destination_swapped_to_live_symlink_mid_download_is_refused(self):
+        _, key = self._upload()
+        real_fsync = os.fsync
+        for force in (False, True):
+            for target in self.sentinels:
+                with self.subTest(force=force, target=target.name):
+                    staging = Path(tempfile.mkdtemp(dir=self.dir))
+                    dest = staging / "out.db"
+
+                    def swap(fd):
+                        real_fsync(fd)
+                        dest.symlink_to(target)
+
+                    with patch.object(br.os, "fsync", swap), \
+                            self.assertRaisesRegex(br.RemoteBackupError, "live database"):
+                        self._download(key, dest, force=force)
+                    self._assert_live_untouched()
+                    self.assertEqual(set(staging.iterdir()), {dest})  # temps cleaned
+
+    def test_without_force_a_destination_created_mid_download_is_kept(self):
+        _, key = self._upload()
+        dest = self.dir / "staging" / "out.db"
+        real_fsync = os.fsync
+
+        def create(fd):
+            real_fsync(fd)
+            dest.write_bytes(b"someone else")
+
+        with patch.object(br.os, "fsync", create), \
+                self.assertRaisesRegex(br.RemoteBackupError, "Destination exists"):
+            self._download(key, dest)
+        self.assertEqual(dest.read_bytes(), b"someone else")
+        self.assertEqual(list(dest.parent.iterdir()), [dest])
+
+    def _race(self, keys, dest, force):
+        # Both threads must finish writing temps before either one installs.
+        barrier = threading.Barrier(len(keys), timeout=30)
+        real_fsync = os.fsync
+
+        def wait(fd):
+            real_fsync(fd)
+            barrier.wait()
+
+        def run(key):
+            try:
+                return self._download(key, dest, force=force)
+            except br.RemoteBackupError as exc:
+                return exc
+
+        with patch.object(br.os, "fsync", wait), ThreadPoolExecutor(len(keys)) as pool:
+            return list(pool.map(run, keys))
+
+    def test_concurrent_downloads_to_one_destination(self):
+        a, key_a = self._upload("20260101_000000_ab000001", "A" * 5000)
+        b, key_b = self._upload("20260102_000000_ab000002", "B" * 9000)
+        for force in (True, False):
+            with self.subTest(force=force):
+                staging = Path(tempfile.mkdtemp(dir=self.dir))
+                dest = staging / "out.db"
+                results = self._race([key_a, key_b], dest, force)
+                errors = [r for r in results if isinstance(r, Exception)]
+                self.assertEqual(len(errors), 0 if force else 1, errors)
+                if not force:
+                    self.assertIn("Destination exists", str(errors[0]))
+                    winner = next(r for r in results if isinstance(r, dict))
+                    self.assertEqual(br._hashes(str(dest))[0], winner["sha256"])
+                self.assertIn(dest.read_bytes(), (a.read_bytes(), b.read_bytes()))
+                self.assertEqual(list(staging.iterdir()), [dest])
 
 
 class MinFreeMbParsingTests(unittest.TestCase):
