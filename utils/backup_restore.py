@@ -7,6 +7,7 @@ both services, choose a destination explicitly, and pass confirm_stopped=True
 from __future__ import annotations
 
 import os
+import re
 import json
 import shutil
 import uuid
@@ -134,6 +135,49 @@ def _write_journal(journal: str, state: dict) -> None:
             pass
 
 
+def _load_trusted_journal(dest: str, journal: str) -> dict:
+    """Read a restore journal, accepting only what restore itself writes.
+
+    The journal decides what gets moved and deleted, so ``rollback_dir`` must be
+    a real directory, directly beside ``dest``, named for ``dest``. Anything
+    else raises before any file is touched.
+    """
+    def reject(reason: str):
+        raise RuntimeError(
+            f"Untrusted restore journal ({reason}): {journal}. Nothing was "
+            "changed; inspect it and the destination folder by hand.")
+
+    if os.path.islink(journal) or not os.path.isfile(journal):
+        reject("not a regular file")
+    try:
+        with open(journal, encoding="utf-8") as handle:
+            state = json.load(handle)
+    except (ValueError, RecursionError):
+        reject("unreadable JSON")
+    if not isinstance(state, dict) or state.get("destination") != dest:
+        reject("destination mismatch")
+    if state.get("phase") not in ("prepared", "committed"):
+        reject("unknown phase")
+    rollback_dir = state.get("rollback_dir")
+    if not isinstance(rollback_dir, str):
+        reject("rollback_dir missing")
+    name = os.path.basename(rollback_dir)
+    expected = re.escape(f".{os.path.basename(dest)}.restore-") + "[0-9a-f]{32}"
+    # Exact string comparison: no traversal, relative or alternative spellings.
+    if (not re.fullmatch(expected, name)
+            or rollback_dir != os.path.join(os.path.dirname(dest), name)):
+        reject("rollback_dir is not this destination's rollback directory")
+    if os.path.lexists(rollback_dir):
+        if os.path.islink(rollback_dir) or not os.path.isdir(rollback_dir):
+            reject("rollback_dir is not a real directory")
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            saved = os.path.join(rollback_dir, "main" + suffix)
+            if os.path.lexists(saved) and (
+                    os.path.islink(saved) or not os.path.isfile(saved)):
+                reject("rollback file is not a regular file")
+    return state
+
+
 def _recover_interrupted_restore(dest: str) -> None:
     """Roll back a process-killed restore before starting another one.
 
@@ -143,12 +187,9 @@ def _recover_interrupted_restore(dest: str) -> None:
     """
     root = os.path.dirname(dest)
     journal = dest + ".restore-journal.json"
-    if not os.path.exists(journal):
+    if not os.path.lexists(journal):
         return
-    with open(journal, encoding="utf-8") as handle:
-        state = json.load(handle)
-    if state.get("destination") != dest:
-        raise RuntimeError("Restore journal destination mismatch")
+    state = _load_trusted_journal(dest, journal)
     rollback_dir = state["rollback_dir"]
     if state.get("phase") != "committed" and os.path.isdir(rollback_dir):
         for suffix in ("-wal", "-shm", "-journal", ""):

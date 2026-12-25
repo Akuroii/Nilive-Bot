@@ -20,6 +20,7 @@ Run:  python3 scripts/test_backup_remote_hardening.py
 import asyncio
 import contextlib
 import importlib.util
+import json
 import os
 import socket
 import sqlite3
@@ -50,6 +51,7 @@ from moto.server import ThreadedMotoServer  # noqa: E402
 import cogs.backup as backup_mod  # noqa: E402
 import utils.db_config as db_config  # noqa: E402
 from utils import backup_remote as br  # noqa: E402
+from utils import backup_restore as br_restore  # noqa: E402
 from utils.backup_restore import (  # noqa: E402
     ProtectedLiveDatabaseError,
     assert_destination_not_live_database,
@@ -674,6 +676,153 @@ class CliDownloadKeepsPreviousTests(_BucketCase):
                 with self.assertRaisesRegex(br.RemoteBackupError, "sidecar"):
                     self._cli(key, out)
                 self.assertEqual((out.read_bytes(), sidecar.read_bytes()), (before, b"stale"))
+
+
+def _probe_value(path):
+    db = sqlite3.connect(path)
+    try:
+        return db.execute("SELECT value FROM probe").fetchone()[0]
+    finally:
+        db.close()
+
+
+class RestoreJournalTrustTests(unittest.IsolatedAsyncioTestCase):
+    """The journal is input from disk: nothing outside this destination's own
+    rollback directory may ever be moved or deleted because of it."""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(dir=_TMP.name))
+        self.live_db = self.dir / "live.db"
+        self.source = self.dir / "source.db"
+        _make_db(self.source, "new")
+
+    def _case(self):
+        root = Path(tempfile.mkdtemp(dir=self.dir)) / "staging"
+        root.mkdir()
+        dest = _make_db(root / "out.db", "current")
+        return root, dest, Path(f"{dest}.restore-journal.json")
+
+    def _victim(self, path):
+        path.mkdir(parents=True, exist_ok=True)
+        (path / "keep.txt").write_text("keep")
+        (path / "main").write_bytes(b"planted")
+        return path
+
+    def _rollback_name(self, dest):
+        return f".{dest.name}.restore-{uuid.uuid4().hex}"
+
+    async def _restore(self, dest):
+        return await restore_sqlite_database(
+            str(self.source), str(dest), force=True, confirm_stopped=True,
+            live_db_path=str(self.live_db))
+
+    async def _assert_refused(self, dest, journal, victim=None):
+        before = dest.read_bytes()
+        planted = journal.read_bytes()
+        with self.assertRaisesRegex(RuntimeError, "Untrusted restore journal"):
+            await self._restore(dest)
+        self.assertEqual(dest.read_bytes(), before)
+        self.assertEqual(journal.read_bytes(), planted)  # kept for the operator
+        if victim is not None:
+            self.assertEqual((victim / "keep.txt").read_text(), "keep")
+            self.assertEqual((victim / "main").read_bytes(), b"planted")
+
+    async def test_untrusted_rollback_dir_is_refused(self):
+        cases = {
+            "absolute outside": lambda r, d: (v := self._victim(r.parent / "out"), str(v)),
+            "relative": lambda r, d: (v := self._victim(r / "rel"), os.path.relpath(v)),
+            "traversal": lambda r, d: (v := self._victim(r.parent / "trav"), f"{r}/../trav"),
+            "wrong name inside root": lambda r, d: (v := self._victim(r / "data"), str(v)),
+            "other destination": lambda r, d: (
+                v := self._victim(r / f".other.db.restore-{uuid.uuid4().hex}"), str(v)),
+            "nested": lambda r, d: (
+                v := self._victim(r / "sub" / self._rollback_name(d)), str(v)),
+            "destination folder itself": lambda r, d: (self._victim(r), str(r)),
+        }
+        for label, build in cases.items():
+            for phase in ("prepared", "committed"):
+                with self.subTest(label, phase=phase):
+                    root, dest, journal = self._case()
+                    victim, value = build(root, dest)
+                    journal.write_text(json.dumps(
+                        {"destination": str(dest), "rollback_dir": value, "phase": phase}))
+                    await self._assert_refused(dest, journal, victim)
+
+    async def test_symlinked_rollback_dir_is_refused(self):
+        for phase in ("prepared", "committed"):
+            with self.subTest(phase):
+                root, dest, journal = self._case()
+                victim = self._victim(root.parent / "victim")
+                link = root / self._rollback_name(dest)
+                link.symlink_to(victim)
+                journal.write_text(json.dumps(
+                    {"destination": str(dest), "rollback_dir": str(link), "phase": phase}))
+                await self._assert_refused(dest, journal, victim)
+
+    async def test_symlink_inside_rollback_dir_is_not_moved_to_destination(self):
+        self.live_db.write_bytes(b"LIVE")
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            with self.subTest(suffix=suffix):
+                root, dest, journal = self._case()
+                rollback = root / self._rollback_name(dest)
+                rollback.mkdir()
+                (rollback / f"main{suffix}").symlink_to(self.live_db)
+                journal.write_text(json.dumps(
+                    {"destination": str(dest), "rollback_dir": str(rollback),
+                     "phase": "prepared"}))
+                await self._assert_refused(dest, journal)
+                self.assertFalse(dest.is_symlink())
+                self.assertEqual(self.live_db.read_bytes(), b"LIVE")
+
+    async def test_malformed_journal_is_refused(self):
+        root, dest, journal = self._case()
+        good = {"destination": str(dest), "phase": "prepared",
+                "rollback_dir": str(root / self._rollback_name(dest))}
+        bad = ["not json", "[]", "{}", json.dumps({**good, "rollback_dir": 7}),
+               json.dumps({**good, "phase": "other"}),
+               json.dumps({**good, "destination": "/elsewhere"})]
+        for text in bad:
+            with self.subTest(text[:60]):
+                journal.write_text(text)
+                await self._assert_refused(dest, journal)
+
+    async def test_symlinked_journal_is_refused(self):
+        for exists in (True, False):
+            with self.subTest(target_exists=exists):
+                root, dest, journal = self._case()
+                target = root.parent / "elsewhere.json"
+                if exists:
+                    target.write_text("{}")
+                journal.symlink_to(target)
+                before = dest.read_bytes()
+                with self.assertRaisesRegex(RuntimeError, "Untrusted restore journal"):
+                    await self._restore(dest)
+                self.assertEqual(dest.read_bytes(), before)
+                self.assertTrue(journal.is_symlink())
+
+    async def test_genuine_journal_still_recovers(self):
+        for phase in ("prepared", "committed"):
+            with self.subTest(phase):
+                root, dest, journal = self._case()
+                rollback = root / self._rollback_name(dest)
+                rollback.mkdir()
+                _make_db(rollback / "main", "saved")
+                journal.write_text(json.dumps(
+                    {"destination": str(dest), "rollback_dir": str(rollback),
+                     "phase": phase}))
+                real = br_restore.verify_sqlite_database
+                seen = []
+
+                async def spy(path):
+                    if not seen:  # first call happens right after recovery
+                        seen.append(_probe_value(dest))
+                    return await real(path)
+
+                with patch.object(br_restore, "verify_sqlite_database", spy):
+                    await self._restore(dest)
+                self.assertEqual(seen, ["saved" if phase == "prepared" else "current"])
+                self.assertEqual(_probe_value(dest), "new")
+                self.assertEqual(list(root.iterdir()), [dest])
 
 
 class MinFreeMbParsingTests(unittest.TestCase):

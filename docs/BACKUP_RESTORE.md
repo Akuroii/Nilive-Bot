@@ -113,6 +113,8 @@ python3 scripts/backup_bucket.py download --key <prefix>/backups/nero_backup_...
 
 `download` runs `integrity_check` before writing `--out`, so a failed check leaves an existing file as it was. It also refuses a destination with a non-empty `-wal` or `-journal` beside it. `restore_backup.py --force` moves the old `-wal`/`-shm`/`-journal` aside together with the old database. Run only one restore per destination at a time.
 
+If a restore stops with `Untrusted restore journal`, nothing was changed. The `rollback_dir` named in `<dest>.restore-journal.json` must be a real `.<dest name>.restore-<32 hex>` folder beside the destination, holding regular files only. Inspect both by hand before removing the journal; the old database may still be inside that folder.
+
 Before any production restore: stop the bot **and** dashboard; run `restore-test` (and `--compare` against a known-good local DB) before trusting a bucket copy; restore to a staging path with `scripts/restore_backup.py --confirm-stopped`; verify `integrity_check` and spot-check row counts/content; only then move the staged file into place manually and restart services. An older snapshot rolls back all DB state written after it.
 
 Replacing the production database is still the separate, explicit procedure above (`scripts/restore_backup.py`, services stopped).
