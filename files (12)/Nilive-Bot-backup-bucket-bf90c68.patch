@@ -1,0 +1,1651 @@
+diff --git a/cogs/backup.py b/cogs/backup.py
+index b1cd38a..29451e0 100644
+--- a/cogs/backup.py
++++ b/cogs/backup.py
+@@ -1,4 +1,7 @@
++import contextlib
++import datetime as _dt
+ import os
++import threading
+ import time
+ import uuid
+ import shutil
+@@ -10,6 +13,12 @@ from database import DB_PATH
+ from utils.emoji import CHECK_EMOJI
+ from utils.task_lifecycle import ensure_started, wait_until_client_ready
+ from utils.backup_restore import verify_sqlite_database
++from utils import backup_remote
++
++try:  # POSIX only; Windows dev boxes fall back to an in-process lock
++    import fcntl
++except ImportError:  # pragma: no cover
++    fcntl = None
+ 
+ # FEATURE (dark-fixes pass #2): backup_log had a schema (database.py)
+ # with zero implementation anywhere — no backup mechanism existed at
+@@ -48,9 +57,149 @@ KEEP_BACKUPS = 7  # prune anything past the most recent N
+ # actually mounting a second location.
+ SECONDARY_BACKUP_DIR = os.getenv("SECONDARY_BACKUP_DIR", "").strip() or None
+ 
++# --- Off-volume backups (Railway Bucket) -------------------------------------
++# Configured purely through BACKUP_S3_* env vars (see utils/backup_remote.py and
++# docs/BACKUP_RESTORE.md). Unset -> behaviour is exactly as before. Partly set
++# -> treated as configured-but-broken: backups still run, are reported as
++# NOT off-volume, and no local backup is ever pruned.
++#
++# Safety rules enforced here:
++#   * upload only after the local copy passed PRAGMA integrity_check;
++#   * a backup is only reported off-volume after the bucket copy was verified;
++#   * with off-volume configured, a local backup is pruned only if the bucket
++#     provably holds the same content (never on upload failure);
++#   * a new backup is refused if it would leave too little free space on the
++#     volume (a full volume breaks the live database, not just backups).
++MIN_FREE_BYTES_AFTER = int(os.getenv("BACKUP_MIN_FREE_MB", "32")) * 1024 * 1024
++_in_process_lock = threading.Lock()
++
++
++class BackupInProgress(RuntimeError):
++    """Another backup (bot loop, /backup_now or dashboard) is already running."""
++
++
++class BackupSkipped(RuntimeError):
++    """Backup refused to protect the live database (e.g. not enough free disk)."""
++
++
++def _log(level: str, message: str) -> None:
++    print(f"[BACKUP][{level}] {message}", flush=True)
++
++
++@contextlib.contextmanager
++def _exclusive_run():
++    """Non-blocking mutual exclusion across threads AND processes (the dashboard
++    triggers backups from a different process than the bot's daily loop)."""
++    if fcntl is None:
++        if not _in_process_lock.acquire(blocking=False):
++            raise BackupInProgress("A backup is already running")
++        try:
++            yield
++        finally:
++            _in_process_lock.release()
++        return
++    os.makedirs(BACKUP_DIR, exist_ok=True)
++    handle = open(os.path.join(BACKUP_DIR, ".backup.lock"), "a+")
++    try:
++        try:
++            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
++        except OSError:
++            raise BackupInProgress("A backup is already running") from None
++        yield
++    finally:
++        handle.close()  # closing releases the flock
++
++
++def _remote_state():
++    """(config, error). (None, None) = not configured; (None, msg) = broken."""
++    try:
++        return backup_remote.load_config(), None
++    except backup_remote.RemoteConfigError as exc:
++        return None, str(exc)
++
++
++def _check_free_space() -> None:
++    needed = os.path.getsize(DB_PATH)
++    wal = DB_PATH + "-wal"
++    if os.path.exists(wal):
++        needed += os.path.getsize(wal)
++    free = shutil.disk_usage(BACKUP_DIR).free
++    if free < needed + MIN_FREE_BYTES_AFTER:
++        raise BackupSkipped(
++            f"Not enough free space on the volume for a safe backup "
++            f"(free {free:,} B, need {needed + MIN_FREE_BYTES_AFTER:,} B). "
++            f"Existing backups were left untouched.")
++
++
++# The daily loop also fires once on every bot start, so a crash-looping or
++# frequently redeployed bot would otherwise create (and upload) a full backup
++# per restart. Scheduled runs skip when a backup this recent already exists;
++# /backup_now and the dashboard button are never throttled by this.
++MIN_SCHEDULED_INTERVAL = _dt.timedelta(hours=12)
++
++
++async def _latest_backup_age():
++    async with aiosqlite.connect(DB_PATH) as db:
++        row = await (await db.execute("SELECT MAX(created_at) FROM backup_log")).fetchone()
++    if not row or not row[0]:
++        return None
++    try:
++        made = _dt.datetime.strptime(row[0], "%Y-%m-%d %H:%M:%S").replace(tzinfo=_dt.timezone.utc)
++    except ValueError:
++        return None
++    return _dt.datetime.now(_dt.timezone.utc) - made
++
++
++async def _sync_remote(cfg, filename: str, dest_path: str) -> dict:
++    """Upload + verify the new backup, upload any older local backups that have no
++    verified bucket copy yet, then apply retention. Never raises."""
++    out = {"ok": False, "error": None, "key": None, "healed": 0, "retention": None}
++    try:
++        up = await backup_remote.aupload_backup(cfg, dest_path)
++    except Exception as exc:  # noqa: BLE001 - reported, local copy is kept
++        out["error"] = str(exc)[:300]
++        _log("ERROR", f"Off-volume upload of {filename} FAILED: {out['error']}. "
++                      f"Local backup kept; the next run will retry.")
++        return out
++    out.update(ok=True, key=up["key"], status=up["status"])
++
++    try:  # catch up older local backups (e.g. the 7 that predate the bucket)
++        async with aiosqlite.connect(DB_PATH) as db:
++            # No LIMIT: rows past KEEP_BACKUPS are exactly the files kept back
++            # from pruning for lack of a bucket copy; they must get one.
++            rows = await (await db.execute(
++                "SELECT filename FROM backup_log ORDER BY created_at DESC")).fetchall()
++        for (older,) in rows:
++            path = os.path.join(BACKUP_DIR, older)
++            if older == filename or not os.path.isfile(path):
++                continue
++            try:
++                if not (await verify_sqlite_database(path))["ok"]:
++                    _log("ERROR", f"Local backup {older} failed integrity_check; not uploaded")
++                    continue
++                if (await backup_remote.aupload_backup(cfg, path))["status"] == "uploaded":
++                    out["healed"] += 1
++            except Exception as exc:  # noqa: BLE001
++                _log("WARN", f"Catch-up upload of {older} failed: {str(exc)[:200]}")
++    except Exception as exc:  # noqa: BLE001
++        _log("WARN", f"Catch-up scan failed: {str(exc)[:200]}")
++
++    try:
++        out["retention"] = await backup_remote.aapply_retention(cfg, required_key=up["key"])
++    except Exception as exc:  # noqa: BLE001 - backup itself succeeded
++        out["retention_error"] = str(exc)[:300]
++        _log("WARN", f"Off-volume retention skipped: {out['retention_error']}")
++    return out
++
+ 
+ async def _do_backup() -> dict:
++    with _exclusive_run():
++        return await _do_backup_locked()
++
++
++async def _do_backup_locked() -> dict:
+     os.makedirs(BACKUP_DIR, exist_ok=True)
++    _check_free_space()
+     # BUGFIX (caught by testing, not review): strftime at 1-second
+     # resolution collided when two backups landed in the same second
+     # (e.g. /backup_now fired twice quickly) — the second backup
+@@ -106,12 +255,23 @@ async def _do_backup() -> dict:
+                 pass
+             secondary_ok = False
+ 
+-    await _prune_old_backups()
++    remote_cfg, remote_err = _remote_state()
++    remote, remote_ok = None, None
++    if remote_cfg is not None:
++        remote = await _sync_remote(remote_cfg, filename, dest_path)
++        remote_ok = remote["ok"]
++    elif remote_err:
++        remote = {"ok": False, "error": remote_err}
++        remote_ok = False
++        _log("ERROR", f"{remote_err}. Backup is NOT off-volume; local backups are protected from pruning.")
++
++    await _prune_old_backups(remote_cfg, remote_required=remote_cfg is not None or bool(remote_err))
+     return {"filename": filename, "size_bytes": size_bytes,
+-            "secondary_ok": secondary_ok, "verified": True}
++            "secondary_ok": secondary_ok, "verified": True,
++            "remote_ok": remote_ok, "remote": remote}
+ 
+ 
+-async def _prune_old_backups():
++async def _prune_old_backups(remote_cfg=None, remote_required: bool = False):
+     async with aiosqlite.connect(DB_PATH) as db:
+         cursor = await db.execute("""
+             SELECT id, filename FROM backup_log
+@@ -121,6 +281,18 @@ async def _prune_old_backups():
+ 
+         for row_id, filename in rows[KEEP_BACKUPS:]:
+             path = os.path.join(BACKUP_DIR, filename)
++            if remote_required and os.path.exists(path):
++                # Never delete the only copy: keep unless the bucket provably
++                # holds identical content (any error counts as "not confirmed").
++                confirmed = False
++                if remote_cfg is not None:
++                    try:
++                        confirmed = await backup_remote.ais_confirmed(remote_cfg, path)
++                    except Exception as exc:  # noqa: BLE001
++                        _log("WARN", f"Could not confirm off-volume copy of {filename}: {str(exc)[:200]}")
++                if not confirmed:
++                    _log("WARN", f"Keeping local backup {filename}: no verified off-volume copy")
++                    continue
+             try:
+                 if os.path.exists(path):
+                     os.remove(path)
+@@ -151,10 +323,21 @@ class Backup(commands.Cog):
+     @tasks.loop(hours=24)
+     async def daily_backup(self):
+         try:
++            age = await _latest_backup_age()
++            if age is not None and age < MIN_SCHEDULED_INTERVAL:
++                _log("INFO", f"Scheduled backup skipped: newest backup is only {int(age.total_seconds() // 60)} min old")
++                return
+             result = await _do_backup()
+             print(f"[BACKUP] Created {result['filename']} "
+                   f"({result['size_bytes']:,} bytes)"
+-                  + (" [+secondary]" if result.get("secondary_ok") else ""))
++                  + (" [+secondary]" if result.get("secondary_ok") else "")
++                  + (" [+off-volume verified]" if result.get("remote_ok") else ""))
++            if result.get("remote_ok") is False:
++                _log("ERROR", "Daily backup is NOT off-volume (see error above)")
++        except BackupInProgress:
++            _log("WARN", "Daily backup skipped: another backup is already running")
++        except BackupSkipped as e:
++            _log("CRITICAL", str(e))
+         except Exception as e:
+             print(f"[BACKUP] Automated backup failed: {e}")
+ 
+@@ -179,6 +362,17 @@ class Backup(commands.Cog):
+             if SECONDARY_BACKUP_DIR:
+                 sec_note = (f" · secondary copy {CHECK_EMOJI}" if result.get("secondary_ok")
+                             else " · ⚠️ secondary copy FAILED (check logs)")
++            if result.get("remote_ok") is False:
++                err = (result.get("remote") or {}).get("error") or "unknown error"
++                await interaction.followup.send(
++                    f"⚠️ Local backup created: `{result['filename']}` "
++                    f"({result['size_bytes']:,} bytes){sec_note}\n"
++                    f"❌ Off-volume upload FAILED: {err}\n"
++                    f"The local copy is kept and the upload is retried on the next run.",
++                    ephemeral=True)
++                return
++            if result.get("remote_ok"):
++                sec_note += f" · off-volume copy {CHECK_EMOJI} verified"
+             await interaction.followup.send(
+                 f"{CHECK_EMOJI} Backup created: `{result['filename']}` "
+                 f"({result['size_bytes']:,} bytes){sec_note}", ephemeral=True)
+@@ -207,6 +401,11 @@ class Backup(commands.Cog):
+                 if SECONDARY_BACKUP_DIR else
+                 "\n⚠️ No SECONDARY_BACKUP_DIR configured — backups share "
+                 "a volume with the live DB. See cogs/backup.py notes.")
++        remote_cfg, remote_err = _remote_state()
++        if remote_cfg is not None:
++            note += "\nOff-volume: Railway Bucket configured."
++        elif remote_err:
++            note += f"\n⚠️ Off-volume backup misconfigured: {remote_err}"
+         embed.description = "\n".join(
+             f"`{f}` — {s:,} bytes — {c}" for f, s, c in rows) + note
+         await interaction.response.send_message(embed=embed, ephemeral=True)
+diff --git a/dashboard/api/backups.py b/dashboard/api/backups.py
+index f98ed6f..fbd5b3e 100644
+--- a/dashboard/api/backups.py
++++ b/dashboard/api/backups.py
+@@ -124,9 +124,23 @@ def api_trigger_backup():
+         _release_backup_slot(info)
+         return jsonify({"success": False, "error": str(e)}), 500
+ 
++    if result.get("remote_ok") is False:
++        # The local backup exists (so the cooldown stays spent — retrying would
++        # only create more local files), but it is NOT off-volume: not a success.
++        err = (result.get("remote") or {}).get("error") or "unknown error"
++        log_action(guild_id, f"Manual backup {result['filename']} created locally; off-volume upload failed", "backups")
++        return jsonify({
++            "success":    False,
++            "local_ok":   True,
++            "filename":   result["filename"],
++            "size_bytes": result["size_bytes"],
++            "error":      f"Local backup created, but the off-volume upload failed: {err}",
++        }), 502
++
+     log_action(guild_id, f"Triggered manual backup ({result['filename']})", "backups")
+     return jsonify({
+         "success":    True,
+         "filename":   result["filename"],
+         "size_bytes": result["size_bytes"],
++        "off_volume": bool(result.get("remote_ok")),
+     })
+diff --git a/docs/BACKUP_RESTORE.md b/docs/BACKUP_RESTORE.md
+index e1d371b..38ff5a6 100644
+--- a/docs/BACKUP_RESTORE.md
++++ b/docs/BACKUP_RESTORE.md
+@@ -26,7 +26,7 @@ The command verifies the source, copies it through SQLite's online backup API in
+ 
+ - A verified restore establishes SQLite structural integrity, not application-level semantic correctness or Discord state reconciliation.
+ - Restoring an older snapshot rolls back all database-backed state after that snapshot. Review the operational impact before starting services.
+-- Backups on the same volume do not protect against loss of that volume. Configure `SECONDARY_BACKUP_DIR` on independent storage and test access to it.
++- Backups on the same volume do not protect against loss of that volume. Use the off-volume bucket (below) and/or `SECONDARY_BACKUP_DIR` on independent storage, and test access to it.
+ - Automated regression tests create and restore only temporary databases. No production restore or recovery is performed by this change.
+ 
+ ## If a restore is killed mid-run
+@@ -36,3 +36,71 @@ Do NOT start the bot or dashboard in that state: `init_db()` would create a fres
+ empty database. Re-run the same `scripts/restore_backup.py` command first; it
+ detects the journal, rolls the old database (main, WAL and SHM) back into place,
+ and then proceeds.
++
++## Off-volume backups (Railway Bucket)
++
++`cogs/backup.py` can also copy every verified backup to a Railway Bucket (S3 API) via `utils/backup_remote.py`. It is **off until `BACKUP_S3_*` is set**; unset, behaviour is unchanged.
++
++### What happens on each backup (daily loop, `/backup_now`, dashboard button)
++
++1. Another run in progress (any thread/process) → refused (`BackupInProgress`), nothing changes.
++2. Free-space guard: refuse if the volume would be left with less than `BACKUP_MIN_FREE_MB` (default 32) after the backup. A full volume breaks the live database, so skipping a backup is the lesser harm. Existing backups are untouched.
++3. Online SQLite backup → `PRAGMA integrity_check` → `backup_log` row (as before).
++4. Gzip, upload with `Content-MD5`, then verify by `HEAD`: size, ETag (MD5) and the recorded source SHA-256. A key that already holds different content is never overwritten.
++5. Only then is the backup reported as off-volume. Upload failure → reported as **FAILED** (Discord message, dashboard 502, `[BACKUP][ERROR]` log line); the local backup stays.
++6. Older local backups with no bucket copy are verified and uploaded (this uploads the existing seven on the first run).
++7. Retention runs only if the fresh upload appears in a complete listing.
++
++Local pruning (still `KEEP_BACKUPS = 7`) now deletes a file only when the bucket provably holds identical content. A failed upload, a bucket outage or a half-set configuration (`partly configured`) therefore never costs a local backup. The price: during a long outage local files accumulate; the free-space guard is what stops the volume from filling.
++
++### Bucket retention (applied only to `<prefix>/backups/nero_backup_*.db.gz`)
++
++| Rule | Value |
++|---|---|
++| Always keep the newest | 7 backups, whatever their age |
++| Keep every backup younger than | 48 hours (bot restarts and manual runs each make one) |
++| Then the newest of each UTC day, up to | 14 days |
++| Then the newest of each ISO week, up to | 12 weeks |
++| Then the newest of each month, up to | 6 months |
++| Max deletions per run | 10 |
++
++Never touched: keys that do not match the managed name pattern, anything outside `<prefix>/backups/`, and `<prefix>/historical/`. Railway Buckets have no versioning or object lock, so **do not add a bucket lifecycle rule**: it ages out by modification time and would delete every backup if the bot ever stopped uploading.
++
++### Railway configuration (owner steps; nothing here is done by the code)
++
++1. Production environment → Create → **Bucket** (e.g. `nilive-backups`; pick a region near the service, it cannot be changed later). No lifecycle rule.
++2. On service `Nilive-Bot` only (not `Nilive-Bot Copy`) add variables, referencing the bucket's names:
++
++```
++BACKUP_S3_ENDPOINT=${{nilive-backups.ENDPOINT}}
++BACKUP_S3_BUCKET=${{nilive-backups.BUCKET}}
++BACKUP_S3_ACCESS_KEY_ID=${{nilive-backups.ACCESS_KEY_ID}}
++BACKUP_S3_SECRET_ACCESS_KEY=${{nilive-backups.SECRET_ACCESS_KEY}}
++BACKUP_S3_REGION=${{nilive-backups.REGION}}
++```
++
++Optional: `BACKUP_S3_PREFIX` (default `nilive-bot/production/sqlite`; set a different one for any non-production deploy sharing a bucket), `BACKUP_S3_ADDRESSING` (`auto`; use `path` only for a bucket created before Railway's virtual-hosted change), `BACKUP_MIN_FREE_MB` (32).
++3. In the bucket's Credentials tab add **read-only credentials**; use those for restore tests from a workstation.
++
++### Restore from the bucket
++
++```bash
++export BACKUP_S3_ENDPOINT=... BACKUP_S3_BUCKET=... BACKUP_S3_ACCESS_KEY_ID=... BACKUP_S3_SECRET_ACCESS_KEY=...
++python3 scripts/backup_bucket.py status
++python3 scripts/backup_bucket.py list
++# non-destructive validation: downloads to a temp dir, hash + integrity_check, row counts
++python3 scripts/backup_bucket.py restore-test --latest --json
++# fetch a copy (hashes + gunzip + integrity_check); refuses to write over the live DB path
++python3 scripts/backup_bucket.py download --key <prefix>/backups/nero_backup_....db.gz --out /app/data/restored/nero.db
++```
++
++Replacing the production database is still the separate, explicit procedure above (`scripts/restore_backup.py`, services stopped).
++
++### Uploading the existing local and historical snapshots
++
++```bash
++# dry run (default): integrity-checks each file and prints the target key
++python3 scripts/backup_bucket.py upload-existing /app/data/backups
++python3 scripts/backup_bucket.py upload-existing /path/to/pre_migration.db --historical
++# add --apply to upload; nothing local is modified or deleted
++```
+diff --git a/requirements-dev.txt b/requirements-dev.txt
+index dc4f8b9..e13bc7e 100644
+--- a/requirements-dev.txt
++++ b/requirements-dev.txt
+@@ -11,6 +11,7 @@
+ pytest==9.2.0
+ pytest-asyncio==1.5.0       # tests/test_trade_security_gate.py
+ beautifulsoup4==4.15.0      # scripts/test_workstream2_acceptance.py
++moto[server]==5.2.7         # scripts/test_backup_remote.py (local S3 server)
+ 
+ # Optional, NOT validated in the audit environment (no browser available):
+ # browser-driven checks (tests/verify_mvp_boost_browser.py) use playwright and a
+diff --git a/requirements.txt b/requirements.txt
+index e4e52a6..d3fd3f8 100644
+--- a/requirements.txt
++++ b/requirements.txt
+@@ -15,3 +15,5 @@ python-bidi==0.6.11
+ uharfbuzz==0.56.2
+ freetype-py==2.5.1
+ cryptography==51.0.1
++boto3==1.43.127
++botocore==1.43.127
+diff --git a/scripts/backup_bucket.py b/scripts/backup_bucket.py
+new file mode 100644
+index 0000000..4b0d88c
+--- /dev/null
++++ b/scripts/backup_bucket.py
+@@ -0,0 +1,186 @@
++#!/usr/bin/env python3
++"""Operator tool for the off-volume (Railway Bucket) SQLite backups.
++
++Reads BACKUP_S3_* from the environment (never from arguments, never printed).
++Nothing here writes to the live database or deletes anything.
++
++  status                        config check + object count (no secrets shown)
++  list                          managed backups, newest first
++  upload-existing PATH...       dry run by default; --apply to upload local .db
++                                files (each is integrity-checked first).
++                                --historical puts them under <prefix>/historical/
++                                where retention never looks.
++  download --key K --out FILE   verified download (hashes + gunzip); then runs
++                                PRAGMA integrity_check on the result
++  restore-test --latest|--key K download into a temp dir, integrity_check, list
++                                table row counts; --compare FILE checks them
++                                against a local database, --json for a report
++
++Restoring INTO production is deliberately not here: download with this tool,
++then use scripts/restore_backup.py with the services stopped.
++"""
++import argparse
++import asyncio
++import json
++import os
++import sqlite3
++import sys
++import tempfile
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++from utils import backup_remote as br  # noqa: E402
++from utils.backup_restore import verify_sqlite_database  # noqa: E402
++
++
++def _config() -> br.RemoteConfig:
++    try:
++        cfg = br.load_config()
++    except br.RemoteConfigError as exc:
++        raise SystemExit(f"FATAL: {exc}")
++    if cfg is None:
++        raise SystemExit("FATAL: BACKUP_S3_* variables are not set")
++    return cfg
++
++
++def _table_counts(path: str) -> dict:
++    uri = Path(path).resolve().as_uri() + "?mode=ro"
++    with sqlite3.connect(uri, uri=True) as db:
++        tables = [r[0] for r in db.execute(
++            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY 1")]
++        return {t: db.execute(f'SELECT COUNT(*) FROM "{t}"').fetchone()[0] for t in tables}
++
++
++def cmd_status(_a):
++    cfg = _config()
++    objs, ignored = br.list_backups(cfg)
++    print(f"configured: {cfg!r}")
++    print(f"managed backups: {len(objs)} (unrecognised keys ignored: {ignored})")
++    if objs:
++        print(f"newest: {objs[0].name} ({objs[0].taken_at:%Y-%m-%d %H:%M:%S} UTC)")
++        print(f"total stored: {sum(o.size for o in objs):,} bytes")
++
++
++def cmd_list(_a):
++    objs, _ = br.list_backups(_config())
++    for o in objs:
++        print(f"{o.taken_at:%Y-%m-%d %H:%M:%S}  {o.size:>12,}  {o.key}")
++    if not objs:
++        print("no managed backups")
++
++
++def cmd_upload_existing(a):
++    cfg = _config()
++    files = []
++    for p in a.paths:
++        path = Path(p)
++        files += sorted(path.glob("*.db")) if path.is_dir() else [path]
++    if not files:
++        raise SystemExit("no files given")
++    failures = 0
++    for f in files:
++        if not f.is_file():
++            print(f"SKIP  {f}: not a file")
++            failures += 1
++            continue
++        check = asyncio.run(verify_sqlite_database(str(f)))
++        if not check["ok"]:
++            print(f"FAIL  {f.name}: integrity_check failed; not uploaded")
++            failures += 1
++            continue
++        if a.historical:
++            key = f"{cfg.historical_prefix}{f.name}.gz"
++        elif br.BACKUP_NAME_RE.match(f.name):
++            key = br.backup_key(cfg, f.name)
++        else:
++            print(f"SKIP  {f.name}: name is not a managed backup name; use --historical")
++            failures += 1
++            continue
++        if not a.apply:
++            print(f"DRY   {f.name} -> {key} (integrity ok)")
++            continue
++        try:
++            res = br.upload_backup(cfg, str(f), key=key)
++            print(f"{res['status'].upper():8} {f.name} -> {key} ({res['size_bytes']:,} bytes, verified)")
++        except br.RemoteBackupError as exc:
++            print(f"FAIL  {f.name}: {exc}")
++            failures += 1
++    if not a.apply:
++        print("dry run only; re-run with --apply to upload")
++    raise SystemExit(1 if failures else 0)
++
++
++def _download_and_check(cfg, key, out, force):
++    res = br.download_backup(cfg, key, out, force=force)
++    check = asyncio.run(verify_sqlite_database(res["path"]))
++    if not check["ok"]:
++        os.remove(res["path"])
++        raise SystemExit(f"FATAL: downloaded database failed integrity_check: {check['results']}")
++    return res
++
++
++def cmd_download(a):
++    cfg = _config()
++    from utils.db_config import DB_PATH
++    if os.path.abspath(a.out) == os.path.abspath(DB_PATH):
++        raise SystemExit("FATAL: refusing to write onto the live database path")
++    res = _download_and_check(cfg, a.key, a.out, a.force)
++    print(f"downloaded + verified: {res['path']} ({res['size_bytes']:,} bytes, sha256 {res['sha256']})")
++    print("integrity_check: ok. To restore into production use scripts/restore_backup.py with services stopped.")
++
++
++def cmd_restore_test(a):
++    cfg = _config()
++    key = a.key
++    if a.latest:
++        objs, _ = br.list_backups(cfg)
++        if not objs:
++            raise SystemExit("FATAL: no managed backups in the bucket")
++        key = objs[0].key
++    with tempfile.TemporaryDirectory(prefix="nilive-restore-test-") as tmp:
++        res = _download_and_check(cfg, key, os.path.join(tmp, "restored.db"), False)
++        counts = _table_counts(res["path"])
++        report = {"key": key, "bytes": res["size_bytes"], "sha256": res["sha256"],
++                  "integrity_check": "ok", "tables": len(counts), "rows": sum(counts.values())}
++        if a.compare:
++            other = _table_counts(a.compare)
++            diff = {t: (other.get(t), counts.get(t)) for t in sorted(set(other) | set(counts))
++                    if other.get(t) != counts.get(t)}
++            report["compare"] = {"file": a.compare, "identical_row_counts": not diff, "differences": diff}
++        print(json.dumps(report, indent=2) if a.json else
++              "\n".join(f"{k}: {v}" for k, v in report.items()))
++        if a.compare and report["compare"]["differences"]:
++            raise SystemExit(1)
++
++
++def main():
++    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    sub = ap.add_subparsers(dest="cmd", required=True)
++    sub.add_parser("status").set_defaults(fn=cmd_status)
++    sub.add_parser("list").set_defaults(fn=cmd_list)
++    up = sub.add_parser("upload-existing")
++    up.add_argument("paths", nargs="+")
++    up.add_argument("--apply", action="store_true")
++    up.add_argument("--historical", action="store_true")
++    up.set_defaults(fn=cmd_upload_existing)
++    dl = sub.add_parser("download")
++    dl.add_argument("--key", required=True)
++    dl.add_argument("--out", required=True)
++    dl.add_argument("--force", action="store_true")
++    dl.set_defaults(fn=cmd_download)
++    rt = sub.add_parser("restore-test")
++    g = rt.add_mutually_exclusive_group(required=True)
++    g.add_argument("--latest", action="store_true")
++    g.add_argument("--key")
++    rt.add_argument("--compare")
++    rt.add_argument("--json", action="store_true")
++    rt.set_defaults(fn=cmd_restore_test)
++    args = ap.parse_args()
++    try:
++        args.fn(args)
++    except br.RemoteBackupError as exc:
++        raise SystemExit(f"FATAL: {exc}")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/scripts/test_backup_dashboard_api.py b/scripts/test_backup_dashboard_api.py
+new file mode 100644
+index 0000000..d5156b8
+--- /dev/null
++++ b/scripts/test_backup_dashboard_api.py
+@@ -0,0 +1,68 @@
++"""Dashboard /api/backups/trigger must not report success when the off-volume copy failed."""
++import os
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++from unittest.mock import patch
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++_TMP = tempfile.TemporaryDirectory(prefix="nilive-backup-dash-")
++os.environ["DATABASE_PATH"] = os.path.join(_TMP.name, "source.db")
++os.environ["OWNER_ID"] = "999"
++os.environ["SECRET_KEY"] = "test-only-secret-key-not-a-production-credential"
++
++import cogs.backup as backup_mod  # noqa: E402
++import dashboard.api.backups as api  # noqa: E402
++from dashboard.app import app  # noqa: E402
++
++# bypass the auth decorators (covered elsewhere); exercise the view body itself
++_view = api.api_trigger_backup.__wrapped__.__wrapped__
++
++
++class TriggerResponseTests(unittest.TestCase):
++    def call(self, result=None, exc=None):
++        async def fake():
++            if exc:
++                raise exc
++            return result
++        api._last_backup_trigger_at = 0.0
++        with app.test_request_context("/api/backups/trigger", method="POST"), \
++                patch.object(api, "get_session_guild_id", return_value="1"), \
++                patch.object(api, "log_action"), \
++                patch.object(backup_mod, "_do_backup", fake):
++            resp = _view()
++        resp, code = resp if isinstance(resp, tuple) else (resp, 200)
++        return resp.get_json(), code
++
++    def test_remote_failure_is_502_not_success_and_keeps_cooldown(self):
++        body, code = self.call({"filename": "f.db", "size_bytes": 5, "remote_ok": False,
++                                "remote": {"error": "EndpointConnectionError"}})
++        self.assertEqual(code, 502)
++        self.assertFalse(body["success"])
++        self.assertTrue(body["local_ok"])
++        self.assertIn("off-volume upload failed", body["error"])
++        self.assertGreater(api._last_backup_trigger_at, 0, "local file was made; cooldown stays spent")
++
++    def test_verified_remote_is_success(self):
++        body, code = self.call({"filename": "f.db", "size_bytes": 5, "remote_ok": True})
++        self.assertEqual(code, 200)
++        self.assertTrue(body["success"] and body["off_volume"])
++
++    def test_not_configured_is_success_without_off_volume(self):
++        body, code = self.call({"filename": "f.db", "size_bytes": 5, "remote_ok": None})
++        self.assertEqual(code, 200)
++        self.assertFalse(body["off_volume"])
++
++    def test_backup_error_is_500_and_releases_cooldown(self):
++        body, code = self.call(exc=backup_mod.BackupInProgress("A backup is already running"))
++        self.assertEqual(code, 500)
++        self.assertFalse(body["success"])
++        self.assertEqual(api._last_backup_trigger_at, 0.0)
++
++
++if __name__ == "__main__":
++    try:
++        unittest.main(verbosity=2)
++    finally:
++        _TMP.cleanup()
+diff --git a/scripts/test_backup_remote.py b/scripts/test_backup_remote.py
+new file mode 100644
+index 0000000..14a190f
+--- /dev/null
++++ b/scripts/test_backup_remote.py
+@@ -0,0 +1,570 @@
++"""Off-volume (Railway Bucket) backup: upload verification, failure handling,
++retention, duplicate runs, credentials handling and restore validation.
++
++The S3 side is a real HTTP S3 server (moto's ThreadedMotoServer) on 127.0.0.1,
++so the real boto3/botocore stack, checksums and endpoint handling are exercised.
++No Railway account, bucket or production data is touched.
++
++Run:  python scripts/test_backup_remote.py      (needs requirements-dev.txt)
++"""
++import asyncio
++import contextlib
++import gzip
++import io
++import json
++import os
++import socket
++import sqlite3
++import subprocess
++import sys
++import tempfile
++import unittest
++import uuid
++from datetime import datetime, timedelta, timezone
++from pathlib import Path
++from unittest.mock import patch
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++_TMP = tempfile.TemporaryDirectory(prefix="nilive-backup-remote-")
++os.environ["DATABASE_PATH"] = os.path.join(_TMP.name, "source.db")
++os.environ["OWNER_ID"] = "999"
++os.environ["SECRET_KEY"] = "test-only-secret-key-not-a-production-credential"
++for _k in [k for k in os.environ if k.startswith("BACKUP_S3_")]:
++    del os.environ[_k]
++
++import aiosqlite  # noqa: E402
++import boto3  # noqa: E402
++from moto.server import ThreadedMotoServer  # noqa: E402
++
++import database  # noqa: E402
++import cogs.backup as backup_mod  # noqa: E402
++from utils import backup_remote as br  # noqa: E402
++from utils.backup_restore import verify_sqlite_database  # noqa: E402
++
++SECRET = "TEST-SECRET-must-never-appear-anywhere-9f3a"
++ACCESS = "TESTACCESSKEYID123"
++_server = None
++_endpoint = None
++
++
++def _free_port():
++    with socket.socket() as s:
++        s.bind(("127.0.0.1", 0))
++        return s.getsockname()[1]
++
++
++def setUpModule():
++    global _server, _endpoint
++    port = _free_port()
++    _server = ThreadedMotoServer(ip_address="127.0.0.1", port=port, verbose=False)
++    _server.start()
++    _endpoint = f"http://127.0.0.1:{port}"
++    asyncio.run(database.init_db())
++
++
++def tearDownModule():
++    _server.stop()
++    _TMP.cleanup()
++
++
++def _admin_client():
++    return boto3.client("s3", endpoint_url=_endpoint, region_name="us-east-1",
++                        aws_access_key_id=ACCESS, aws_secret_access_key=SECRET)
++
++
++def _env(bucket, **over):
++    env = {"BACKUP_S3_ENDPOINT": _endpoint, "BACKUP_S3_BUCKET": bucket,
++           "BACKUP_S3_ACCESS_KEY_ID": ACCESS, "BACKUP_S3_SECRET_ACCESS_KEY": SECRET,
++           "BACKUP_S3_REGION": "auto"}
++    env.update(over)
++    return env
++
++
++def _make_db(path, rows=("alpha", "βeta-✓")):
++    with sqlite3.connect(path) as db:
++        db.execute("CREATE TABLE IF NOT EXISTS probe(value TEXT)")
++        db.executemany("INSERT INTO probe VALUES (?)", [(r,) for r in rows])
++
++
++class ConfigTests(unittest.TestCase):
++    def test_unset_means_not_configured(self):
++        self.assertIsNone(br.load_config({}))
++
++    def test_partial_config_fails_closed_without_leaking_values(self):
++        with self.assertRaises(br.RemoteConfigError) as ctx:
++            br.load_config({"BACKUP_S3_ENDPOINT": "https://t3.storageapi.dev",
++                            "BACKUP_S3_BUCKET": "b", "BACKUP_S3_ACCESS_KEY_ID": ACCESS})
++        msg = str(ctx.exception)
++        self.assertIn("BACKUP_S3_SECRET_ACCESS_KEY", msg)
++        self.assertNotIn(ACCESS, msg)
++
++    def test_invalid_values_rejected(self):
++        base = _env("b", BACKUP_S3_ENDPOINT="https://t3.storageapi.dev")
++        for bad in ({"BACKUP_S3_ENDPOINT": "http://example.com"},
++                    {"BACKUP_S3_ENDPOINT": "ftp://x"},
++                    {"BACKUP_S3_PREFIX": "a/../b"},
++                    {"BACKUP_S3_ADDRESSING": "weird"}):
++            with self.subTest(bad=bad), self.assertRaises(br.RemoteConfigError):
++                br.load_config({**base, **bad})
++
++    def test_repr_hides_credentials(self):
++        cfg = br.load_config(_env("b", BACKUP_S3_ENDPOINT="https://t3.storageapi.dev"))
++        text = repr(cfg) + str(cfg)
++        self.assertNotIn(SECRET, text)
++        self.assertNotIn(ACCESS, text)
++
++
++def _obj(days_old, now, n=0):
++    ts = now - timedelta(days=days_old)
++    name = f"nero_backup_{ts:%Y%m%d_%H%M%S}_{n:08x}.db"
++    return br.RemoteObject(f"p/backups/{name}.gz", name, ts, 1)
++
++
++class RetentionSelectionTests(unittest.TestCase):
++    now = datetime(2026, 12, 25, 12, 0, tzinfo=timezone.utc)
++
++    def test_never_deletes_when_at_or_below_min_keep(self):
++        objs = [_obj(d, self.now) for d in (400, 500, 600, 700, 800, 900, 1000)]
++        self.assertEqual(br.select_deletions(objs, self.now), [])
++
++    def test_newest_min_keep_survive_even_when_ancient(self):
++        objs = [_obj(700 + i, self.now) for i in range(10)]
++        doomed = {o.key for o in br.select_deletions(objs, self.now)}
++        newest7 = {o.key for o in sorted(objs, key=lambda o: o.taken_at, reverse=True)[:7]}
++        self.assertEqual(len(doomed), 3)
++        self.assertFalse(doomed & newest7)
++
++    def test_tiers_daily_weekly_monthly(self):
++        objs = [_obj(d, self.now, d) for d in range(0, 200)]
++        policy = br.RetentionPolicy(max_deletes=10_000)
++        doomed = {o.key for o in br.select_deletions(objs, self.now, policy)}
++        kept = [o for o in objs if o.key not in doomed]
++        ages = sorted((self.now - o.taken_at).days for o in kept)
++        self.assertTrue(set(range(0, 15)) <= set(ages), "one backup per day for 14 days is kept")
++        self.assertLess(len(kept), 45, "older history is thinned out")
++        self.assertIn(0, ages)
++        self.assertGreater(max(ages), 150, "monthly tier keeps long history")
++
++    def _same_day(self, days_ago, count, tag):
++        """`count` backups made on one UTC day, newest has the highest index."""
++        base = (self.now - timedelta(days=days_ago)).replace(hour=1, minute=0, second=0)
++        out = []
++        for n in range(count):
++            ts = base + timedelta(minutes=n)
++            name = f"nero_backup_{ts:%Y%m%d_%H%M%S}_{tag:04x}{n:04x}.db"
++            out.append(br.RemoteObject(f"p/backups/{name}.gz", name, ts, 1))
++        return out
++
++    def test_restart_spam_is_thinned_after_48h_but_newest_seven_survive(self):
++        policy = br.RetentionPolicy(max_deletes=100)
++        recent = [br.RemoteObject(f"p/backups/r{i}.gz", f"nero_backup_20261225_11{i:04d}_{i:08x}.db",
++                                  self.now - timedelta(minutes=i), 1) for i in range(1, 6)]
++        old = self._same_day(5, 8, 1)  # 8 backups on one day, five days ago
++        doomed = {o.key for o in br.select_deletions(recent + old, self.now, policy)}
++        self.assertTrue(all(o.key not in doomed for o in recent), "everything < 48h is kept")
++        # newest 7 overall = 5 recent + the 2 newest of the old day; the other 6 go
++        self.assertEqual({o.key for o in old if o.key in doomed}, {o.key for o in old[:6]})
++
++    def test_many_same_day_backups_collapse_to_the_protected_newest(self):
++        policy = br.RetentionPolicy(max_deletes=100)
++        recent = [br.RemoteObject(f"p/backups/r{i}.gz", f"nero_backup_20261225_11{i:04d}_{i:08x}.db",
++                                  self.now - timedelta(minutes=i), 1) for i in range(1, 4)]
++        many = self._same_day(5, 20, 2)
++        doomed = {o.key for o in br.select_deletions(recent + many, self.now, policy)}
++        survivors = [o for o in many if o.key not in doomed]
++        self.assertEqual(len(survivors), 4, "7 protected = 3 recent + 4 newest of that day; 16 thinned")
++        self.assertEqual({o.key for o in survivors}, {o.key for o in many[-4:]})
++
++    def test_delete_cap_removes_oldest_first(self):
++        objs = [_obj(300 + i, self.now) for i in range(40)]
++        doomed = br.select_deletions(objs, self.now, br.RetentionPolicy(max_deletes=5))
++        self.assertEqual(len(doomed), 5)
++        oldest5 = sorted(objs, key=lambda o: o.taken_at)[:5]
++        self.assertEqual({o.key for o in doomed}, {o.key for o in oldest5})
++
++
++class _BucketCase(unittest.IsolatedAsyncioTestCase):
++    async def asyncSetUp(self):
++        self.bucket = f"test-{uuid.uuid4().hex[:12]}"
++        _admin_client().create_bucket(Bucket=self.bucket)
++        self.cfg = br.load_config(_env(self.bucket))
++        self.dir = tempfile.mkdtemp(dir=_TMP.name)
++        self.backup_dir = os.path.join(self.dir, "backups")
++        self.live_db = os.path.join(self.dir, "live.db")
++        _make_db(self.live_db)
++        async with aiosqlite.connect(self.live_db) as db:  # backup_log lives in the live DB
++            await db.execute("""CREATE TABLE backup_log (id INTEGER PRIMARY KEY AUTOINCREMENT,
++                filename TEXT NOT NULL, size_bytes INTEGER, created_at TEXT DEFAULT CURRENT_TIMESTAMP)""")
++            await db.commit()
++        self.stack = contextlib.ExitStack()
++        self.stack.enter_context(patch.object(backup_mod, "DB_PATH", self.live_db))
++        self.stack.enter_context(patch.object(backup_mod, "BACKUP_DIR", self.backup_dir))
++        self.stack.enter_context(patch.object(backup_mod, "SECONDARY_BACKUP_DIR", None))
++        self.stack.enter_context(patch.dict(os.environ, _env(self.bucket)))
++        self.addCleanup(self.stack.close)
++        self.counter = 0
++
++    def remote_names(self):
++        resp = _admin_client().list_objects_v2(Bucket=self.bucket)
++        return sorted(o["Key"] for o in resp.get("Contents", []))
++
++    def local_files(self):
++        return sorted(f for f in os.listdir(self.backup_dir) if f.endswith(".db")) \
++            if os.path.isdir(self.backup_dir) else []
++
++    async def run_backup(self):
++        """Run _do_backup and give it a distinct, ordered created_at (1-second default
++        resolution would otherwise make 'newest' ambiguous)."""
++        buf = io.StringIO()
++        with contextlib.redirect_stdout(buf):
++            result = await backup_mod._do_backup()
++        self.counter += 1
++        stamp = (datetime(2026, 1, 1, tzinfo=timezone.utc) + timedelta(minutes=self.counter))
++        async with aiosqlite.connect(self.live_db) as db:
++            await db.execute("UPDATE backup_log SET created_at=? WHERE filename=?",
++                             (stamp.strftime("%Y-%m-%d %H:%M:%S"), result["filename"]))
++            await db.commit()
++        self.log = buf.getvalue()
++        return result
++
++
++class UploadAndRestoreTests(_BucketCase):
++    async def test_upload_is_verified_and_restores_identically(self):
++        result = await self.run_backup()
++        self.assertTrue(result["remote_ok"])
++        key = f"{self.cfg.backups_prefix}{result['filename']}.gz"
++        self.assertEqual(self.remote_names(), [key])
++        meta = _admin_client().head_object(Bucket=self.bucket, Key=key)["Metadata"]
++        self.assertEqual(meta["integrity"], "ok")
++
++        out = os.path.join(self.dir, "restored", "nero.db")
++        res = await asyncio.to_thread(br.download_backup, self.cfg, key, out)
++        self.assertTrue((await verify_sqlite_database(out))["ok"])
++        self.assertEqual(res["sha256"], meta["src-sha256"])
++        with sqlite3.connect(out) as db:
++            self.assertEqual([r[0] for r in db.execute("SELECT value FROM probe ORDER BY rowid")],
++                             ["alpha", "βeta-✓"])
++        self.assertEqual(Path(out).read_bytes(),
++                         Path(self.backup_dir, result["filename"]).read_bytes())
++        self.assertEqual(os.listdir(os.path.dirname(out)), ["nero.db"], "no temp files left behind")
++
++    async def test_cli_restore_test_against_bucket(self):
++        result = await self.run_backup()
++        env = {**os.environ, **_env(self.bucket), "DATABASE_PATH": os.path.join(self.dir, "x.db"),
++               "OWNER_ID": "1", "SECRET_KEY": "k" * 40}
++        script = str(Path(__file__).resolve().parent / "backup_bucket.py")
++        proc = subprocess.run(
++            [sys.executable, script, "restore-test", "--latest", "--json",
++             "--compare", os.path.join(self.backup_dir, result["filename"])],
++            env=env, capture_output=True, text=True, timeout=120)
++        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
++        report = json.loads(proc.stdout)
++        self.assertEqual(report["integrity_check"], "ok")
++        self.assertTrue(report["compare"]["identical_row_counts"])
++        self.assertNotIn(SECRET, proc.stdout + proc.stderr)
++
++    async def test_tampered_remote_object_is_rejected_and_leaves_no_file(self):
++        result = await self.run_backup()
++        key = f"{self.cfg.backups_prefix}{result['filename']}.gz"
++        head = _admin_client().head_object(Bucket=self.bucket, Key=key)
++        evil = gzip.compress(b"SQLite format 3\x00" + b"\x00" * 200)
++        _admin_client().put_object(Bucket=self.bucket, Key=key, Body=evil, Metadata=head["Metadata"])
++        out = os.path.join(self.dir, "tamper", "nero.db")
++        with self.assertRaises(br.RemoteBackupError):
++            await asyncio.to_thread(br.download_backup, self.cfg, key, out)
++        self.assertEqual(os.listdir(os.path.dirname(out)), [])
++
++    async def test_truncated_gzip_is_rejected(self):
++        result = await self.run_backup()
++        key = f"{self.cfg.backups_prefix}{result['filename']}.gz"
++        head = _admin_client().head_object(Bucket=self.bucket, Key=key)
++        body = _admin_client().get_object(Bucket=self.bucket, Key=key)["Body"].read()
++        _admin_client().put_object(Bucket=self.bucket, Key=key, Body=body[: len(body) // 2],
++                                   Metadata=head["Metadata"])
++        out = os.path.join(self.dir, "trunc", "nero.db")
++        with self.assertRaises(br.RemoteBackupError):
++            await asyncio.to_thread(br.download_backup, self.cfg, key, out)
++        self.assertEqual(os.listdir(os.path.dirname(out)), [])
++
++    async def test_download_refuses_to_overwrite_without_force(self):
++        result = await self.run_backup()
++        key = f"{self.cfg.backups_prefix}{result['filename']}.gz"
++        out = os.path.join(self.dir, "existing.db")
++        Path(out).write_bytes(b"keep me")
++        with self.assertRaises(br.RemoteBackupError):
++            await asyncio.to_thread(br.download_backup, self.cfg, key, out)
++        self.assertEqual(Path(out).read_bytes(), b"keep me")
++
++
++class DuplicateRunTests(_BucketCase):
++    async def test_same_backup_uploaded_twice_is_idempotent(self):
++        result = await self.run_backup()
++        path = os.path.join(self.backup_dir, result["filename"])
++        again = await br.aupload_backup(self.cfg, path)
++        self.assertEqual(again["status"], "exists")
++        self.assertEqual(len(self.remote_names()), 1)
++
++    async def test_existing_key_with_different_content_is_never_overwritten(self):
++        result = await self.run_backup()
++        path = os.path.join(self.backup_dir, result["filename"])
++        key = f"{self.cfg.backups_prefix}{result['filename']}.gz"
++        before = _admin_client().get_object(Bucket=self.bucket, Key=key)["Body"].read()
++        _make_db(path, rows=("changed",))
++        with self.assertRaises(br.RemoteBackupError):
++            await br.aupload_backup(self.cfg, path)
++        after = _admin_client().get_object(Bucket=self.bucket, Key=key)["Body"].read()
++        self.assertEqual(before, after)
++
++    async def test_overlapping_runs_one_wins_other_is_refused(self):
++        outcomes = await asyncio.gather(backup_mod._do_backup(), backup_mod._do_backup(),
++                                        return_exceptions=True)
++        ok = [o for o in outcomes if isinstance(o, dict)]
++        refused = [o for o in outcomes if isinstance(o, backup_mod.BackupInProgress)]
++        self.assertEqual((len(ok), len(refused)), (1, 1), outcomes)
++        self.assertEqual(len(self.local_files()), 1)
++        self.assertEqual(len(self.remote_names()), 1)
++        again = await self.run_backup()  # lock was released
++        self.assertTrue(again["remote_ok"])
++
++
++class FailureHandlingTests(_BucketCase):
++    async def test_unreachable_endpoint_keeps_local_backup_and_reports_failure(self):
++        dead = f"http://127.0.0.1:{_free_port()}"
++        with patch.dict(os.environ, {"BACKUP_S3_ENDPOINT": dead}):
++            result = await self.run_backup()
++        self.assertIs(result["remote_ok"], False)
++        self.assertTrue(result["verified"])
++        self.assertEqual(len(self.local_files()), 1)
++        self.assertNotIn(SECRET, self.log)
++        self.assertNotIn(ACCESS, self.log)
++        self.assertIn("FAILED", self.log)
++
++    async def test_missing_bucket_reports_failure(self):
++        with patch.dict(os.environ, {"BACKUP_S3_BUCKET": "does-not-exist-bucket"}):
++            result = await self.run_backup()
++        self.assertIs(result["remote_ok"], False)
++        self.assertEqual(len(self.local_files()), 1)
++        self.assertNotIn(SECRET, json.dumps(result, default=str))
++
++    async def test_local_backups_never_pruned_while_upload_fails_then_heal(self):
++        dead = f"http://127.0.0.1:{_free_port()}"
++        with patch.dict(os.environ, {"BACKUP_S3_ENDPOINT": dead}):
++            for _ in range(9):
++                self.assertIs((await self.run_backup())["remote_ok"], False)
++        self.assertEqual(len(self.local_files()), 9, "nothing pruned although 9 > KEEP_BACKUPS")
++        # bucket comes back: the next run uploads the backlog, then pruning may trim to 7
++        result = await self.run_backup()
++        self.assertTrue(result["remote_ok"])
++        self.assertEqual(len(self.local_files()), 7)
++        self.assertEqual(len(self.remote_names()), 10, "all 9 older + the new one are in the bucket")
++        for name in self.local_files():  # every surviving local file also exists remotely
++            self.assertIn(f"{self.cfg.backups_prefix}{name}.gz", self.remote_names())
++
++    async def test_partial_config_fails_closed_and_protects_local_files(self):
++        with patch.dict(os.environ, {"BACKUP_S3_SECRET_ACCESS_KEY": ""}):
++            for _ in range(9):
++                result = await self.run_backup()
++        self.assertIs(result["remote_ok"], False)
++        self.assertEqual(len(self.local_files()), 9)
++        self.assertEqual(self.remote_names(), [])
++        self.assertNotIn(SECRET, self.log)
++
++    async def test_corrupt_local_backup_is_never_uploaded(self):
++        real = backup_mod.verify_sqlite_database
++
++        async def bad(_path):
++            return {"ok": False, "results": ["*** in database main ***"]}
++        with patch.object(backup_mod, "verify_sqlite_database", bad):
++            with self.assertRaises(RuntimeError):
++                await backup_mod._do_backup()
++        self.assertEqual(self.remote_names(), [])
++        self.assertEqual(self.local_files(), [])
++        self.assertIs(backup_mod.verify_sqlite_database, real)
++
++    async def test_low_disk_refuses_new_backup_and_touches_nothing(self):
++        first = await self.run_backup()
++        usage = type("U", (), {"total": 10, "used": 10, "free": 1})()
++        with patch.object(backup_mod.shutil, "disk_usage", return_value=usage):
++            with self.assertRaises(backup_mod.BackupSkipped):
++                await backup_mod._do_backup()
++        self.assertEqual(self.local_files(), [first["filename"]])
++        self.assertEqual(len(self.remote_names()), 1)
++
++
++class PruneEdgeTests(_BucketCase):
++    async def test_row_for_missing_file_is_still_cleaned_up_when_remote_configured(self):
++        async with aiosqlite.connect(self.live_db) as db:
++            await db.execute("INSERT INTO backup_log (filename, size_bytes, created_at) VALUES "
++                             "('nero_backup_20200101_000000_deadbeef.db', 1, '2020-01-01 00:00:00')")
++            await db.commit()
++        for _ in range(8):
++            await self.run_backup()
++        async with aiosqlite.connect(self.live_db) as db:
++            rows = await (await db.execute("SELECT filename FROM backup_log")).fetchall()
++        self.assertNotIn("nero_backup_20200101_000000_deadbeef.db", [r[0] for r in rows])
++        self.assertEqual(len(rows), 7)
++
++
++class InterruptedUploadTests(_BucketCase):
++    async def test_upload_dying_midway_leaves_no_remote_object_and_keeps_local(self):
++        real_client = br._client
++
++        def flaky_client(cfg):
++            client = real_client(cfg)
++
++            def put(**kw):
++                kw["Body"].read(1024)  # start streaming, then die
++                raise ConnectionResetError("connection reset by peer")
++            client.put_object = put
++            return client
++        with patch.object(br, "_client", flaky_client):
++            result = await self.run_backup()
++        self.assertIs(result["remote_ok"], False)
++        self.assertEqual(self.remote_names(), [], "no partial object is visible")
++        self.assertEqual(len(self.local_files()), 1)
++        again = await self.run_backup()  # recovers: uploads the first one too
++        self.assertTrue(again["remote_ok"])
++        self.assertEqual(len(self.remote_names()), 2)
++
++
++class CliTests(_BucketCase):
++    def cli(self, *args, env=None):
++        e = {**os.environ, **_env(self.bucket), "DATABASE_PATH": self.live_db,
++             "OWNER_ID": "1", "SECRET_KEY": "k" * 40, **(env or {})}
++        p = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "backup_bucket.py"), *args],
++                           env=e, capture_output=True, text=True, timeout=120)
++        self.assertNotIn(SECRET, p.stdout + p.stderr)
++        return p.returncode, p.stdout + p.stderr
++
++    async def test_upload_existing_dry_run_apply_and_repeat_without_duplicates(self):
++        env_off = {k: v for k, v in os.environ.items() if not k.startswith("BACKUP_S3_")}
++        with patch.dict(os.environ, env_off, clear=True):
++            local = await backup_mod._do_backup()  # created with the bucket unconfigured
++        path = os.path.join(self.backup_dir, local["filename"])
++        rc, out = self.cli("upload-existing", self.backup_dir)
++        self.assertEqual(rc, 0)
++        self.assertIn("DRY", out)
++        self.assertEqual(self.remote_names(), [])
++        rc, out = self.cli("upload-existing", self.backup_dir, "--apply")
++        self.assertEqual((rc, len(self.remote_names())), (0, 1), out)
++        rc, out = self.cli("upload-existing", self.backup_dir, "--apply")
++        self.assertIn("EXISTS", out)
++        self.assertEqual(len(self.remote_names()), 1, "no duplicate")
++        self.assertTrue(os.path.exists(path), "local file untouched")
++
++    async def test_historical_snapshot_goes_outside_retention_prefix_and_survives(self):
++        hist = os.path.join(self.dir, "pre_migration.db")
++        _make_db(hist)
++        rc, out = self.cli("upload-existing", hist, "--historical", "--apply")
++        self.assertEqual(rc, 0, out)
++        self.assertEqual(self.remote_names(), [f"{self.cfg.historical_prefix}pre_migration.db.gz"])
++        rc, out = self.cli("upload-existing", hist, "--apply")  # not a managed name, no --historical
++        self.assertNotEqual(rc, 0)
++        for _ in range(9):
++            await self.run_backup()
++        self.assertIn(f"{self.cfg.historical_prefix}pre_migration.db.gz", self.remote_names())
++
++    async def test_corrupt_file_is_not_uploaded(self):
++        bad = os.path.join(self.dir, "nero_backup_20260101_000000_deadbeef.db")
++        Path(bad).write_bytes(b"not a database" * 100)
++        rc, out = self.cli("upload-existing", bad, "--apply")
++        self.assertNotEqual(rc, 0)
++        self.assertEqual(self.remote_names(), [])
++
++    async def test_download_refuses_live_database_path(self):
++        result = await self.run_backup()
++        key = f"{self.cfg.backups_prefix}{result['filename']}.gz"
++        before = Path(self.live_db).read_bytes()
++        rc, out = self.cli("download", "--key", key, "--out", self.live_db, "--force",
++                           env={"DATABASE_PATH": self.live_db})
++        self.assertNotEqual(rc, 0)
++        self.assertIn("live database", out)
++        self.assertEqual(Path(self.live_db).read_bytes(), before)
++
++    async def test_missing_and_partial_credentials_fail_safely(self):
++        env_off = {k: v for k, v in os.environ.items() if not k.startswith("BACKUP_S3_")}
++        for env in (env_off, {**env_off, "BACKUP_S3_ENDPOINT": _endpoint, "BACKUP_S3_BUCKET": self.bucket}):
++            p = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "backup_bucket.py"), "list"],
++                               env=env, capture_output=True, text=True, timeout=60)
++            self.assertNotEqual(p.returncode, 0)
++            self.assertIn("FATAL", p.stderr + p.stdout)
++            self.assertNotIn(SECRET, p.stdout + p.stderr)
++
++
++class RestartInflationTests(_BucketCase):
++    async def _scheduled_run(self):
++        buf = io.StringIO()
++        with contextlib.redirect_stdout(buf):
++            await backup_mod.Backup.daily_backup.coro(object.__new__(backup_mod.Backup))
++        return buf.getvalue()
++
++    async def test_repeated_restarts_do_not_create_more_backups_or_remote_objects(self):
++        first = await self._scheduled_run()
++        self.assertIn("Created", first)
++        for _ in range(5):  # five restarts within minutes
++            self.assertIn("skipped", await self._scheduled_run())
++        self.assertEqual(len(self.local_files()), 1)
++        self.assertEqual(len(self.remote_names()), 1)
++
++    async def test_old_enough_backup_allows_scheduled_run_and_manual_is_never_throttled(self):
++        await self.run_backup()  # created_at is set to 2026-01-01 by the helper -> old
++        self.assertIn("Created", await self._scheduled_run())
++        await backup_mod._do_backup()  # manual path ignores the interval
++        self.assertEqual(len(self.remote_names()), 3)
++
++
++class NotConfiguredTests(_BucketCase):
++    async def test_unconfigured_behaviour_is_unchanged(self):
++        with patch.dict(os.environ, {}, clear=False):
++            for k in list(os.environ):
++                if k.startswith("BACKUP_S3_"):
++                    del os.environ[k]
++            for _ in range(9):
++                result = await self.run_backup()
++        self.assertIsNone(result["remote_ok"])
++        self.assertEqual(len(self.local_files()), 7, "classic KEEP_BACKUPS pruning still applies")
++        self.assertEqual(self.remote_names(), [])
++
++
++class RetentionExecutionTests(_BucketCase):
++    def _seed(self, name, days_old, body=b"x"):
++        ts = datetime.now(timezone.utc) - timedelta(days=days_old)
++        key = f"{self.cfg.backups_prefix}nero_backup_{ts:%Y%m%d_%H%M%S}_{name:0>8}.db.gz"
++        _admin_client().put_object(Bucket=self.bucket, Key=key, Body=body)
++        return key
++
++    async def test_retention_only_touches_managed_keys_and_keeps_newest(self):
++        old = [self._seed(f"{i:08x}"[-8:], 500 + i) for i in range(10)]
++        foreign = [f"{self.cfg.prefix}/historical/pre_migration.db.gz",
++                   f"{self.cfg.backups_prefix}notes.txt",
++                   f"{self.cfg.backups_prefix}sub/nero_backup_20200101_000000_deadbeef.db.gz",
++                   f"{self.cfg.prefix}/other/nero_backup_20200101_000000_deadbeef.db.gz"]
++        for k in foreign:
++            _admin_client().put_object(Bucket=self.bucket, Key=k, Body=b"keep")
++        result = await self.run_backup()  # uploads a fresh backup, then applies retention
++        names = set(self.remote_names())
++        for k in foreign:
++            self.assertIn(k, names, f"foreign key deleted: {k}")
++        survivors = [k for k in old if k in names]
++        self.assertEqual(len(survivors), 6, "min_keep=7 counts the new backup; 6 of the old ones remain")
++        self.assertIn(f"{self.cfg.backups_prefix}{result['filename']}.gz", names)
++        self.assertEqual(len(result["remote"]["retention"]["deleted"]), 4)
++
++    async def test_retention_refuses_when_fresh_upload_not_in_listing(self):
++        self._seed("00000001", 400)
++        with self.assertRaises(br.RemoteBackupError):
++            await br.aapply_retention(self.cfg, required_key=f"{self.cfg.backups_prefix}missing.db.gz")
++        self.assertEqual(len(self.remote_names()), 1)
++
++    async def test_retention_failure_does_not_fail_the_backup(self):
++        async def boom(*_a, **_k):
++            raise br.RemoteBackupError("listing exploded")
++        with patch.object(backup_mod.backup_remote, "aapply_retention", boom):
++            result = await self.run_backup()
++        self.assertTrue(result["remote_ok"])
++        self.assertIn("listing exploded", result["remote"]["retention_error"])
++        self.assertEqual(len(self.remote_names()), 1)
++
++
++if __name__ == "__main__":
++    unittest.main(verbosity=2)
+diff --git a/utils/backup_remote.py b/utils/backup_remote.py
+new file mode 100644
+index 0000000..d98986b
+--- /dev/null
++++ b/utils/backup_remote.py
+@@ -0,0 +1,394 @@
++"""Off-volume copies of verified SQLite backups in a Railway Bucket (S3 API).
++
++Scope: upload an already integrity-checked local backup, prove the bucket holds
++exactly those bytes, apply a conservative retention policy, and download +
++verify a copy for restore. Nothing here touches the live database.
++
++Credentials come only from environment variables and never appear in logs,
++exceptions or ``repr()``. Every boto3 call is synchronous; async callers use the
++``a*`` wrappers (``asyncio.to_thread``).
++
++Bucket layout (``<prefix>`` defaults to ``nilive-bot/production/sqlite``):
++    <prefix>/backups/<nero_backup_...db>.gz   managed by retention
++    <prefix>/historical/<name>.gz             one-off snapshots; never deleted here
++
++Railway Buckets have no versioning or object lock, so retention is the only
++thing standing between a bug and lost recovery points. It therefore:
++  * only ever touches keys matching BACKUP_NAME_RE under ``<prefix>/backups/``;
++  * always keeps the newest ``min_keep`` objects, whatever their age;
++  * runs only after the just-uploaded object was verified AND is seen in a
++    complete listing;
++  * deletes at most ``max_deletes`` objects per run.
++"""
++from __future__ import annotations
++
++import asyncio
++import base64
++import contextlib
++import gzip
++import hashlib
++import os
++import re
++import shutil
++import tempfile
++from dataclasses import dataclass, field
++from datetime import datetime, timedelta, timezone
++from urllib.parse import urlparse
++
++BACKUP_NAME_RE = re.compile(r"^nero_backup_(\d{8})_(\d{6})_([0-9a-f]{8})\.db$")
++_CHUNK = 1024 * 1024
++_NOT_FOUND = {"404", "NoSuchKey", "NotFound"}
++
++
++class RemoteConfigError(Exception):
++    """Credentials/settings are present but incomplete or invalid."""
++
++
++class RemoteBackupError(Exception):
++    """A bucket operation failed. The message is already scrubbed of secrets."""
++
++
++# --------------------------------------------------------------------------- config
++@dataclass(frozen=True)
++class RemoteConfig:
++    endpoint: str
++    bucket: str
++    access_key_id: str = field(repr=False)
++    secret_access_key: str = field(repr=False)
++    region: str = "auto"
++    prefix: str = "nilive-bot/production/sqlite"
++    addressing: str = "auto"
++
++    def __repr__(self) -> str:  # explicit: never print key material
++        return (f"RemoteConfig(endpoint={self.endpoint!r}, bucket={self.bucket!r}, "
++                f"prefix={self.prefix!r}, credentials=<hidden>)")
++
++    @property
++    def backups_prefix(self) -> str:
++        return f"{self.prefix}/backups/"
++
++    @property
++    def historical_prefix(self) -> str:
++        return f"{self.prefix}/historical/"
++
++
++_REQUIRED = ("BACKUP_S3_ENDPOINT", "BACKUP_S3_BUCKET",
++             "BACKUP_S3_ACCESS_KEY_ID", "BACKUP_S3_SECRET_ACCESS_KEY")
++
++
++def load_config(env=None) -> RemoteConfig | None:
++    """Return a config, ``None`` if no BACKUP_S3_* variable is set at all, or
++    raise RemoteConfigError if the set is partial/invalid (fail closed)."""
++    env = os.environ if env is None else env
++    values = {k: (env.get(k) or "").strip() for k in _REQUIRED}
++    if not any(values.values()) and not any(
++            (env.get(k) or "").strip() for k in
++            ("BACKUP_S3_REGION", "BACKUP_S3_PREFIX", "BACKUP_S3_ADDRESSING")):
++        return None
++    missing = [k for k, v in values.items() if not v]
++    if missing:
++        raise RemoteConfigError("Off-volume backup is partly configured; missing: "
++                                + ", ".join(missing))
++    parsed = urlparse(values["BACKUP_S3_ENDPOINT"])
++    loopback = parsed.hostname in ("127.0.0.1", "localhost", "::1")
++    if not parsed.hostname or parsed.scheme not in ("https", "http") or \
++            (parsed.scheme == "http" and not loopback):
++        raise RemoteConfigError("BACKUP_S3_ENDPOINT must be an https:// URL")
++    prefix = (env.get("BACKUP_S3_PREFIX") or "nilive-bot/production/sqlite").strip().strip("/")
++    if not prefix or ".." in prefix.split("/") or "//" in prefix:
++        raise RemoteConfigError("BACKUP_S3_PREFIX is invalid")
++    addressing = (env.get("BACKUP_S3_ADDRESSING") or "auto").strip().lower()
++    if addressing not in ("auto", "virtual", "path"):
++        raise RemoteConfigError("BACKUP_S3_ADDRESSING must be auto, virtual or path")
++    return RemoteConfig(
++        endpoint=values["BACKUP_S3_ENDPOINT"].rstrip("/"),
++        bucket=values["BACKUP_S3_BUCKET"],
++        access_key_id=values["BACKUP_S3_ACCESS_KEY_ID"],
++        secret_access_key=values["BACKUP_S3_SECRET_ACCESS_KEY"],
++        region=(env.get("BACKUP_S3_REGION") or "auto").strip() or "auto",
++        prefix=prefix, addressing=addressing)
++
++
++# --------------------------------------------------------------------------- plumbing
++def _scrub(text: str, cfg: RemoteConfig | None) -> str:
++    if cfg:
++        for secret in (cfg.secret_access_key, cfg.access_key_id):
++            if secret:
++                text = text.replace(secret, "***")
++    return text
++
++
++@contextlib.contextmanager
++def _sanitized(cfg: RemoteConfig | None):
++    """Turn any boto/OS error into a RemoteBackupError without secrets or chained tracebacks."""
++    try:
++        yield
++    except RemoteBackupError:
++        raise
++    except Exception as exc:  # noqa: BLE001 - deliberate boundary
++        raise RemoteBackupError(_scrub(f"{type(exc).__name__}: {exc}", cfg)) from None
++
++
++def _client(cfg: RemoteConfig):
++    import boto3
++    from botocore.config import Config
++    return boto3.client(
++        "s3", endpoint_url=cfg.endpoint, region_name=cfg.region,
++        aws_access_key_id=cfg.access_key_id, aws_secret_access_key=cfg.secret_access_key,
++        config=Config(
++            signature_version="s3v4", s3={"addressing_style": cfg.addressing},
++            retries={"max_attempts": 3, "mode": "standard"},
++            connect_timeout=10, read_timeout=60,
++            # boto3 >= 1.36 adds CRC32 trailers by default; some S3-compatible
++            # stores reject them. We send Content-MD5 ourselves instead.
++            request_checksum_calculation="when_required",
++            response_checksum_validation="when_required"))
++
++
++def _head(client, cfg: RemoteConfig, key: str):
++    from botocore.exceptions import ClientError
++    try:
++        return client.head_object(Bucket=cfg.bucket, Key=key)
++    except ClientError as exc:
++        if str(exc.response.get("Error", {}).get("Code")) in _NOT_FOUND:
++            return None
++        raise
++
++
++def _hashes(path: str) -> tuple[str, str, int]:
++    sha, md5, size = hashlib.sha256(), hashlib.md5(usedforsecurity=False), 0
++    with open(path, "rb") as fh:
++        while chunk := fh.read(_CHUNK):
++            sha.update(chunk)
++            md5.update(chunk)
++            size += len(chunk)
++    return sha.hexdigest(), md5.hexdigest(), size
++
++
++def _gzip_file(src: str, dst: str) -> None:
++    # mtime=0 and no embedded filename: identical input -> identical bytes, so a
++    # repeated upload of the same backup is recognisable as a duplicate.
++    with open(src, "rb") as fin, open(dst, "wb") as raw, \
++            gzip.GzipFile(filename="", mode="wb", fileobj=raw, compresslevel=6, mtime=0) as fout:
++        shutil.copyfileobj(fin, fout, _CHUNK)
++
++
++def backup_key(cfg: RemoteConfig, filename: str) -> str:
++    return f"{cfg.backups_prefix}{filename}.gz"
++
++
++# --------------------------------------------------------------------------- upload
++def upload_backup(cfg: RemoteConfig, local_path: str, *, key: str | None = None) -> dict:
++    """Compress + upload ``local_path`` (caller already ran integrity_check) and
++    verify the stored object. Never overwrites a key holding different content.
++
++    Returns {"key", "status": "uploaded"|"exists", "size_bytes", "src_sha256"}.
++    Raises RemoteBackupError on any failure (including verification mismatch).
++    """
++    filename = os.path.basename(local_path)
++    key = key or backup_key(cfg, filename)
++    with _sanitized(cfg):
++        src_sha, _, src_size = _hashes(local_path)
++        client = _client(cfg)
++        # Decide duplicate-vs-conflict from the recorded source checksum BEFORE
++        # compressing, so re-checking an already uploaded backup is cheap.
++        existing = _head(client, cfg, key)
++        if existing is not None:
++            if existing.get("Metadata", {}).get("src-sha256") == src_sha:
++                return {"key": key, "status": "exists", "size_bytes": existing["ContentLength"],
++                        "src_sha256": src_sha}
++            raise RemoteBackupError(
++                "Refusing to overwrite an existing remote object with different content")
++        with tempfile.TemporaryDirectory(prefix="nilive-bk-") as tmp:
++            gz_path = os.path.join(tmp, filename + ".gz")
++            _gzip_file(local_path, gz_path)
++            _, gz_md5, gz_size = _hashes(gz_path)
++
++            with open(gz_path, "rb") as body:
++                client.put_object(
++                    Bucket=cfg.bucket, Key=key, Body=body, ContentLength=gz_size,
++                    ContentMD5=base64.b64encode(bytes.fromhex(gz_md5)).decode(),
++                    ContentType="application/gzip",
++                    Metadata={"src-sha256": src_sha, "src-size": str(src_size),
++                              "integrity": "ok"})
++
++            stored = _head(client, cfg, key)
++            if stored is None:
++                raise RemoteBackupError("Upload not visible after put (verification failed)")
++            if stored["ContentLength"] != gz_size:
++                raise RemoteBackupError(
++                    f"Remote size {stored['ContentLength']} != local {gz_size}")
++            if stored.get("Metadata", {}).get("src-sha256") != src_sha:
++                raise RemoteBackupError("Remote checksum metadata mismatch")
++            etag = str(stored.get("ETag", "")).strip('"')
++            if re.fullmatch(r"[0-9a-f]{32}", etag) and etag != gz_md5:
++                raise RemoteBackupError("Remote ETag does not match uploaded content")
++            return {"key": key, "status": "uploaded", "size_bytes": gz_size,
++                    "src_sha256": src_sha}
++
++
++def is_confirmed(cfg: RemoteConfig, local_path: str) -> bool:
++    """True only if the bucket holds a copy whose recorded source checksum equals
++    this local file's. Used to decide whether a local file may be pruned."""
++    key = backup_key(cfg, os.path.basename(local_path))
++    with _sanitized(cfg):
++        head = _head(_client(cfg), cfg, key)
++        if head is None:
++            return False
++        return head["ContentLength"] > 0 and \
++            head.get("Metadata", {}).get("src-sha256") == _hashes(local_path)[0]
++
++
++# --------------------------------------------------------------------------- listing / retention
++@dataclass(frozen=True)
++class RemoteObject:
++    key: str
++    name: str
++    taken_at: datetime
++    size: int
++
++
++def parse_backup_time(name: str) -> datetime | None:
++    m = BACKUP_NAME_RE.match(name)
++    if not m:
++        return None
++    try:
++        return datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
++    except ValueError:
++        return None
++
++
++def list_backups(cfg: RemoteConfig) -> tuple[list[RemoteObject], int]:
++    """Newest-first managed backups plus a count of unrecognised keys (ignored)."""
++    found, ignored = [], 0
++    with _sanitized(cfg):
++        pages = _client(cfg).get_paginator("list_objects_v2").paginate(
++            Bucket=cfg.bucket, Prefix=cfg.backups_prefix)
++        for page in pages:
++            for obj in page.get("Contents", []):
++                name = obj["Key"][len(cfg.backups_prefix):]
++                ts = parse_backup_time(name[:-3]) if name.endswith(".gz") and "/" not in name else None
++                if ts is None:
++                    ignored += 1
++                else:
++                    found.append(RemoteObject(obj["Key"], name[:-3], ts, int(obj["Size"])))
++    found.sort(key=lambda o: (o.taken_at, o.name), reverse=True)
++    return found, ignored
++
++
++@dataclass(frozen=True)
++class RetentionPolicy:
++    min_keep: int = 7          # newest N are never deleted, whatever their age
++    recent_hours: int = 48     # keep every backup this young (restarts/manual runs)
++    daily_days: int = 14       # then the newest of each UTC day
++    weekly_weeks: int = 12     # then the newest of each ISO week
++    monthly_months: int = 6    # then the newest of each calendar month
++    max_deletes: int = 10      # hard cap per run
++
++
++def select_deletions(objects: list[RemoteObject], now: datetime,
++                     policy: RetentionPolicy = RetentionPolicy()) -> list[RemoteObject]:
++    """Pure function: which objects retention would delete (oldest first)."""
++    ordered = sorted(objects, key=lambda o: (o.taken_at, o.name), reverse=True)
++    if len(ordered) <= policy.min_keep:
++        return []
++    keep = {o.key for o in ordered[:policy.min_keep]}
++    days, weeks, months = set(), set(), set()
++    for o in ordered:  # newest first, so the first hit per bucket is the newest
++        age = now - o.taken_at
++        iso = o.taken_at.isocalendar()
++        day, week, month = o.taken_at.date(), (iso[0], iso[1]), (o.taken_at.year, o.taken_at.month)
++        if age <= timedelta(hours=policy.recent_hours):
++            keep.add(o.key)
++        if age <= timedelta(days=policy.daily_days) and day not in days:
++            days.add(day)
++            keep.add(o.key)
++        if age <= timedelta(weeks=policy.weekly_weeks) and week not in weeks:
++            weeks.add(week)
++            keep.add(o.key)
++        if age <= timedelta(days=31 * policy.monthly_months) and month not in months:
++            months.add(month)
++            keep.add(o.key)
++    doomed = [o for o in reversed(ordered) if o.key not in keep]
++    return doomed[:policy.max_deletes]
++
++
++def apply_retention(cfg: RemoteConfig, *, required_key: str, now: datetime | None = None,
++                    policy: RetentionPolicy = RetentionPolicy()) -> dict:
++    """Delete per policy, but only if a complete listing contains ``required_key``
++    (the object we just verified). Any doubt -> delete nothing."""
++    now = now or datetime.now(timezone.utc)
++    objects, ignored = list_backups(cfg)
++    if required_key not in {o.key for o in objects}:
++        raise RemoteBackupError("Retention skipped: freshly uploaded backup not found in listing")
++    doomed = select_deletions(objects, now, policy)
++    deleted = []
++    with _sanitized(cfg):
++        client = _client(cfg)
++        for obj in doomed:
++            if not obj.key.startswith(cfg.backups_prefix) or obj.key == required_key \
++                    or not BACKUP_NAME_RE.match(obj.name):
++                continue  # defence in depth; select_deletions never yields these
++            client.delete_object(Bucket=cfg.bucket, Key=obj.key)
++            deleted.append(obj.name)
++    return {"listed": len(objects), "ignored": ignored, "deleted": deleted,
++            "kept": len(objects) - len(deleted)}
++
++
++# --------------------------------------------------------------------------- download
++def download_backup(cfg: RemoteConfig, key: str, out_path: str, *, force: bool = False) -> dict:
++    """Fetch ``key``, verify transport + content checksums, gunzip to ``out_path``.
++    Writes via a temp file in the destination directory; on any failure nothing
++    is left at ``out_path``. SQLite integrity_check is the caller's next step."""
++    out_path = os.path.abspath(out_path)
++    if os.path.exists(out_path) and not force:
++        raise RemoteBackupError(f"Destination exists: {out_path} (use force)")
++    os.makedirs(os.path.dirname(out_path), exist_ok=True)
++    gz_tmp = out_path + ".download.gz"
++    db_tmp = out_path + ".download.part"
++    try:
++        with _sanitized(cfg):
++            client = _client(cfg)
++            head = _head(client, cfg, key)
++            if head is None:
++                raise RemoteBackupError("Remote object not found")
++            client.download_file(cfg.bucket, key, gz_tmp)
++            _, gz_md5, gz_size = _hashes(gz_tmp)
++            if gz_size != head["ContentLength"]:
++                raise RemoteBackupError("Downloaded size differs from remote size")
++            etag = str(head.get("ETag", "")).strip('"')
++            if re.fullmatch(r"[0-9a-f]{32}", etag) and etag != gz_md5:
++                raise RemoteBackupError("Downloaded content does not match ETag")
++            expected = head.get("Metadata", {}).get("src-sha256")
++            if not expected:
++                raise RemoteBackupError("Remote object has no recorded checksum; not a managed backup")
++            sha = hashlib.sha256()
++            with gzip.open(gz_tmp, "rb") as fin, open(db_tmp, "wb") as fout:
++                while chunk := fin.read(_CHUNK):
++                    sha.update(chunk)
++                    fout.write(chunk)
++                fout.flush()
++                os.fsync(fout.fileno())
++            if sha.hexdigest() != expected:
++                raise RemoteBackupError("Decompressed content does not match recorded SHA-256")
++            os.replace(db_tmp, out_path)
++            return {"key": key, "path": out_path, "sha256": expected,
++                    "size_bytes": os.path.getsize(out_path)}
++    finally:
++        for leftover in (gz_tmp, db_tmp):
++            with contextlib.suppress(FileNotFoundError):
++                os.remove(leftover)
++
++
++# --------------------------------------------------------------------------- async wrappers
++async def aupload_backup(cfg, local_path, *, key=None):
++    return await asyncio.to_thread(upload_backup, cfg, local_path, key=key)
++
++
++async def ais_confirmed(cfg, local_path):
++    return await asyncio.to_thread(is_confirmed, cfg, local_path)
++
++
++async def aapply_retention(cfg, *, required_key, now=None, policy=RetentionPolicy()):
++    return await asyncio.to_thread(apply_retention, cfg, required_key=required_key,
++                                   now=now, policy=policy)
