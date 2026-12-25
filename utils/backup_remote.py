@@ -420,13 +420,23 @@ def apply_retention(cfg: RemoteConfig, *, required_key: str, now: datetime | Non
 
 
 # --------------------------------------------------------------------------- download
+def _refuse_stale_sidecars(out_path: str) -> None:
+    for sidecar in (out_path + "-wal", out_path + "-journal"):
+        if os.path.exists(sidecar) and os.path.getsize(sidecar) > 0:
+            raise RemoteBackupError(
+                f"SQLite sidecar next to the destination: {sidecar}; "
+                "move it aside or choose another destination")
+
+
 def download_backup(cfg: RemoteConfig, key: str, out_path: str, *, force: bool = False,
-                    live_db_path=None) -> dict:
+                    live_db_path=None, validate=None) -> dict:
     """Fetch ``key``, verify transport + content checksums, gunzip to ``out_path``.
     Writes via a private temp directory next to the destination; a failed call
     installs nothing at ``out_path``. Without ``force`` an existing destination
     is never overwritten, even one created during the download.
-    SQLite integrity_check is the caller's next step.
+    ``validate(temp_path)`` runs before installing; if it raises, the existing
+    destination is left as it was. A non-empty ``-wal``/``-journal`` beside the
+    destination is refused, because SQLite would apply it to the new file.
 
     ``out_path`` may never be the live database or a SQLite sidecar
     (``-wal``/``-shm``/``-journal``) under any spelling/symlink, and
@@ -444,6 +454,7 @@ def download_backup(cfg: RemoteConfig, key: str, out_path: str, *, force: bool =
     exists_message = f"Destination exists: {out_path} (use force)"
     if os.path.exists(out_path) and not force:
         raise RemoteBackupError(exists_message)
+    _refuse_stale_sidecars(out_path)
     parent = os.path.dirname(out_path)
     os.makedirs(parent, exist_ok=True)
     # A private (0700), randomly named directory per call: nobody can pre-plant
@@ -475,9 +486,12 @@ def download_backup(cfg: RemoteConfig, key: str, out_path: str, *, force: bool =
             os.fsync(fout.fileno())
         if sha.hexdigest() != expected:
             raise RemoteBackupError("Decompressed content does not match recorded SHA-256")
+        if validate is not None:
+            validate(db_tmp)
         size = os.path.getsize(db_tmp)
         # Re-check: the destination may have changed while we were downloading.
         assert_destination_not_live_database(out_path, live_db_path=live_db_path)
+        _refuse_stale_sidecars(out_path)
         if force:
             os.replace(db_tmp, out_path)
         else:

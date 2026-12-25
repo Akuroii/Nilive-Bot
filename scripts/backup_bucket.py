@@ -10,8 +10,8 @@ Nothing here writes to the live database or deletes anything.
                                 files (each is integrity-checked first).
                                 --historical puts them under <prefix>/historical/
                                 where retention never looks.
-  download --key K --out FILE   verified download (hashes + gunzip); then runs
-                                PRAGMA integrity_check on the result
+  download --key K --out FILE   verified download (hashes + gunzip + PRAGMA
+                                integrity_check) before FILE is written
   restore-test --latest|--key K download into a temp dir, integrity_check, list
                                 table row counts; --compare FILE checks them
                                 against a local database, --json for a report
@@ -111,12 +111,14 @@ def cmd_upload_existing(a):
 
 
 def _download_and_check(cfg, key, out, force):
-    res = br.download_backup(cfg, key, out, force=force)
-    check = asyncio.run(verify_sqlite_database(res["path"]))
-    if not check["ok"]:
-        os.remove(res["path"])
-        raise SystemExit(f"FATAL: downloaded database failed integrity_check: {check['results']}")
-    return res
+    def check(path):
+        result = asyncio.run(verify_sqlite_database(path))
+        if not result["ok"]:
+            raise br.RemoteBackupError(
+                f"downloaded database failed integrity_check: {result['results']}")
+
+    # Runs before the file is installed, so a bad download never replaces --out.
+    return br.download_backup(cfg, key, out, force=force, validate=check)
 
 
 def cmd_download(a):

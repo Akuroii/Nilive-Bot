@@ -116,10 +116,28 @@ def _fsync_directory(path: str) -> None:
         os.close(fd)
 
 
+def _write_journal(journal: str, state: dict) -> None:
+    """Atomically write the restore journal via a unique O_EXCL temp file, so a
+    symlink planted at a predictable name is never followed."""
+    fd, tmp = tempfile.mkstemp(prefix=".nilive-journal-", suffix=".tmp",
+                               dir=os.path.dirname(journal))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(state, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, journal)
+    finally:
+        try:
+            os.remove(tmp)
+        except FileNotFoundError:
+            pass
+
+
 def _recover_interrupted_restore(dest: str) -> None:
     """Roll back a process-killed restore before starting another one.
 
-    Old main/WAL/SHM files are retained under a private rollback directory.
+    Old main/WAL/SHM/journal files are retained under a private rollback directory.
     Recovery only runs when this destination has a matching journal; it never
     guesses at another database's sidecars.
     """
@@ -133,7 +151,7 @@ def _recover_interrupted_restore(dest: str) -> None:
         raise RuntimeError("Restore journal destination mismatch")
     rollback_dir = state["rollback_dir"]
     if state.get("phase") != "committed" and os.path.isdir(rollback_dir):
-        for suffix in ("-wal", "-shm", ""):
+        for suffix in ("-wal", "-shm", "-journal", ""):
             saved = os.path.join(rollback_dir, "main" + suffix)
             if os.path.exists(saved):
                 os.rename(saved, dest + suffix)
@@ -150,10 +168,10 @@ async def restore_sqlite_database(source: str, destination: str, *,
                                   force: bool = False,
                                   confirm_stopped: bool = False,
                                   live_db_path=None) -> dict:
-    """Verify and restore with rollback files for main, WAL and SHM.
+    """Verify and restore with rollback files for main, WAL, SHM and journal.
 
     Nothing at the destination is touched before both integrity checks pass.
-    Immediately before replacement, all three old files are atomically moved
+    Immediately before replacement, all old files are atomically moved
     (not deleted) into a rollback directory. Any pre-replace exception leaves
     them in place; any replacement exception restores them. A JSON journal lets
     the next invocation recover a process killed in that small critical window.
@@ -201,18 +219,19 @@ async def restore_sqlite_database(source: str, destination: str, *,
         with open(temp_path, "rb") as restored_file:
             os.fsync(restored_file.fileno())
 
+        # Re-check: the destination may have changed while we were copying.
+        assert_destination_not_live_database(destination, live_db_path=live_db_path)
+        if not force and os.path.lexists(dest):
+            raise FileExistsError(f"Destination exists: {dest} (pass force=True to replace it)")
+
         os.mkdir(rollback_dir, 0o700)
         # Journal BEFORE the first rename: a kill between any two file moves is
         # recoverable, and files not yet moved simply remain at the destination.
         state = {"destination": dest, "rollback_dir": rollback_dir,
                  "phase": "prepared"}
-        with open(journal + ".tmp", "w", encoding="utf-8") as handle:
-            json.dump(state, handle)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(journal + ".tmp", journal)
+        _write_journal(journal, state)
         _fsync_directory(os.path.dirname(dest))
-        for suffix in ("-wal", "-shm", ""):
+        for suffix in ("-wal", "-shm", "-journal", ""):
             old = dest + suffix
             if os.path.exists(old):
                 saved = os.path.join(rollback_dir, "main" + suffix)
@@ -224,11 +243,7 @@ async def restore_sqlite_database(source: str, destination: str, *,
         # Once the new main file is durable, record that rollback is no longer
         # desired before deleting any part of the old file set.
         state["phase"] = "committed"
-        with open(journal + ".tmp", "w", encoding="utf-8") as handle:
-            json.dump(state, handle)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(journal + ".tmp", journal)
+        _write_journal(journal, state)
         _fsync_directory(os.path.dirname(dest))
         shutil.rmtree(rollback_dir)
         os.remove(journal)
@@ -236,9 +251,9 @@ async def restore_sqlite_database(source: str, destination: str, *,
         return restored_check
     except BaseException:
         if not replaced:
-            # Restore every old file, including destination WAL/SHM, even when
+            # Restore every old file, including destination sidecars, even when
             # os.replace itself was the operation that failed.
-            for suffix in ("-wal", "-shm", ""):
+            for suffix in ("-wal", "-shm", "-journal", ""):
                 saved = os.path.join(rollback_dir, "main" + suffix)
                 target = dest + suffix
                 if os.path.exists(saved):

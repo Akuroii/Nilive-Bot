@@ -537,6 +537,145 @@ class DownloadTempFileSafetyTests(_BucketCase):
                 self.assertEqual(list(staging.iterdir()), [dest])
 
 
+def _make_rows(path, value):
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(path)
+    db.execute("CREATE TABLE t(v)")
+    db.executemany("INSERT INTO t VALUES (?)", [(value * 300,) for _ in range(200)])
+    db.commit()
+    return db
+
+
+def _leave_hot_journal(path):
+    """Leave the rollback journal a process killed mid-write would leave."""
+    db = _make_rows(path, "O")
+    db.execute("PRAGMA cache_size=1")
+    db.execute("BEGIN")
+    db.execute("UPDATE t SET v = v || 'x'")
+    journal = Path(f"{path}-journal")
+    saved = journal.read_bytes()
+    db.rollback()
+    db.close()
+    journal.write_bytes(saved)
+
+
+class RestoreSafetyTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(dir=_TMP.name))
+        self.live_db = self.dir / "live.db"
+        self.live_db.write_bytes(b"LIVE" * 16)
+        self.source = self.dir / "source.db"
+        _make_rows(self.source, "N").close()
+        self.dest = self.dir / "staging" / "out.db"
+        self.dest.parent.mkdir()
+
+    async def _restore(self, **kw):
+        return await restore_sqlite_database(
+            str(self.source), str(self.dest), confirm_stopped=True,
+            live_db_path=str(self.live_db), **kw)
+
+    def _values(self):
+        db = sqlite3.connect(self.dest)
+        try:
+            return db.execute("SELECT substr(v,1,1), COUNT(*) FROM t GROUP BY 1").fetchall()
+        finally:
+            db.close()
+
+    async def test_journal_tmp_symlinks_are_never_followed(self):
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            with self.subTest(suffix=suffix):
+                target = Path(f"{self.live_db}{suffix}")
+                target.write_bytes(b"LIVE" * 16)
+                planted = Path(f"{self.dest}.restore-journal.json.tmp")
+                planted.symlink_to(target)
+                await self._restore(force=True)
+                self.assertEqual(target.read_bytes(), b"LIVE" * 16)
+                self.assertEqual(os.readlink(planted), str(target))
+                self.assertEqual(set(self.dest.parent.iterdir()), {self.dest, planted})
+                planted.unlink()
+
+    async def test_stale_hot_journal_is_not_applied_to_restored_database(self):
+        _leave_hot_journal(self.dest)
+        await self._restore(force=True)
+        self.assertEqual(self._values(), [("N", 200)])
+        self.assertEqual(list(self.dest.parent.iterdir()), [self.dest])
+
+    async def test_failed_replace_puts_old_database_and_journal_back(self):
+        _leave_hot_journal(self.dest)
+        journal = Path(f"{self.dest}-journal")
+        before = (self.dest.read_bytes(), journal.read_bytes())
+        real_replace = os.replace
+
+        def fail(src, dst):
+            if os.path.basename(src).startswith(".nilive-restore-"):
+                raise OSError("boom")
+            real_replace(src, dst)
+
+        with patch.object(os, "replace", fail), self.assertRaisesRegex(OSError, "boom"):
+            await self._restore(force=True)
+        self.assertEqual((self.dest.read_bytes(), journal.read_bytes()), before)
+
+    async def test_without_force_a_destination_created_mid_restore_is_kept(self):
+        real_fsync = os.fsync
+
+        def create(fd):
+            real_fsync(fd)
+            if not self.dest.exists():
+                self.dest.write_bytes(b"someone else")
+
+        with patch.object(os, "fsync", create), self.assertRaises(FileExistsError):
+            await self._restore()
+        self.assertEqual(self.dest.read_bytes(), b"someone else")
+        self.assertEqual(list(self.dest.parent.iterdir()), [self.dest])
+
+
+class CliDownloadKeepsPreviousTests(_BucketCase):
+    def _upload(self, name, data=None):
+        local = self.dir / name
+        if data is None:
+            _make_db(local, "from-bucket")
+        else:
+            local.write_bytes(data)
+        br.upload_backup(self.cfg, str(local))
+        return f"{self.cfg.backups_prefix}{name}.gz"
+
+    def _cli(self, key, out):
+        bucket_cli._download_and_check(self.cfg, key, str(out), True)
+
+    def test_force_keeps_previous_file_when_integrity_check_fails(self):
+        garbage = self._upload("nero_backup_20260101_000000_ab000001.db", b"not sqlite" * 200)
+        good = self._upload("nero_backup_20260102_000000_ab000002.db")
+
+        async def not_ok(path):
+            return {"ok": False, "results": ["row 1 missing from index"]}
+
+        for label, key, ctx in (
+                ("check raises", garbage, contextlib.nullcontext()),
+                ("check not ok", good,
+                 patch.object(bucket_cli, "verify_sqlite_database", not_ok))):
+            with self.subTest(label):
+                staging = Path(tempfile.mkdtemp(dir=self.dir))
+                out = _make_db(staging / "prev.db", "previous")
+                before = out.read_bytes()
+                with ctx, self.assertRaises(br.RemoteBackupError):
+                    self._cli(key, out)
+                self.assertEqual(out.read_bytes(), before)
+                self.assertEqual(list(staging.iterdir()), [out])
+
+    def test_stale_sidecar_beside_destination_is_refused_and_kept(self):
+        key = self._upload("nero_backup_20260101_000000_ab000001.db")
+        for suffix in ("-wal", "-journal"):
+            with self.subTest(suffix):
+                staging = Path(tempfile.mkdtemp(dir=self.dir))
+                out = _make_db(staging / "prev.db", "previous")
+                sidecar = Path(f"{out}{suffix}")
+                sidecar.write_bytes(b"stale")
+                before = out.read_bytes()
+                with self.assertRaisesRegex(br.RemoteBackupError, "sidecar"):
+                    self._cli(key, out)
+                self.assertEqual((out.read_bytes(), sidecar.read_bytes()), (before, b"stale"))
+
+
 class MinFreeMbParsingTests(unittest.TestCase):
     def test_parse_valid_and_invalid_values(self):
         parse = backup_mod._parse_backup_min_free_mb
