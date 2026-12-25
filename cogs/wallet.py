@@ -132,7 +132,7 @@ TAB_META = {
     TAB_TITLES:   {"label": "Titles",   "smallcaps": "ᴛɪᴛʟᴇꜱ",  "singular": "title", "emoji": "<:NameTag:1562903247998427156>"},
     TAB_PRESTIGE: {"label": "Prestige", "smallcaps": "ᴘʀᴇꜱᴛɪɢᴇ", "singular": "prestige", "emoji": "<:PRESTIGEVI:1575899124119773355>"},
     TAB_EQUIPPED: {"label": "Equipped", "smallcaps": "ᴇǫᴜɪᴘᴘᴇᴅ", "singular": "entry", "emoji": "✨"},
-    TAB_HISTORY:  {"label": "History",  "smallcaps": "ʜɪꜱᴛᴏʀʏ", "singular": "event", "emoji": "📜"},
+    TAB_HISTORY:  {"label": "History",  "smallcaps": "ʜɪꜱᴛᴏʀʏ", "singular": "event", "emoji": "<:history:1585826244438528101>"},
 }
 
 # Author-line words are NOT the tab button labels: the buttons use the

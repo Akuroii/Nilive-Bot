@@ -88,7 +88,7 @@ class EmbedTests(unittest.TestCase):
             wallet.TAB_POTIONS: "<:xp_potion:1576417373206872065>",
             wallet.TAB_TITLES: "<:NameTag:1562903247998427156>",
             wallet.TAB_EQUIPPED: "✨",
-            wallet.TAB_HISTORY: "📜",
+            wallet.TAB_HISTORY: "<:history:1585826244438528101>",
         }
         for tab, emoji in expected_others.items():
             button = next(x for x in view.children
@@ -225,10 +225,10 @@ class EmbedTests(unittest.TestCase):
                                     None, None, 0, 1)
         unicode_button = next(c for c in view.children
                               if isinstance(c, wallet.InventoryTabButton)
-                              and c.tab == wallet.TAB_HISTORY)
-        self.assertEqual(str(unicode_button.emoji), "📜")
+                              and c.tab == wallet.TAB_EQUIPPED)
+        self.assertEqual(str(unicode_button.emoji), "✨")
         wallet._strip_view_emoji(view)
-        self.assertEqual(str(unicode_button.emoji), "📜",
+        self.assertEqual(str(unicode_button.emoji), "✨",
                          "a unicode emoji was destroyed by the fallback")
 
     def test_deleted_custom_emoji_does_not_break_the_panel(self):
