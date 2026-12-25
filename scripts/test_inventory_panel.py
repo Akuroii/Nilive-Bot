@@ -87,8 +87,8 @@ class EmbedTests(unittest.TestCase):
             wallet.TAB_COLORS: "<:colorsbuttnonero:1577807407646507038>",
             wallet.TAB_POTIONS: "<:xp_potion:1576417373206872065>",
             wallet.TAB_TITLES: "<:NameTag:1562903247998427156>",
-            wallet.TAB_EQUIPPED: "✨",
-            wallet.TAB_HISTORY: "📜",
+            wallet.TAB_EQUIPPED: "<:equip:1585828875802517514>",
+            wallet.TAB_HISTORY: "<:history:1585826244438528101>",
         }
         for tab, emoji in expected_others.items():
             button = next(x for x in view.children
@@ -224,11 +224,10 @@ class EmbedTests(unittest.TestCase):
         view = wallet.InventoryView(1, 42, wallet.TAB_ITEMS, [],
                                     None, None, 0, 1)
         unicode_button = next(c for c in view.children
-                              if isinstance(c, wallet.InventoryTabButton)
-                              and c.tab == wallet.TAB_HISTORY)
-        self.assertEqual(str(unicode_button.emoji), "📜")
+                              if isinstance(c, wallet.InventoryBackButton))
+        self.assertEqual(str(unicode_button.emoji), "◀")
         wallet._strip_view_emoji(view)
-        self.assertEqual(str(unicode_button.emoji), "📜",
+        self.assertEqual(str(unicode_button.emoji), "◀",
                          "a unicode emoji was destroyed by the fallback")
 
     def test_deleted_custom_emoji_does_not_break_the_panel(self):
@@ -269,13 +268,14 @@ class EmbedTests(unittest.TestCase):
                 if isinstance(c, wallet.InventoryTabButton)]
         self.assertTrue(tabs)
         # Custom (id-bearing) glyphs are the only thing Discord can refuse, so
-        # they are what gets dropped. Unicode glyphs such as "✨" and "📜"
-        # always render and are deliberately left alone — see
+        # they are what gets dropped. A unicode glyph (the Back button's "◀")
+        # always renders and is deliberately left alone — see
         # test_unicode_emoji_is_not_stripped.
         self.assertTrue(
             all(getattr(c.emoji, "id", None) is None for c in tabs),
             "an unusable custom glyph survived the retry")
-        self.assertTrue(any(str(c.emoji) in ("⭐", "✨", "📜") for c in tabs),
+        self.assertTrue(any(str(getattr(c, "emoji", None)) == "◀"
+                            for c in view.children),
                         "valid unicode decoration was destroyed too")
         self.assertTrue(all(c.label for c in tabs), "labels survive")
 

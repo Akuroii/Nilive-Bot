@@ -482,8 +482,8 @@ class PrestigeInventoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(wallet.TAB_META[wallet.TAB_TITLES]["emoji"], "<:NameTag:1562903247998427156>")
         prestige_emoji = "<:PRESTIGEVI:1575899124119773355>"
         self.assertEqual(wallet.TAB_META[wallet.TAB_PRESTIGE]["emoji"], prestige_emoji)
-        self.assertEqual(wallet.TAB_META[wallet.TAB_EQUIPPED]["emoji"], "✨")
-        self.assertEqual(wallet.TAB_META[wallet.TAB_HISTORY]["emoji"], "📜")
+        self.assertEqual(wallet.TAB_META[wallet.TAB_EQUIPPED]["emoji"], "<:equip:1585828875802517514>")
+        self.assertEqual(wallet.TAB_META[wallet.TAB_HISTORY]["emoji"], "<:history:1585826244438528101>")
         # The configured Prestige custom emoji must parse to the same payload
         # consumed by the runtime button; neighboring tab icons stay unchanged.
         from utils.emoji import as_partial_emoji
