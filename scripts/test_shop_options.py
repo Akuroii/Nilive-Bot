@@ -177,5 +177,33 @@ class ShopOptionTests(unittest.TestCase):
         self.assertEqual(preview["action"]["entries"][0]["custom_id"], f"shop_buy_{root}")
 
 
+    def test_rendered_shop_page_lists_roots_only_with_direct_buy_buttons(self):
+        """Rendered `_show_shop_page` output (ported from the former root
+        `test_shop_options.py`, whose only unique assertions these were).
+
+        Option rows and disabled roots must not be listed, and the direct-buy
+        buttons must be exactly one `shop_buy_<root id>`. `_show_shop_page`
+        is kept even though the /shop command is gone (decision D1), so its
+        rendering contract stays covered here.
+        """
+        root = seed_item("Sword")
+        seed_item("Sword option", option_of_id=root)
+        disabled = seed_item("Disabled root")
+        execute("UPDATE shop_items SET enabled=0 WHERE id=?", (disabled,))
+        from cogs.shop import _show_shop_page
+        response = SimpleNamespace(send_message=AsyncMock())
+        interaction = SimpleNamespace(
+            guild=SimpleNamespace(id=GUILD, name="Test Guild"),
+            user=SimpleNamespace(id=USER, roles=[]), response=response)
+        asyncio.run(_show_shop_page(interaction, 0))
+        kwargs = response.send_message.await_args.kwargs
+        listed_names = [field.name for field in kwargs["embed"].fields]
+        button_ids = [item.custom_id for item in kwargs["view"].children]
+        self.assertTrue(any("Sword" in name for name in listed_names))
+        self.assertFalse(any("Sword option" in name for name in listed_names))
+        self.assertFalse(any("Disabled root" in name for name in listed_names))
+        self.assertEqual(button_ids, [f"shop_buy_{root}"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

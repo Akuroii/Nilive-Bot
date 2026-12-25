@@ -6,7 +6,7 @@
 4. Every repair claim must identify its implementation and a regression test.
 5. Claim a test passed only after actually executing it and recording the command, exit code, and output.
 6. Test-function counts are not passing-test counts.
-7. Run script harnesses using their documented `python file.py` entry point; pytest collection is not a substitute.
+7. Run script harnesses using their documented `python file.py` entry point; pytest collection is not a substitute. Files with `test_*` functions or `TestCase` classes and no runner are the exception: `python file.py` runs nothing for them, so run them with pytest. `python scripts/run_python_tests.py` (see `docs/TESTING.md`) picks the right invocation per file.
 8. Test pipelines must retain Python's exit code, not the exit code of `tail` or another consumer. Prefer direct subprocess capture.
 9. Distinguish product failures from test-environment and mock failures.
 10. Do not change production requirements just to run tests. Install test dependencies in an isolated environment.

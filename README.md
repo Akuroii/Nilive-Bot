@@ -1,34 +1,56 @@
-# Shop Designer — save race fixes
+# Nilive Bot
 
-- Base: `main` @ `84a4dec8e10671c557b8e5e965056554281e6f30`
-- Branch: `fix/shop-designer-save-races` @ `f15109b2c2bfeffee57a394755e812aa9f8eee4a` (local, not pushed)
+A Discord bot with a Flask web dashboard. Python, `discord.py`, Flask, `aiosqlite`/SQLite; deployed on Railway from the `Dockerfile` (`python:3.11-slim`).
 
-## Fixes (reimplemented from ideas in `shop-designer-fixes.zip`, not copied)
+## What runs
 
-1. **Duplicate Design on create.** A new design's auto-save (or the Save button) sent a second
-   create POST while the first create was still pending (no id yet) → two `shop_designs` rows.
-   Now no save is sent while a create is pending; the create's reply re-checks dirty state and
-   auto-saves newer edits onto the created id.
-2. **Late save reply overwrote another Design.** A save of design A answering after design B was
-   loaded rebound the editor to A's id while showing B; the next auto-save then wrote B's content
-   into A (data loss). Now a reply from an older editor generation only updates the saved list.
+`start.sh` is the container entry point. It runs the startup barrier and the dashboard OAuth-vault step, then supervises two processes:
 
-## Changed files
+- the bot: `main.py`, which loads every `cogs/*.py` extension;
+- the dashboard: `dashboard/app.py` (templates in `dashboard/templates`, static files in `dashboard/static`).
 
-- `dashboard/static/js/shop-designer.js` — fix
-- `scripts/test_shop_designer_persistence.js` — 18 new race checks (`saveRaceChecks`); harness
-  tags `ctx.fetch` calls (`via: 'fetch'`) so server-side POSTs are counted once
+Both use the SQLite database at `DATABASE_PATH` (default `/app/data/nero.db`, the production volume path).
 
-## Apply
+## Required environment
 
-Copy files over the repo at the same paths. Static JS only: no backend, schema, dependency,
-command or permission change. Hard-refresh the dashboard after deploy.
+The processes refuse to start without:
 
-## Verification
+| Variable | Needed by |
+|---|---|
+| `DISCORD_TOKEN` | bot (`main.py`) |
+| `OWNER_ID` (comma-separated list allowed) | bot and dashboard (`database.py`) |
+| `SECRET_KEY` (32+ characters advised) | dashboard |
 
-- New race checks: 12 of 18 FAILED on unmodified main (both bugs reproduced); all pass with fix.
-- All 13 `scripts/test_shop_designer_*.js` suites pass (persistence 100/100).
-- Python: `test_shop_designer_draft_cycle`, `test_shop_designs_api`, `test_shop_design_readiness`,
-  `test_shop_select_menu_persistence`, `test_shop_publisher_api` pass.
-- Not run: `test_shop_publications.py` (needs bot env config; backend-only, untouched).
-- Not verified in a real browser.
+`DEV_ID`, `DATABASE_PATH`, `PORT`, the Discord OAuth settings and the optional integrations (Twitch, YouTube, backups, staging) are read from the environment too; see `DEBUG_GUIDE.md`, `STAGING.md` and `dashboard/app.py`.
+
+**Never point a development or test process at the production database.** The test runner isolates itself automatically; see `docs/TESTING.md`.
+
+## Layout
+
+| Path | Contents |
+|---|---|
+| `main.py`, `database.py`, `start.sh`, `Dockerfile` | entry points and deployment |
+| `cogs/` | bot features, one extension per file |
+| `utils/` | shared bot/dashboard logic (rank cards, leveling, inventory, minigame engine, startup barrier) |
+| `dashboard/` | Flask app, API blueprints (`dashboard/api/`), templates, static JS/CSS |
+| `assets/` | rank-card fonts and images, streak art |
+| `tests/`, `scripts/test_*` | tests; run them with `scripts/run_python_tests.py` |
+| `tools/`, `scripts/` | operator scripts and probes |
+| `docs/`, `REVIEW/` | documentation and historical audit reports |
+
+## Development
+
+```bash
+pip install -r requirements-dev.txt && npm install --no-package-lock
+python scripts/run_python_tests.py -j 4 --timeout 300
+npm test
+```
+
+Details, known failures and caveats: [`docs/TESTING.md`](docs/TESTING.md).
+
+## More documentation
+
+- [`STATUS.md`](STATUS.md) - current implementation notes
+- [`docs/UNFINISHED_FEATURES.md`](docs/UNFINISHED_FEATURES.md) - Ticket, Tag and Minigames/Events state
+- [`docs/CLEANUP_MANIFEST.md`](docs/CLEANUP_MANIFEST.md) - the December 2026 repository cleanup
+- [`AGENTS.md`](AGENTS.md) - working rules for contributors and agents

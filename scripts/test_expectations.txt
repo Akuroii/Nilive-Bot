@@ -1,0 +1,29 @@
+# Expectations for scripts/run_python_tests.py. One entry per line:
+#   skip  <path>   # not run (reason required)
+#   known <path>   # fails on main today; reported separately from NEW failures
+# Remove a "known" line once the file is fixed (the runner says when it passes).
+#
+# Verified 2026-12-24 on the pristine pre-cleanup tree AND the cleaned tree: the
+# same files fail with the same results, so none were caused by the repo cleanup.
+# Causes have NOT been investigated unless stated.
+
+skip scripts/test_dashboard_xss_browser_server_2026-12-09.py   # starts a Flask server for a browser test and never exits
+skip scripts/test_action_menus_e2e_browser.py                  # needs a Chromium binary (CHROMIUM_EXECUTABLE) and playwright
+
+known scripts/test_afk_dashboard.py                            # test bug: ast rejects a dict comprehension ("malformed node ... DictComp")
+known scripts/test_channel_grouping_acceptance.py              # 1 failure
+known scripts/test_inventory_six_tabs.py                       # 1 failure
+known scripts/test_leveling_voice_hard_blocks.py               # 9 voice-guard checks fail
+known scripts/test_phase1_prestige.py                          # 1 failure
+known scripts/test_phase2_backend.py                           # 16 failures, 1 error
+known scripts/test_prestige_rank_and_item_identity.py          # 4 failures
+known scripts/test_spam_penalty.py                             # fixture check fails ("real Claim All delivered one role and one currency reward")
+known scripts/test_vi_lifecycle.py                             # 4 failures
+known test_free_shop_items.py                                  # 7 failures
+known test_phase1_api.py                                       # 1 failure
+known test_pr105_fixes.py                                      # 2 failures (1 test + 1 subtest); the other 73 pass
+known test_timed_ownership.py                                  # 5 failures; slow (~4 min)
+known tests/test_command_access_engine.py                      # 1 failure
+known tests/test_prestige_phase2.py                            # 1 error
+known tests/test_slash_command_default_permissions.py          # 3 failures
+known tests/test_streak_v2_prototype.py                        # 2 failures (test_04, test_20); the other 26 pass
