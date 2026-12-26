@@ -120,4 +120,47 @@ check('G. embedsFromApi + cleanEmbedsForPayload preserves footer text and icon_u
     });
 });
 
+// H. A footer icon without footer text is refused, and never corrupted
+check('H. icon-only footer is reported and survives re-import uncorrupted', () => {
+    const e = EC.blankEmbed();
+    e.footerIcon = 'https://example.com/i.png';
+    assert.ok(/text is required/i.test(EC.footerError(e)));
+    e.footer = '   ';
+    assert.ok(/text is required/i.test(EC.footerError(e)));
+    e.footer = '';
+    const back = EC.embedFromApi(EC.cleanEmbedForPayload(e));
+    assert.strictEqual(back.footer, '');
+    assert.strictEqual(back.footerIcon, 'https://example.com/i.png');
+    assert.deepEqual(EC.cleanEmbedForPayload(back).footer, { icon_url: 'https://example.com/i.png' });
+});
+
+// I. URL validation
+check('I. malformed or unsupported footer icon URLs are refused', () => {
+    const e = EC.blankEmbed();
+    e.footer = 'text';
+    for (const bad of ['not a url', 'ftp://x/a.png', 'https://', 'javascript:alert(1)', 'attachment://']) {
+        e.footerIcon = bad;
+        assert.ok(EC.footerError(e), 'must reject ' + bad);
+    }
+    for (const good of ['', '  ', 'http://x.test/a.png', ' https://x.test/a.png ', 'attachment://a.png']) {
+        e.footerIcon = good;
+        assert.strictEqual(EC.footerError(e), null, 'must accept ' + JSON.stringify(good));
+    }
+    e.footerIcon = ' https://x.test/a.png ';
+    assert.strictEqual(EC.cleanEmbedForPayload(e).footer.icon_url, 'https://x.test/a.png');
+});
+
+// J. Errors name the embed; preview and JSON import agree
+check('J. per-embed message, preview and JSON import flag bad footers', () => {
+    const bad = EC.blankEmbed();
+    bad.footerIcon = 'https://example.com/i.png';
+    assert.ok(/^Embed 2: /.test(EC.footerErrorForEmbeds([EC.blankEmbed(), bad])));
+    const box = sandbox.document.getElementById('ebPreview');
+    EC.renderPreview(box, { embeds: [bad] });
+    assert.ok(!box.innerHTML.includes('<img class="eb-pe-footer-icon"'));
+    assert.ok(box.innerHTML.includes('Footer text is required'));
+    const parsed = EC.parseMessageJson(JSON.stringify({ embeds: [{ footer: { icon_url: 'https://x/i.png' } }] }));
+    assert.ok(parsed.warnings.some(w => w.code === 'FOOTER_ICON_INVALID'));
+});
+
 console.log(`\n${passed}/${passed} executable Footer Icon URL checks passed.`);

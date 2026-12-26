@@ -58,15 +58,15 @@ Dashboard & mentions button (AFK final-corrections pass, 2026-09-23)
   firing, and the button keeps answering while the feature is disabled.
 * The ``!afk`` activation card carries NO button: mention snapshots are
   collected silently while the member is away. The persistent
-  ``AFKMentionsView`` button (label ``إظهار الرسائل``, attached even when the
+  mentions button (label ``إظهار الرسائل``, attached even when the
   session collected zero mentions) belongs to the CANCELLATION card — a
   post-return way to inspect the messages collected during the session that
   just ended. Its custom_id embeds that session's unique token
   (``afk:mentions:{guild}:{owner}:{session}``), so an old return card can
   never open a LATER session of the same owner and two users can never
-  collide; every live custom_id is re-registered from ``afk_ended_sessions``
-  on cog load, so the button survives restarts without depending on any
-  original View object.
+  collide; one ``DynamicItem`` pattern registered on cog load routes every
+  custom_id and checks it against ``afk_ended_sessions``, so the button
+  survives restarts without depending on any original View object.
 * Only the AFK owner may use the button (Discord cannot hide a public
   component per-user): anyone else gets the exact ephemeral rejection
   ``هش هش ناس فضولية <:catto_evil:1438541407743901738>``; the owner gets an
@@ -310,7 +310,7 @@ class AFKMentionsPager(discord.ui.View):
 
 
 class AFKMentionsView(discord.ui.View):
-    """Persistent mentions button, attached to every AFK cancellation card.
+    """Click logic of the return-card button (never sent; see build_return_view).
 
     Requirements it satisfies: the activation card never carries it — the
     button appears only on the return/cancellation card, as a post-return way
@@ -418,6 +418,19 @@ class AFKMentionsDynamicButton(
             return
         view = AFKMentionsView(self.guild_id, self.owner_id, self.session_id)
         await view._on_click(interaction)
+
+
+def build_return_view(guild_id: int, owner_id: int,
+                      session_id: str) -> discord.ui.View:
+    """The view actually SENT on a return card.
+
+    It holds only the DynamicItem, so discord.py registers the custom_id
+    pattern and no per-message item: one click, one handler, before and after
+    a restart. Sending ``AFKMentionsView`` itself would run both.
+    """
+    view = discord.ui.View(timeout=None)
+    view.add_item(AFKMentionsDynamicButton(guild_id, owner_id, session_id))
+    return view
 
 
 class AFK(commands.Cog):
@@ -559,17 +572,19 @@ class AFK(commands.Cog):
         # endpoints). Approved semantics: it gates ONLY starting NEW AFK
         # sessions — nothing else in this cog ever reads the toggle, so
         # dismissal, mention alerts and the mentions button keep working
-        # while AFK is disabled. Only the enabled flag is honored, not the
-        # role/channel/cooldown/owner-only columns. enabled is the first
-        # column of utils.command_gating.TOGGLE_SELECT.
+        # while AFK is disabled. Of the other columns only cooldown_seconds and
+        # bypass_cooldown_roles apply (below); role/channel/owner-only
+        # do not. enabled is the first column of
+        # utils.command_gating.TOGGLE_SELECT.
         toggle_row = await load_toggle_row(ctx.guild.id, "afk")
         if toggle_row is not None and not toggle_row[0]:
             await ctx.send(AFK_DISABLED_TEXT)
             return
 
-        # Reason policy: <= MAX_REASON_LENGTH characters AS SUBMITTED, so
-        # every space counts — leading, internal and trailing. The length is
-        # therefore measured on the raw argument, BEFORE any normalization:
+        # Reason policy: <= MAX_REASON_LENGTH characters as received from
+        # discord.py, which has already skipped the spaces before the reason;
+        # internal spaces count. The length is
+        # measured on that argument BEFORE any further normalization:
         # padding a reason with spaces can never buy extra characters. An
         # over-long reason is refused outright (nothing is stored) instead
         # of being truncated.
@@ -663,12 +678,15 @@ class AFK(commands.Cog):
     async def register_mention(self, guild_id: int, target_id: int,
                                message_id: int, *, author_id: int,
                                author_name: str, channel_id: int,
-                               content: str) -> tuple[bool, str | None]:
+                               content: str,
+                               new_only: bool = False) -> tuple[bool, str | None]:
         """Count one mention of an AFK member and store its snapshot.
 
         Returns ``(is_afk, reason)`` — ``is_afk`` is False when the target is
         not AFK (nothing was counted); otherwise True with the stored reason
-        (which may be None). The ``(guild, message, target)`` unique key makes
+        (which may be None). With ``new_only`` an already-counted message also
+        returns False, so the caller does not alert for it again.
+        The ``(guild, message, target)`` unique key makes
         the increment idempotent per message: INSERT OR IGNORE reports a
         rowcount of 0 for an already-counted message, so the counter can never
         be bumped twice by double event processing — while two *different*
@@ -698,12 +716,15 @@ class AFK(commands.Cog):
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """, (guild_id, message_id, target_id,
                   author_id, author_name, channel_id, content, session_id))
-            if cursor.rowcount:
+            inserted = bool(cursor.rowcount)
+            if inserted:
                 await db.execute("""
                     UPDATE afk_state SET mention_count = mention_count + 1
                     WHERE guild_id = ? AND user_id = ?
                 """, (guild_id, target_id))
             await db.commit()
+        if new_only and not inserted:
+            return (False, None)
         return (True, reason)
 
     async def dismiss_afk(self, guild_id: int, user_id: int):
@@ -824,9 +845,9 @@ class AFK(commands.Cog):
                 message.author, guild, count)
             # The mentions button belongs to THIS cancellation card only —
             # created here (never at activation), pinned to the session that
-            # just ended, and registered so it also dispatches after a
-            # restart alongside the views rebuilt at cog load.
-            view = AFKMentionsView(guild.id, message.author.id, session_id)
+            # just ended; clicks are routed by the DynamicItem registered at
+            # cog load, so they also work after a restart.
+            view = build_return_view(guild.id, message.author.id, session_id)
             try:
                 await message.channel.send(embed=embed, view=view)
             except Exception as e:
@@ -860,18 +881,21 @@ class AFK(commands.Cog):
                 print(f"[AFK] could not send AFK-mention embed: {e}")
 
     @commands.Cog.listener()
-    async def on_member_remove(self, member: discord.Member):
-        if member.guild is None:
-            return
+    async def on_raw_member_remove(self, payload: discord.RawMemberRemoveEvent):
+        # Raw event: also fires for members missing from the cache. Departures
+        # while the bot is offline are not seen.
         async with aiosqlite.connect(DB_PATH) as db:
             await db.execute(
                 "DELETE FROM afk_state WHERE guild_id = ? AND user_id = ?",
-                (member.guild.id, member.id),
+                (payload.guild_id, payload.user.id),
             )
             await db.commit()
 
     @commands.Cog.listener()
     async def on_message_edit(self, before: discord.Message, after: discord.Message):
+        # Cached messages only: an uncached edit has no "before" mentions, so
+        # it cannot tell a new mention from one that was already there.
+        # Dedup is per (guild, message, target) across sessions.
         if after.guild is None or after.author.bot:
             return
         before_ids = {u.id for u in (before.mentions or [])}
@@ -890,15 +914,6 @@ class AFK(commands.Cog):
             if target_id in handled:
                 continue
             handled.add(target_id)
-            async with aiosqlite.connect(DB_PATH) as db:
-                cur = await db.execute(
-                    "SELECT 1 FROM afk_mentions "
-                    "WHERE guild_id = ? AND message_id = ? AND target_user_id = ?",
-                    (after.guild.id, after.id, target_id),
-                )
-                already_recorded = await cur.fetchone()
-            if already_recorded:
-                continue
             is_afk, reason = await self.register_mention(
                 after.guild.id,
                 target_id,
@@ -907,6 +922,7 @@ class AFK(commands.Cog):
                 author_name=_display_name(after.author, after.guild),
                 channel_id=after.channel.id,
                 content=after.content or "",
+                new_only=True,
             )
             if not is_afk:
                 continue
