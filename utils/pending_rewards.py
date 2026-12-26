@@ -89,13 +89,23 @@ def _row(raw) -> dict:
 
 
 def describe(row: dict) -> str:
-    """Short human label of what is waiting: `2× Tonic`, `Role <@&id>`."""
+    """Short human label of what is waiting: `2× Tonic`, `Role <@&id>`,
+    `500 coins`."""
     payload = row.get("payload") or {}
     if row.get("reward_type") in ("item", "level_claim"):
         quantity = int(payload.get("amount") or payload.get("quantity") or 1)
         return f"{quantity}× {payload.get('item_name')}"
     if payload.get("role_id"):
         return f"Role <@&{payload['role_id']}>"
+    # A currency debt used to render as the bare reward_type ("coins"), which
+    # tells a member nothing about how much is held. Every parker of these
+    # types carries the amount in the payload; a payload without one keeps
+    # the old label instead of raising inside a display helper.
+    if row.get("reward_type") in ("coins", "diamonds"):
+        try:
+            return f"{int(payload.get('amount'))} {row['reward_type']}"
+        except (TypeError, ValueError):
+            return str(row.get("reward_type"))
     return str(row.get("reward_type"))
 
 
@@ -442,6 +452,35 @@ async def resolve_review(guild_id: int, row_id: int, action: str, *,
         except BaseException:
             await db.rollback()
             raise
+
+
+async def discard_delivered(row_id: int, *, guild_id: int | None = None,
+                            user_id: int | None = None) -> bool:
+    """Delete a debt this process parked and then delivered in one go.
+
+    For a caller that parks only as crash insurance during a single
+    operation and delivers immediately afterwards (utils/mission_engine.py
+    parks inside the mission-completion transaction, then delivers): the row
+    exists only for the window between those two steps, so leaving it behind
+    on success would turn this table into a delivery log. The row only has
+    to survive if the process dies in that window.
+
+    Guarded on ``status='delivered'``, so this can never remove a reward
+    that has not been paid: every undelivered state (pending / delivering /
+    needs_review) is untouched.
+    """
+    sql = "DELETE FROM pending_rewards WHERE id=? AND status=?"
+    args: list = [int(row_id), STATUS_DELIVERED]
+    if guild_id is not None:
+        sql += " AND guild_id=?"
+        args.append(int(guild_id))
+    if user_id is not None:
+        sql += " AND user_id=?"
+        args.append(int(user_id))
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute(sql, args)
+        await db.commit()
+        return cursor.rowcount == 1
 
 
 def needs_review(row: dict) -> bool:

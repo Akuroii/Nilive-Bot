@@ -206,7 +206,8 @@ async def _trade_item_conflict(db, guild_id: int, sender: int, receiver: int,
 async def execute_trade(guild_id: int, user_a: int, offer_a: dict,
                          user_b: int, offer_b: dict,
                          reason: str = "Player trade",
-                         idempotency_key: str | None = None) -> dict:
+                         idempotency_key: str | None = None,
+                         weekly_quota: int | None = None) -> dict:
     if user_a == user_b:
         raise TradeError("Cannot trade with yourself.")
     # Always acquire the two member locks in ID order, before SQLite.
@@ -216,13 +217,15 @@ async def execute_trade(guild_id: int, user_a: int, offer_a: dict,
         async with slot_lock(guild_id, second):
             return await _execute_trade_locked(guild_id, user_a, offer_a,
                                                user_b, offer_b, reason,
-                                               idempotency_key)
+                                               idempotency_key,
+                                               weekly_quota)
 
 
 async def _execute_trade_locked(guild_id: int, user_a: int, offer_a: dict,
                                  user_b: int, offer_b: dict,
                                  reason: str = "Player trade",
-                         idempotency_key: str | None = None) -> dict:
+                         idempotency_key: str | None = None,
+                         weekly_quota: int | None = None) -> dict:
     """
     offer_a / offer_b: {"coins": int, "diamonds": int, "items": {name: qty}}
     Everything in offer_a moves from user_a to user_b, and vice versa
@@ -296,6 +299,37 @@ async def _execute_trade_locked(guild_id: int, user_a: int, offer_a: dict,
                             raise TradeError("Trade activity exists without a receipt")
                         return {"success": True, "trade_id": prior_id,
                                 "duplicate": True}
+            # Weekly quota, re-checked INSIDE this BEGIN IMMEDIATE and right
+            # before anything moves. The /trade gate only reserves a slot at
+            # session open; without this, several sessions opened while under
+            # the limit could all settle and blow past it. Counting inside the
+            # write transaction makes "count and settle" one operation, so
+            # concurrent settlements serialize instead of racing. The window
+            # is computed from the clock at settlement time, so a session
+            # held across Friday midnight uses the new week's quota.
+            if weekly_quota and int(weekly_quota) > 0:
+                limit = int(weekly_quota)
+                now_utc = datetime.now(timezone.utc)
+                start_iso, end_iso = cairo_week_window(now_utc)
+                blocked = []
+                for member_id in (user_a, user_b):
+                    used = await _count_week_rows(db, guild_id, member_id,
+                                                  start_iso, end_iso)
+                    if used >= limit:
+                        blocked.append({"user_id": member_id, "used": used})
+                if blocked:
+                    await db.rollback()
+                    return {
+                        "success": False,
+                        "quota": {
+                            "limit": limit,
+                            "blocked": blocked,
+                            "window_start": start_iso,
+                            "window_end": end_iso,
+                        },
+                        "error": "Weekly trade limit reached",
+                    }
+
             a_bal, a_gems, a_items = await _read_balances_and_items(
                 db, guild_id, user_a, list(offer_a.get("items", {}).keys()))
             b_bal, b_gems, b_items = await _read_balances_and_items(
@@ -391,28 +425,98 @@ async def _execute_trade_locked(guild_id: int, user_a: int, offer_a: dict,
     return {"success": True, "trade_id": trade_id}
 
 
-async def count_recent_trades(guild_id: int, user_id: int, days: int = 7) -> int:
-    """Rolling-window count of completed trades involving ``user_id`` in
-    ``guild_id`` within the last ``days`` days, used by cogs/trade.py's
-    weekly trade-frequency limit.
+# ─── Weekly trade quota ─────────────────────────────────────────────────
+# Policy (approved): a member may complete at most WEEKLY_TRADE_LIMIT trades
+# per Cairo calendar week, Saturday 00:00 Cairo -> next Saturday 00:00
+# Cairo, shared across the whole guild (not per partner), with no
+# carry-over of unused slots.
+#
+# The week is read straight off trade_history.created_at — no per-member
+# counter and no reset job, so there is nothing to drift out of sync and no
+# schema change. utils/timezone.py owns the boundaries (Africa/Cairo, DST
+# aware).
+#
+# Timestamps are compared with julianday() on BOTH sides. trade_history
+# holds two shapes of timestamp: this module writes
+# ``datetime.now(timezone.utc).isoformat()`` ("2026-12-25T10:00:00+00:00")
+# and older/bot-era rows carry SQLite's CURRENT_TIMESTAMP text
+# ("2026-12-25 10:00:00"). Those two shapes do not sort together as plain
+# text (the space separator sorts before "T"), so a text comparison
+# silently miscounts legacy rows. julianday() parses both shapes to the
+# same instant. trade_history has no index on created_at today, so the
+# conversion costs nothing that could otherwise be saved.
+def cairo_week_window(now: datetime | None = None) -> tuple[str, str]:
+    """The (start, end) ISO instants of the Cairo week containing ``now``.
 
-    This is a rolling window read straight off trade_history.created_at,
-    not a separate per-user counter with its own reset timestamp: no new
-    table or schema change needed, and the limit frees up one slot at a
-    time as each of a user's trades ages past the window, rather than all
-    four resetting together on a fixed calendar boundary.
+    Returned as ISO-8601 strings so they can be bound as SQL parameters.
+    ``end`` is the exclusive upper bound (next Saturday 00:00 Cairo).
+    """
+    from utils.timezone import cairo_week_bounds
+    start, end = cairo_week_bounds(now)
+    return start.isoformat(), end.isoformat()
+
+
+async def _count_week_rows(db, guild_id: int, user_id: int,
+                           start_iso: str, end_iso: str) -> int:
+    """Count ``user_id``'s completed trades in one window on an open
+    connection, so the caller can run it inside its own transaction."""
+    cursor = await db.execute(
+        """
+        SELECT COUNT(*) FROM trade_history
+        WHERE guild_id = ? AND (user_a = ? OR user_b = ?)
+          AND julianday(created_at) >= julianday(?)
+          AND julianday(created_at) < julianday(?)
+        """,
+        (guild_id, user_id, user_id, start_iso, end_iso),
+    )
+    row = await cursor.fetchone()
+    return row[0] if row else 0
+
+
+async def count_week_trades(guild_id: int, user_id: int,
+                            now: datetime | None = None) -> int:
+    """Completed trades of ``user_id`` in the current Cairo week."""
+    start_iso, end_iso = cairo_week_window(now)
+    async with aiosqlite.connect(DB_PATH) as db:
+        return await _count_week_rows(db, guild_id, user_id, start_iso, end_iso)
+
+
+async def count_recent_trades(guild_id: int, user_id: int, days: int = 7) -> int:
+    """Rolling-window count of completed trades involving ``user_id``.
+
+    Kept for callers/tests that still ask for a trailing window, but the
+    /trade gate no longer uses it: the approved policy is 4 trades per
+    Cairo calendar week (count_week_trades), not a rolling window. The
+    julianday() form fixes the mixed-timestamp comparison described above.
     """
     async with aiosqlite.connect(DB_PATH) as db:
         cursor = await db.execute(
             """
             SELECT COUNT(*) FROM trade_history
             WHERE guild_id = ? AND (user_a = ? OR user_b = ?)
-              AND created_at >= datetime('now', ?)
+              AND julianday(created_at) >= julianday('now', ?)
             """,
             (guild_id, user_id, user_id, f"-{int(days)} days"),
         )
         row = await cursor.fetchone()
     return row[0] if row else 0
+
+
+def _parse_offer(raw) -> tuple[dict, bool]:
+    """Decode one trade_history offer blob as (offer, corrupt).
+
+    /trade_history renders every stored offer, so a single unreadable row
+    (an interrupted write, or a row from an older shape) must not raise a
+    traceback and hide the member's whole history. A corrupt side degrades
+    to an empty offer and the caller can flag the row.
+    """
+    try:
+        parsed = json.loads(raw) if raw else {}
+    except (TypeError, ValueError):
+        return {}, True
+    if not isinstance(parsed, dict):
+        return {}, True
+    return parsed, False
 
 
 async def get_trade_history(guild_id: int, user_id: int = None, limit: int = 50) -> list[dict]:
@@ -431,8 +535,13 @@ async def get_trade_history(guild_id: int, user_id: int = None, limit: int = 50)
         cursor = await db.execute(query, params)
         rows = await cursor.fetchall()
 
-    return [{
-        "id": r[0], "user_a": r[1], "user_b": r[2],
-        "offer_a": json.loads(r[3]), "offer_b": json.loads(r[4]),
-        "created_at": r[5],
-    } for r in rows]
+    history = []
+    for r in rows:
+        offer_a, bad_a = _parse_offer(r[3])
+        offer_b, bad_b = _parse_offer(r[4])
+        history.append({
+            "id": r[0], "user_a": r[1], "user_b": r[2],
+            "offer_a": offer_a, "offer_b": offer_b,
+            "created_at": r[5], "corrupt": bad_a or bad_b,
+        })
+    return history

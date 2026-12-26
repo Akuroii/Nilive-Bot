@@ -518,11 +518,25 @@ class Missions(commands.Cog):
         # messages + words share one definitions query and one SQLite
         # connection (record_activities batches both counters from this
         # single event; a 0 word count is filtered out inside).
-        await record_activities(
-            self.bot, message.guild.id, message.author.id,
-            {"messages": 1, "words": word_count},
-            channel_id=_effective_channel_id(message.channel),
-        )
+        #
+        # Isolated exactly like the voice listener below: a "database is
+        # locked" or a broken definition must not escape as an unhandled
+        # task exception. The event is dispatched to every listener that
+        # wants it (leveling, MVP), so this is also what keeps a mission
+        # failure from showing up as a traceback attributed to them. The
+        # completion/reward loop inside record_activities already isolates
+        # per-reward failures; this covers the progress writes and the
+        # definitions query around them.
+        try:
+            await record_activities(
+                self.bot, message.guild.id, message.author.id,
+                {"messages": 1, "words": word_count},
+                channel_id=_effective_channel_id(message.channel),
+            )
+        except Exception as e:
+            print(f"[MISSIONS] message activity error for member "
+                  f"{message.author.id} in guild {message.guild.id} "
+                  f"channel {getattr(message.channel, 'id', None)}: {e}")
 
     @commands.Cog.listener()
     async def on_activity_voice_tick(self, guild: discord.Guild,

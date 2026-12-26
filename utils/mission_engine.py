@@ -393,7 +393,22 @@ async def record_activity(bot, guild_id: int, user_id: int,
 
 
 HELD_REWARD_NOTICE = ("Your mission is complete! Your reward is waiting for "
-                      "delivery because of an item conflict.")
+                      "delivery because of {cause}.")
+# The hold notice used to say "because of an item conflict" for every reward
+# type, which is only true on the item path: a held coins payout involves no
+# item, and a role the bot cannot assign is not an item clash either. The
+# cause is now chosen per type, and the fallback names no cause rather than a
+# wrong one.
+HELD_REWARD_CAUSE = {
+    "item": "an item conflict",
+    "level_claim": "an item conflict",
+    "role": "a role assignment problem",
+    "temp_role": "a role assignment problem",
+}
+HELD_REWARD_DEFAULT_CAUSE = "a payout problem"
+# `/inventory` is where an item hold is visible; a currency or role hold is
+# not on that page, so the pointer is only appended where it is true.
+HELD_REWARD_INVENTORY_TYPES = frozenset({"item", "level_claim"})
 
 
 async def _send_member_notice(bot, guild_id: int, user_id: int, text: str,
@@ -422,9 +437,14 @@ async def _send_member_notice(bot, guild_id: int, user_id: int, text: str,
 async def _notify_held_reward(bot, guild_id: int, user_id: int,
                               definition: dict, channel_id) -> bool:
     """Tell the member their completed mission's reward is being held."""
-    text = (f"**{definition.get('name')}** — {HELD_REWARD_NOTICE} It will be "
-            f"delivered automatically once that is resolved; you do not need "
-            f"to do the mission again. See `/inventory`.")
+    rtype = str(definition.get("reward_type") or "").strip().lower()
+    cause = HELD_REWARD_CAUSE.get(rtype, HELD_REWARD_DEFAULT_CAUSE)
+    hint = (" See `/inventory`."
+            if rtype in HELD_REWARD_INVENTORY_TYPES else "")
+    text = (f"**{definition.get('name')}** — "
+            + HELD_REWARD_NOTICE.format(cause=cause)
+            + " It will be delivered automatically once that is resolved; "
+              "you do not need to do the mission again." + hint)
     return await _send_member_notice(
         bot, guild_id, user_id, text, channel_id, kind="held-reward")
 
@@ -489,6 +509,10 @@ async def record_activities(bot, guild_id: int, user_id: int,
     # period. Kept beside the list rather than written into the definition dicts
     # because those are returned to (and rendered by) callers.
     period_keys: dict[int, str] = {}
+    # Reward row id per completed mission, for every non-XP reward that was
+    # parked in the same transaction as the completion. Delivered right after
+    # the commit (below), and durable if that attempt or the process fails.
+    parked: dict[int, int] = {}
 
     async with aiosqlite.connect(DB_PATH) as db:
         for d in matching:
@@ -526,6 +550,53 @@ async def record_activities(bot, guild_id: int, user_id: int,
                     new_progress, int(just_completed),
                     now.isoformat() if just_completed else None,
                 ))
+                if just_completed and d["reward_type"] != "xp":
+                    # Same crash window as the XP queue below, for every other
+                    # reward type. Once `completed=1` commits this mission can
+                    # never complete again, so a coins/diamonds/role/item grant
+                    # attempted afterwards has exactly one chance: a refusal
+                    # (item name clash, missing member, misconfigured role) or
+                    # a crash in between loses the reward permanently. Parking
+                    # the debt in the SAME transaction makes the completion and
+                    # the debt land together; utils/pending_rewards then
+                    # delivers it, retries refusals, and routes an unknown
+                    # outcome to staff review. Existing table, existing API —
+                    # no schema change, and no change to what a mission pays.
+                    from utils.pending_rewards import park
+                    try:
+                        parked[d["id"]] = await park(
+                            guild_id, user_id, d["reward_type"],
+                            {
+                                "amount": (d["reward_value"]
+                                           if d["reward_type"] in ("coins", "diamonds") else None),
+                                "role_id": (d["reward_value"]
+                                            if d["reward_type"] in ("role", "temp_role") else None),
+                                "item_name": (d["reward_value"]
+                                              if d["reward_type"] == "item" else None),
+                                "duration_hours": d.get("reward_duration_hours"),
+                                "reason": f"Mission complete: {d['name']}",
+                                "source": "mission",
+                                "idempotency_key": (
+                                    f"mission:{guild_id}:{user_id}:{d['id']}:"
+                                    f"{period_key}"),
+                            },
+                            source="mission",
+                            reason=f"Mission complete: {d['name']}",
+                            error="Queued with the mission completion",
+                            db=db,
+                            # No attempt has happened yet: the first one is the immediate
+                            # delivery right after this commits. Counting it this way keeps
+                            # `attempts` identical to the pre-existing mission path, where
+                            # the engine parked only after a refused first attempt.
+                            attempts=0,
+                        )
+                    except Exception as exc:
+                        # A DB fault here must not cost the member their progress: the
+                        # completion still commits, and the reward falls back to the single
+                        # post-commit attempt this path used before (printed, not durable).
+                        print(f"[MISSIONS] could not park the reward for mission "
+                              f"{d['id']} ({d['name']}) guild={guild_id} "
+                              f"user={user_id}: {exc}")
                 if just_completed and d["reward_type"] == "xp":
                     # Queue the award in the SAME transaction that commits the
                     # completion - this is the crash window. Once `completed=1`
@@ -582,16 +653,56 @@ async def record_activities(bot, guild_id: int, user_id: int,
             # award, and a replay of this completion must not park it twice.
             idem = (f"mission:{guild_id}:{user_id}:{d['id']}:"
                     f"{period_keys.get(d['id'])}")
-            result = await give_reward(
-                bot, guild_id, user_id, d["reward_type"],
-                amount=d["reward_value"] if d["reward_type"] in ("coins", "diamonds", "xp") else None,
-                role_id=d["reward_value"] if d["reward_type"] in ("role", "temp_role") else None,
-                item_name=d["reward_value"] if d["reward_type"] == "item" else None,
-                duration_hours=d.get("reward_duration_hours"),
-                reason=f"Mission complete: {d['name']}",
-                source="mission",
-                idempotency_key=idem,
-            )
+            if d["id"] in parked:
+                # Non-XP: the debt is already committed (step above), so this
+                # is only the immediate delivery attempt. pending_rewards owns
+                # the retry/needs_review/escalation rules and keeps the row as
+                # the single ledger entry for this completion, so a refused
+                # grant here can never be paid twice and never silently
+                # disappears.
+                from utils.pending_rewards import retry as retry_pending
+                outcome = await retry_pending(
+                    bot, guild_id=guild_id, user_id=user_id,
+                    row_id=parked[d["id"]], details=True)
+                details = outcome.get("details") or []
+                if details:
+                    result = details[0]["result"]
+                else:
+                    # The row is no longer `pending` (a concurrent sweep
+                    # claimed it, or staff already decided it), so there is
+                    # nothing to announce from here; the row is the record.
+                    result = {"success": bool(outcome.get("delivered"))}
+                if outcome.get("still_pending") and not result.get("pending"):
+                    result = {**result, "pending": True}
+                if outcome.get("delivered"):
+                    # Paid on the spot: the row existed only as insurance
+                    # against dying between the commit and this delivery, so
+                    # it is dropped again. A row that is still outstanding
+                    # (pending / needs_review) stays, which is the whole point.
+                    from utils.pending_rewards import discard_delivered
+                    await discard_delivered(
+                        parked[d["id"]], guild_id=guild_id, user_id=user_id)
+            elif d["reward_type"] == "xp":
+                result = await give_reward(
+                    bot, guild_id, user_id, "xp",
+                    amount=d["reward_value"],
+                    reason=f"Mission complete: {d['name']}",
+                    source="mission",
+                    idempotency_key=idem,
+                )
+            else:
+                # Defensive: a reward type that somehow failed to park still
+                # gets its single direct attempt rather than being skipped.
+                result = await give_reward(
+                    bot, guild_id, user_id, d["reward_type"],
+                    amount=d["reward_value"] if d["reward_type"] in ("coins", "diamonds") else None,
+                    role_id=d["reward_value"] if d["reward_type"] in ("role", "temp_role") else None,
+                    item_name=d["reward_value"] if d["reward_type"] == "item" else None,
+                    duration_hours=d.get("reward_duration_hours"),
+                    reason=f"Mission complete: {d['name']}",
+                    source="mission",
+                    idempotency_key=idem,
+                )
             if result.get("pending"):
                 # Held, not lost (utils.pending_rewards). Said once, here: a
                 # later retry goes through give_reward only, never this loop.
