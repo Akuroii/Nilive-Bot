@@ -11,6 +11,7 @@
 pytest==9.2.0
 pytest-asyncio==1.5.0       # tests/test_trade_security_gate.py
 beautifulsoup4==4.15.0      # scripts/test_workstream2_acceptance.py
+moto[server]==5.2.7         # scripts/test_backup_remote.py (local S3 server)
 
 # Optional, NOT validated in the audit environment (no browser available):
 # browser-driven checks (tests/verify_mvp_boost_browser.py) use playwright and a
