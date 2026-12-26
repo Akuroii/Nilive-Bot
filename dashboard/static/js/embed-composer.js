@@ -45,10 +45,10 @@ window.EmbedComposer = (function () {
 
     function blankEmbed() {
         return { title: '', description: '', color: '#7c5cbf', author: '',
-                 footer: '', thumbnail: '', image: '', fields: [] };
+                 footer: '', footerIcon: '', thumbnail: '', image: '', fields: [] };
     }
     function embedHasContent(e) {
-        return !!(e.title || e.description || e.author || e.footer ||
+        return !!(e.title || e.description || e.author || e.footer || e.footerIcon ||
                   e.image || e.thumbnail || (e.fields && e.fields.length));
     }
 
@@ -380,6 +380,10 @@ window.EmbedComposer = (function () {
                     <div class="form-group">
                         <label class="form-label">Footer</label>
                         <input class="form-input" data-field="footer" data-idx="${i}" value="${attr(e.footer)}">
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label">Footer Icon URL</label>
+                        <input class="form-input" data-field="footerIcon" data-idx="${i}" value="${attr(e.footerIcon)}" placeholder="https://...">
                     </div>
                     <div class="form-group">
                         <label class="form-label">Thumbnail URL</label>
@@ -808,7 +812,12 @@ window.EmbedComposer = (function () {
             }
             if (e.image) html += `<img class="eb-pe-image" src="${attr(e.image)}" alt="" onerror="this.style.display='none'">`;
             if (e.thumbnail) html += `<img class="eb-pe-thumb" src="${attr(e.thumbnail)}" alt="" onerror="this.style.display='none'">`;
-            if (e.footer) html += `<div class="eb-pe-footer">${esc(e.footer)}</div>`;
+            if (e.footer || e.footerIcon) {
+                html += `<div class="eb-pe-footer">`;
+                if (e.footerIcon) html += `<img class="eb-pe-footer-icon" src="${attr(e.footerIcon)}" alt="" onerror="this.style.display='none'" style="width:16px;height:16px;border-radius:50%;vertical-align:middle;margin-right:6px;">`;
+                if (e.footer) html += `${esc(e.footer)}`;
+                html += `</div>`;
+            }
             html += `</div>`;
         }
 
@@ -832,7 +841,11 @@ window.EmbedComposer = (function () {
         if (e.description) out.description = e.description;
         if (e.color) { try { out.color = parseInt(e.color.replace('#', ''), 16); } catch (err) {} }
         if (e.author) out.author = { name: e.author };
-        if (e.footer) out.footer = { text: e.footer };
+        if (e.footer || e.footerIcon) {
+            out.footer = {};
+            if (e.footer) out.footer.text = e.footer;
+            if (e.footerIcon) out.footer.icon_url = e.footerIcon;
+        }
         if (e.image) out.image = { url: e.image };
         if (e.thumbnail) out.thumbnail = { url: e.thumbnail };
         if (e.fields && e.fields.length) {
@@ -861,6 +874,7 @@ window.EmbedComposer = (function () {
                 : '#7c5cbf',
             author: (e.author && e.author.name) || e.author || '',
             footer: (e.footer && e.footer.text) || e.footer || '',
+            footerIcon: (e.footer && e.footer.icon_url) || e.footer_icon || '',
             thumbnail: (e.thumbnail && e.thumbnail.url) || e.thumbnail || '',
             image: (e.image && e.image.url) || e.image || '',
             fields: (e.fields || []).map(f => ({

@@ -88,6 +88,8 @@ Dashboard & mentions button (AFK final-corrections pass, 2026-09-23)
 """
 
 import math
+import re
+import time
 import uuid
 
 import aiosqlite
@@ -126,9 +128,11 @@ AFK_ZERO_MENTIONS_TEXT = "لا يوجد منشن محفوظ في جلسة الـ
 # the maximum and the submitted length so the member can trim the reason
 # without guessing instead of having it silently cut.
 AFK_REASON_TOO_LONG_TEXT = (
-    "سبب الـ AFK طويل جدًا: الحد الأقصى {max} حرفًا كما أُرسل "
-    "(كل مسافة تُحتسب: الأولى والداخلية والأخيرة)، وقد أرسلت {length}.\n"
-    "اختصره ثم أعد المحاولة: `!afk <السبب>`")
+    "سبب الـ AFK طويل جدًا: الحد الأقصى {max} حرفًا، وقد أرسلت {length}. اختصره ثم أعد المحاولة"
+)
+AFK_REASON_DM_FAILED_TEXT = (
+    "تعذّر إرسال رسالة الرفض في الخاص؛ يُرجى فتح الرسائل الخاصة ثم إعادة المحاولة."
+)
 
 # Persistent "show saved messages" button on the AFK cancellation card. The
 # approved label is a custom emoji plus this exact Arabic label — in
@@ -356,10 +360,71 @@ class AFKMentionsView(discord.ui.View):
             embed=embed, view=pager, ephemeral=True)
 
 
+class AFKMentionsDynamicButton(
+    discord.ui.DynamicItem[discord.ui.Button],
+    template=r"afk:mentions:(?P<guild_id>\d+):(?P<owner_id>\d+):(?P<session_id>[^:]+)",
+):
+    """Stateless DynamicItem router for ``afk:mentions:{guild}:{owner}:{session}``."""
+
+    def __init__(self, guild_id: int, owner_id: int, session_id: str):
+        self.guild_id = int(guild_id)
+        self.owner_id = int(owner_id)
+        self.session_id = str(session_id)
+        super().__init__(
+            discord.ui.Button(
+                label=AFK_BUTTON_LABEL,
+                emoji=AFK_BUTTON_EMOJI,
+                style=discord.ButtonStyle.secondary,
+                custom_id=f"afk:mentions:{self.guild_id}:{self.owner_id}:{self.session_id}",
+            )
+        )
+
+    @classmethod
+    async def from_custom_id(
+        cls,
+        interaction: discord.Interaction,
+        item: discord.ui.Button,
+        match: re.Match[str],
+    ):
+        return cls(
+            int(match.group("guild_id")),
+            int(match.group("owner_id")),
+            match.group("session_id"),
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        inter_guild_id = getattr(interaction, "guild_id", None)
+        if inter_guild_id is not None and inter_guild_id != self.guild_id:
+            await interaction.response.send_message(
+                "هذه الجلسة لا تنتمي إلى هذا السيرفر.", ephemeral=True
+            )
+            return
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message(
+                AFK_NOT_OWNER_TEXT, ephemeral=True
+            )
+            return
+        async with aiosqlite.connect(DB_PATH) as db:
+            cur = await db.execute(
+                "SELECT 1 FROM afk_ended_sessions "
+                "WHERE guild_id = ? AND owner_id = ? AND session_id = ?",
+                (self.guild_id, self.owner_id, self.session_id),
+            )
+            exists = await cur.fetchone()
+        if not exists:
+            await interaction.response.send_message(
+                "لم يتم العثور على جلسة الـ AFK هذه.", ephemeral=True
+            )
+            return
+        view = AFKMentionsView(self.guild_id, self.owner_id, self.session_id)
+        await view._on_click(interaction)
+
+
 class AFK(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self._seen_messages: set[int] = set()
+        self._afk_cooldowns: dict[tuple, float] = {}
 
     # ─── schema (same ensure_table pattern as sticky.py / customcommands.py) ──
 
@@ -368,36 +433,8 @@ class AFK(commands.Cog):
         await self.register_persistent_views()
 
     async def register_persistent_views(self):
-        """Re-register the return-card button of every recorded session.
-
-        The button lives on the CANCELLATION card, so after a restart the
-        live custom_ids are the ENDED sessions recorded in
-        ``afk_ended_sessions`` — including zero-mention sessions, which have
-        no ``afk_mentions`` rows to be discovered from. This reads only that
-        session-identity metadata: snapshot rows stay in SQLite and are
-        fetched per session (one page at a time) when its button is clicked —
-        never loaded into memory here. Registration is keyed by the
-        deterministic custom_id, and discord.py's view store keeps one
-        dispatcher per custom_id, so a duplicate registration for the same
-        session cannot create double-replies.
-        """
-        try:
-            async with aiosqlite.connect(DB_PATH) as db:
-                cursor = await db.execute(
-                    "SELECT guild_id, owner_id, session_id "
-                    "FROM afk_ended_sessions")
-                sessions = await cursor.fetchall()
-        except Exception as e:
-            print(f"[AFK] could not load ended sessions for view "
-                  f"re-registration: {e}")
-            return
-        for guild_id, owner_id, session_id in sessions:
-            try:
-                self.bot.add_view(
-                    AFKMentionsView(guild_id, owner_id, session_id))
-            except Exception as e:
-                print(f"[AFK] could not re-register mentions view "
-                      f"{guild_id}/{owner_id}/{session_id}: {e}")
+        """Register the stateless DynamicItem handler once on cog load."""
+        self.bot.add_dynamic_items(AFKMentionsDynamicButton)
 
     async def ensure_table(self):
         async with aiosqlite.connect(DB_PATH) as db:
@@ -543,10 +580,50 @@ class AFK(commands.Cog):
         # the length check, so it never influences what is accepted.
         submitted = reason or ""
         if len(submitted) > MAX_REASON_LENGTH:
-            await ctx.send(AFK_REASON_TOO_LONG_TEXT.format(
-                max=MAX_REASON_LENGTH, length=len(submitted)))
+            msg = AFK_REASON_TOO_LONG_TEXT.format(
+                max=MAX_REASON_LENGTH, length=len(submitted))
+            dm_sent = False
+            try:
+                await ctx.author.send(msg)
+                dm_sent = True
+            except Exception:
+                dm_sent = False
+            if dm_sent:
+                try:
+                    await ctx.message.delete()
+                except Exception:
+                    pass
+            else:
+                try:
+                    await ctx.send(AFK_REASON_DM_FAILED_TEXT)
+                except Exception:
+                    pass
             return
         reason = submitted.strip() or None
+        if toggle_row is not None and len(toggle_row) > 5:
+            try:
+                cooldown_seconds = int(toggle_row[4]) if toggle_row[4] is not None else 0
+            except (TypeError, ValueError):
+                cooldown_seconds = 0
+            bypass_cooldown_roles = toggle_row[5]
+            if cooldown_seconds > 0:
+                bypass_roles: set[int] = set()
+                if bypass_cooldown_roles:
+                    try:
+                        import json as _json
+                        bypass_roles = {int(r) for r in _json.loads(bypass_cooldown_roles)}
+                    except Exception:
+                        pass
+                member_role_ids = {r.id for r in getattr(ctx.author, "roles", [])}
+                if not (member_role_ids & bypass_roles):
+                    now = time.time()
+                    key = (ctx.guild.id, ctx.author.id, "afk")
+                    last = self._afk_cooldowns.get(key, 0)
+                    if now - last < cooldown_seconds:
+                        remaining = round(cooldown_seconds - (now - last), 1)
+                        await ctx.send(f"Slow down — try again in {remaining}s.")
+                        return
+                    self._afk_cooldowns[key] = now
         await self.set_afk(ctx.guild.id, ctx.author.id, reason)
         # The activation card carries NO mentions button: snapshots are
         # collected silently. The button belongs to the future cancellation
@@ -769,10 +846,6 @@ class AFK(commands.Cog):
             # restart alongside the views rebuilt at cog load.
             view = AFKMentionsView(guild.id, message.author.id, session_id)
             try:
-                self.bot.add_view(view)
-            except Exception as e:
-                print(f"[AFK] could not register mentions view: {e}")
-            try:
                 await message.channel.send(embed=embed, view=view)
             except Exception as e:
                 print(f"[AFK] could not send AFK-end embed: {e}")
@@ -803,6 +876,63 @@ class AFK(commands.Cog):
                 await message.channel.send(embed=embed)
             except Exception as e:
                 print(f"[AFK] could not send AFK-mention embed: {e}")
+
+    @commands.Cog.listener()
+    async def on_member_remove(self, member: discord.Member):
+        if member.guild is None:
+            return
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute(
+                "DELETE FROM afk_state WHERE guild_id = ? AND user_id = ?",
+                (member.guild.id, member.id),
+            )
+            await db.commit()
+
+    @commands.Cog.listener()
+    async def on_message_edit(self, before: discord.Message, after: discord.Message):
+        if after.guild is None or after.author.bot:
+            return
+        before_ids = {u.id for u in (before.mentions or [])}
+        added_mentions = [
+            u for u in (after.mentions or []) if u.id not in before_ids
+        ]
+        if not added_mentions:
+            return
+        handled: set[int] = set()
+        for target in added_mentions:
+            target_id = target.id
+            if target_id == after.author.id:
+                continue
+            if self.bot.user is not None and target_id == self.bot.user.id:
+                continue
+            if target_id in handled:
+                continue
+            handled.add(target_id)
+            async with aiosqlite.connect(DB_PATH) as db:
+                cur = await db.execute(
+                    "SELECT 1 FROM afk_mentions "
+                    "WHERE guild_id = ? AND message_id = ? AND target_user_id = ?",
+                    (after.guild.id, after.id, target_id),
+                )
+                already_recorded = await cur.fetchone()
+            if already_recorded:
+                continue
+            is_afk, reason = await self.register_mention(
+                after.guild.id,
+                target_id,
+                after.id,
+                author_id=after.author.id,
+                author_name=_display_name(after.author, after.guild),
+                channel_id=after.channel.id,
+                content=after.content or "",
+            )
+            if not is_afk:
+                continue
+            embed = self.build_afk_mention_embed(target, after.guild, reason)
+            try:
+                await after.channel.send(embed=embed)
+            except Exception as e:
+                print(f"[AFK] could not send AFK-mention embed on edit: {e}")
 
 
 async def setup(bot):

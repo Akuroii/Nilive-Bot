@@ -105,6 +105,14 @@ class FakeUser:
         self.global_name = name
         self.bot = is_bot
         self._avatar = _FakeAsset(avatar_url) if avatar_url else None
+        self.dm_sent = []
+        self.dm_fail = False
+
+    async def send(self, content=None, *, embed=None, **kwargs):
+        if self.dm_fail:
+            raise RuntimeError("DM blocked")
+        self.dm_sent.append({"content": content, "embed": embed, "kwargs": kwargs})
+        return None
 
     @property
     def display_avatar(self):
@@ -124,6 +132,23 @@ class FakeBot:
         self.member_users = users
         self.user = FakeUser(999999, "Bot", "Bot", is_bot=True)
         self.added_views: dict[str, object] = {}
+        self.dynamic_items: list[object] = []
+
+    def add_dynamic_items(self, *items):
+        self.dynamic_items.extend(items)
+
+    async def dispatch_custom_id(self, custom_id: str, interaction):
+        import re as _re
+        pattern = _re.compile(
+            r"afk:mentions:(?P<guild_id>\d+):(?P<owner_id>\d+):(?P<session_id>[^:]+)"
+        )
+        for cls in self.dynamic_items:
+            m = pattern.match(custom_id)
+            if m:
+                item = await cls.from_custom_id(interaction, None, m)
+                await item.callback(interaction)
+                return
+        raise KeyError(custom_id)
 
     async def get_context(self, message):
         return message._ctx
@@ -174,6 +199,10 @@ class FakeMessage:
         self.content = content
         self.mentions = list(mentions or [])
         self._ctx = ctx
+        self.deleted = False
+
+    async def delete(self):
+        self.deleted = True
 
 
 class FakeCtx:
@@ -843,11 +872,11 @@ async def run(db_path):
     custom_a = view_a.children[0].custom_id
     custom_b = view_b.children[0].custom_id
     custom_o = view_o.children[0].custom_id
-    check("restart re-registers every return-card button [20]",
-          all(c in bot.added_views for c in (custom_a, custom_b, custom_o)))
-    re_view_a = bot.added_views[custom_a]
+    check("restart registers DynamicItem once (no per-session add_view) [20]",
+          afk_mod.AFKMentionsDynamicButton in bot.dynamic_items
+          and len(bot.added_views) == 0)
     re_click = FakeInteraction(author, guild)
-    await re_view_a._on_click(re_click)
+    await bot.dispatch_custom_id(custom_a, re_click)
     re_panel = (re_click.response.sent[-1]["embed"].description or "")
     check("re-registered button resolves the correct ended session [20]",
           "A-one" in re_panel and "B-one" not in re_panel)
@@ -869,9 +898,9 @@ async def run(db_path):
     await cog_z.cog_load()
     custom_z = view_z.children[0].custom_id
     check("zero-mention return button survives restart [20]",
-          custom_z in bot.added_views)
+          afk_mod.AFKMentionsDynamicButton in bot.dynamic_items)
     z_click = FakeInteraction(third, guild)
-    await bot.added_views[custom_z]._on_click(z_click)
+    await bot.dispatch_custom_id(custom_z, z_click)
     check("re-registered zero-mention button answers the zero-state [9]",
           z_click.response.sent[-1]["content"] ==
           "لا يوجد منشن محفوظ في جلسة الـ AFK هذه حتى الآن.")
@@ -1127,9 +1156,9 @@ async def run(db_path):
     finally:
         aiosqlite.connect = original_connect
 
-    check("startup reads ended-session identity metadata",
-          any("SELECT" in s.upper() and "afk_ended_sessions" in s
-              for s in captured_sql))
+    check("startup reads no ended-session rows into RAM (DynamicItem)",
+          not any("SELECT" in s.upper() and "afk_ended_sessions" in s
+                  for s in captured_sql))
     check("startup never SELECTs snapshot rows into RAM",
           not any(s.upper().startswith("SELECT") and "afk_mentions" in s
                   for s in captured_sql))
@@ -1161,20 +1190,20 @@ async def run(db_path):
     custom_sc_b = sc_b.children[0].custom_id
     custom_ancient = afk_mod._mentions_custom_id(
         guild.id, author.id, ancient_token)
-    check("after restart all three buttons are re-registered",
-          all(c in bot.added_views
-              for c in (custom_sc_a, custom_sc_b, custom_ancient)))
+    check("after restart DynamicItem is registered once (zero per-row add_view)",
+          afk_mod.AFKMentionsDynamicButton in bot.dynamic_items
+          and len(bot.added_views) == 0)
 
     re_a = FakeInteraction(author, guild)
-    await bot.added_views[custom_sc_a]._on_click(re_a)
+    await bot.dispatch_custom_id(custom_sc_a, re_a)
     check("after restart button A still shows A",
           "Alpha ping" in (re_a.response.sent[-1]["embed"].description or ""))
     re_b = FakeInteraction(author, guild)
-    await bot.added_views[custom_sc_b]._on_click(re_b)
+    await bot.dispatch_custom_id(custom_sc_b, re_b)
     check("after restart button B still shows B's zero-state",
           re_b.response.sent[-1]["content"] == afk_mod.AFK_ZERO_MENTIONS_TEXT)
     re_ancient = FakeInteraction(author, guild)
-    await bot.added_views[custom_ancient]._on_click(re_ancient)
+    await bot.dispatch_custom_id(custom_ancient, re_ancient)
     check("400-day-old button still serves its snapshots (no TTL)",
           "ancient keep" in
           (re_ancient.response.sent[-1]["embed"].description or ""))
@@ -1280,25 +1309,44 @@ async def run(db_path):
     check("a 30-character reason is accepted and stored in full [26]",
           (await cog.get_afk_reason(1, at_limit.id)) == (True, exactly30))
 
-    # 31 characters: refused, one text message, and no row at all.
+    # 31 characters: refused via DM, original message deleted, and no row at all.
     too_long = FakeUser(701, "toolong", "Too Long")
     text31 = "أ" * 31
     assert len(text31) == 31
     before = len(general.sent)
-    await run_afk(too_long, general, text31)
+    msg31 = await run_afk(too_long, general, text31)
     added = general.sent[before:]
     check("a 31-character reason is refused (no session created) [26]",
           (await cog.get_afk_reason(1, too_long.id)) == (False, None))
     check("a refused reason writes no afk_state row [26]",
           await afk_rows(too_long.id) == 0)
-    check("the refusal is one text message naming 30 max / 31 sent [26]",
-          len(added) == 1 and added[0]["embed"] is None
-          and added[0]["content"] == afk_mod.AFK_REASON_TOO_LONG_TEXT.format(
-              max=30, length=31))
+    expected_msg31 = (
+        "سبب الـ AFK طويل جدًا: الحد الأقصى 30 حرفًا، وقد أرسلت 31. "
+        "اختصره ثم أعد المحاولة"
+    )
+    check("the refusal is sent privately via DM with exact wording [26]",
+          len(too_long.dm_sent) == 1 and too_long.dm_sent[0]["embed"] is None
+          and too_long.dm_sent[0]["content"] == expected_msg31
+          and len(added) == 0)
+    check("original !afk message is deleted after DM succeeds [26]",
+          msg31[0].message.deleted is True)
     check("the refusal message carries no truncated copy of the reason [26]",
-          text31[:30] not in added[0]["content"]
-          and "الحد الأقصى 30" in added[0]["content"]
-          and "31" in added[0]["content"])
+          text31[:30] not in too_long.dm_sent[0]["content"]
+          and "الحد الأقصى 30" in too_long.dm_sent[0]["content"]
+          and "31" in too_long.dm_sent[0]["content"])
+
+    # Failed DM: no crash, original message not deleted, reason not echoed publicly.
+    dm_blocked = FakeUser(704, "dmblocked", "DM Blocked")
+    dm_blocked.dm_fail = True
+    before_fail = len(general.sent)
+    msg_fail = await run_afk(dm_blocked, general, text31)
+    added_fail = general.sent[before_fail:]
+    check("failed DM does not delete original !afk message [26]",
+          msg_fail[0].message.deleted is False)
+    check("failed DM does not echo reason publicly and sends generic notice [26]",
+          len(added_fail) == 1
+          and added_fail[0]["content"] == afk_mod.AFK_REASON_DM_FAILED_TEXT
+          and text31[:10] not in added_fail[0]["content"])
 
     # Internal spaces count: 15 letters + 15 spaces + 1 letter = 31 -> refused,
     # while the same shape at exactly 30 is accepted.
@@ -1365,6 +1413,96 @@ async def run(db_path):
     check("whitespace-only reason still starts AFK with no reason [26]",
           (await cog.get_afk_reason(1, blank.id)) == (True, None)
           and await afk_rows(blank.id) == 1)
+
+    # ── [27] Cooldown enforcement ────────────────────────────────────────
+    class _Role:
+        def __init__(self, rid):
+            self.id = rid
+
+    async with aiosqlite.connect(db_path) as db:
+        await db.execute(
+            "INSERT OR REPLACE INTO command_toggles "
+            "(guild_id, command_name, enabled, cooldown_seconds, bypass_cooldown_roles) "
+            "VALUES (1, 'afk', 1, 60, '[9001]')"
+        )
+        await db.commit()
+
+    cd_user = FakeUser(801, "cduser", "CD User")
+    cd_user.roles = []
+    await run_afk(cd_user, general, "away")
+    check("cooldown: first AFK activation succeeds [27]",
+          (await cog.get_afk_reason(1, cd_user.id)) == (True, "away"))
+    # Idempotent re-run while already AFK is NOT blocked by cooldown.
+    before_idem = len(general.sent)
+    await run_afk(cd_user, general, "new")
+    check("cooldown: already-AFK re-run stays idempotent [27]",
+          (await cog.get_afk_reason(1, cd_user.id)) == (True, "away")
+          and "Slow down" not in (general.sent[-1]["content"] or ""))
+    # Dismiss and try again immediately -> blocked by cooldown.
+    await cog.dismiss_afk(1, cd_user.id)
+    before_cd = len(general.sent)
+    await run_afk(cd_user, general, "again")
+    check("cooldown: immediate re-activation is blocked [27]",
+          (await cog.get_afk_reason(1, cd_user.id)) == (False, None)
+          and "Slow down" in (general.sent[before_cd]["content"] or ""))
+    # Role bypass succeeds immediately.
+    cd_user.roles = [_Role(9001)]
+    await run_afk(cd_user, general, "bypass")
+    check("cooldown: bypass role skips cooldown [27]",
+          (await cog.get_afk_reason(1, cd_user.id)) == (True, "bypass"))
+    # Cleanup toggle row
+    async with aiosqlite.connect(db_path) as db:
+        await db.execute("DELETE FROM command_toggles WHERE guild_id=1 AND command_name='afk'")
+        await db.commit()
+
+    # ── [28] Member-leave cleanup ────────────────────────────────────────
+    leaver = FakeUser(802, "leaver", "Leaver")
+    await cog.set_afk(1, leaver.id, "bye")
+    await cog.set_afk(2, leaver.id, "other guild")
+    leaver_member = type("M", (), {"id": leaver.id, "guild": guild})()
+    await cog.on_member_remove(leaver_member)
+    check("member leave: deletes active afk_state in that guild only [28]",
+          (await cog.get_afk_reason(1, leaver.id)) == (False, None)
+          and (await cog.get_afk_reason(2, leaver.id)) == (True, "other guild"))
+    # Missing row is safe.
+    await cog.on_member_remove(leaver_member)
+    check("member leave: missing row handled safely [28]", True)
+
+    # ── [29] Edited-message mentions ─────────────────────────────────────
+    edit_target = FakeUser(803, "edittarget", "Edit Target")
+    edit_author = FakeUser(804, "editauthor", "Edit Author")
+    await cog.set_afk(1, edit_target.id, "brb")
+    msg_before = FakeMessage(edit_author, guild, general, "hello", 99001, mentions=[])
+    msg_after = FakeMessage(edit_author, guild, general, "hello @t", 99001, mentions=[edit_target])
+    before_edit_sent = len(general.sent)
+    await cog.on_message_edit(msg_before, msg_after)
+    check("edit mention: newly added mention triggers AFK alert [29]",
+          len(general.sent) == before_edit_sent + 1)
+    # Repeated edit with same mention does not duplicate.
+    await cog.on_message_edit(msg_after, msg_after)
+    check("edit mention: repeated edit without new mentions does not alert [29]",
+          len(general.sent) == before_edit_sent + 1)
+    # Removing and re-adding mention on same message_id is deduped by SQLite.
+    await cog.on_message_edit(msg_before, msg_after)
+    check("edit mention: re-adding mention on same message is deduped [29]",
+          len(general.sent) == before_edit_sent + 1)
+
+    # ── [30] DynamicItem persistent view registration ────────────────────
+    check("DynamicItem: registered once at startup without per-row add_view [30]",
+          afk_mod.AFKMentionsDynamicButton in bot.dynamic_items
+          and len(bot.added_views) == 0)
+    dyn_btn = await afk_mod.AFKMentionsDynamicButton.from_custom_id(
+        None, None,
+        afk_mod.re.match(
+            r"afk:mentions:(?P<guild_id>\d+):(?P<owner_id>\d+):(?P<session_id>[^:]+)",
+            "afk:mentions:1:803:nonexistent-session",
+        ),
+    )
+    missing_inter = FakeInteraction(edit_target, guild)
+    await dyn_btn.callback(missing_inter)
+    check("DynamicItem: missing session fails safely ephemerally [30]",
+          len(missing_inter.response.sent) == 1
+          and missing_inter.response.sent[0]["ephemeral"] is True)
 
 if __name__ == "__main__":
     main()
