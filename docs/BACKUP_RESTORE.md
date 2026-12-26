@@ -115,6 +115,11 @@ python3 scripts/backup_bucket.py download --key <prefix>/backups/nero_backup_...
 
 Security boundary: these checks do not protect against an account that can write to the destination folder, which can replace the database there directly. Use a folder only the operator can write to.
 
+Known limitations (existing, not addressed by the sidecar validation):
+
+- Restore locking uses `fcntl.flock` and is Unix-only. It is not available on Windows, so run `scripts/restore_backup.py` on Linux/macOS (the production Railway container is Linux).
+- The sidecar validation covers only the `-wal`/`-shm`/`-journal` files. A symlinked or dangling *main* destination database file is not validated and remains outside this protection: its behaviour is unchanged. Only the live-database check applies to it, and that check refuses a destination that resolves to the live database or its sidecars. Restore and download to a fresh staging path, not to an existing symlink.
+
 If a restore stops with `Untrusted restore journal`, nothing was changed. The `rollback_dir` named in `<dest>.restore-journal.json` must be a real `.<dest name>.restore-<32 hex>` folder beside the destination, holding regular files only. Inspect both by hand before removing the journal; the old database may still be inside that folder.
 
 Before any production restore: stop the bot **and** dashboard; run `restore-test` (and `--compare` against a known-good local DB) before trusting a bucket copy; restore to a staging path with `scripts/restore_backup.py --confirm-stopped`; verify `integrity_check` and spot-check row counts/content; only then move the staged file into place manually and restart services. An older snapshot rolls back all DB state written after it.
