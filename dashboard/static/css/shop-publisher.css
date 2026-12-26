@@ -138,7 +138,7 @@
     padding: 2px 6px;
 }
 .sp-warning-path {
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
     font-size: 11px;
     color: var(--text3);
     flex-shrink: 0;
@@ -168,7 +168,7 @@
     letter-spacing: .04em;
 }
 .sp-token-name {
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
     font-size: 12px;
     white-space: nowrap;
 }

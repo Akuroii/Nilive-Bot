@@ -236,7 +236,7 @@
 .sd-token-group-title { margin: .4rem 0 0; font-size: .85rem; text-transform: uppercase; letter-spacing: .04em; color: var(--text3); }
 .sd-token-entry { display: grid; gap: .15rem; padding: .45rem .55rem; border: 1px solid var(--border-color, rgba(255,255,255,.12)); border-radius: 6px; }
 .sd-token-head { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
-.sd-token-name { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wrap: anywhere; }
+.sd-token-name { font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace); overflow-wrap: anywhere; }
 .sd-token-copy { padding: .15rem .5rem; font-size: .8rem; }
 
 .sd-token-label { font-weight: 600; font-size: .9rem; }

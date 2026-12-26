@@ -1,4 +1,8 @@
-/* Overview dashboard: locally scoped, reusable module-card treatment. */
+/* Overview dashboard: locally scoped, reusable module-card treatment.
+   Design-token pass: dashboard chrome here is flat token surfaces —
+   decorative blurred colour glows and violet gradients were removed
+   per the violet budget (dashboard/DESIGN.md). Per-module icon tints
+   (--module-color/--module-tint) stay: they are identity, not glow. */
 .overview-page {
     display: flex;
     flex-direction: column;
@@ -23,12 +27,12 @@
     border: 1px solid transparent;
 }
 .overview-alert-banner.alert-danger {
-    background: linear-gradient(135deg, rgba(251, 113, 133, .12), rgba(225, 29, 72, .06));
+    background: rgba(251, 113, 133, .10);
     border-color: rgba(251, 113, 133, .28);
     color: #fecdd3;
 }
 .overview-alert-banner.alert-warning {
-    background: linear-gradient(135deg, rgba(245, 201, 107, .12), rgba(217, 119, 6, .06));
+    background: rgba(245, 201, 107, .10);
     border-color: rgba(245, 201, 107, .28);
     color: #fef08a;
 }
@@ -99,20 +103,20 @@
     line-height: 1.3;
 }
 
-.overview-kicker { color: #a995f5; margin-bottom: 8px; }
+.overview-kicker { color: var(--accent-text, var(--accent)); margin-bottom: 8px; }
 .overview-kicker-dot {
     width: 7px;
     height: 7px;
     border-radius: 50%;
     background: var(--accent);
-    box-shadow: 0 0 12px var(--accent-glow);
 }
 
 .overview-hero h1 {
+    font-family: var(--font-display, Georgia, serif);
     color: var(--text);
-    font-size: clamp(24px, 2.2vw, 30px);
-    font-weight: 700;
-    letter-spacing: -.035em;
+    font-size: clamp(28px, 2.4vw, 34px);
+    font-weight: 400;
+    letter-spacing: 0;
     line-height: 1.15;
     margin: 0;
 }
@@ -150,17 +154,16 @@
     stroke-linejoin: round;
 }
 .overview-button-primary {
-    border-color: rgba(151, 113, 255, .55);
-    color: #fff;
-    background: linear-gradient(135deg, #8857ed, #683bd0);
-    box-shadow: 0 7px 20px rgba(109, 40, 217, .2);
+    border-color: var(--accent);
+    color: var(--on-accent, #fff);
+    background: var(--accent);
 }
-.overview-button:hover { color: var(--text); border-color: rgba(151, 113, 255, .55); transform: translateY(-1px); }
-.overview-button-primary:hover { color: #fff; background: linear-gradient(135deg, #966af2, #7548df); }
+.overview-button:hover { color: var(--text); border-color: var(--accent-text, var(--accent)); transform: translateY(-1px); }
+.overview-button-primary:hover { color: var(--on-accent, #fff); background: var(--accent-hover, var(--accent)); border-color: var(--accent-hover, var(--accent)); }
 .overview-button:focus-visible,
 .overview-action:focus-visible,
 .overview-module-card:focus-visible {
-    outline: 2px solid #b29aff;
+    outline: 2px solid var(--accent-text, #b49aff);
     outline-offset: 3px;
 }
 
@@ -172,7 +175,7 @@
 .overview-stat-link { display: block; min-width: 0; color: inherit; text-decoration: none; }
 .overview-stat-link .overview-stat { height: 100%; margin: 0; cursor: pointer; transition: transform .16s ease, border-color .16s ease, box-shadow .16s ease; }
 .overview-stat-link:hover .overview-stat { transform: translateY(-2px); border-color: rgba(151, 113, 255, .4); box-shadow: 0 14px 28px rgba(0, 0, 0, .18); }
-.overview-stat-link:focus-visible .overview-stat { outline: 2px solid #b29aff; outline-offset: 3px; }
+.overview-stat-link:focus-visible .overview-stat { outline: 2px solid var(--accent-text, #b49aff); outline-offset: 3px; }
 .overview-stat-link:active .overview-stat { transform: scale(.995); }
 .overview-stat {
     position: relative;
@@ -181,29 +184,14 @@
     overflow: hidden;
     padding: 16px 18px 15px;
     border-radius: 14px;
-    background: linear-gradient(145deg, rgba(18, 27, 46, .96), rgba(11, 17, 31, .98));
+    background: var(--bg2);
     box-shadow: 0 10px 28px rgba(0, 0, 0, .14);
 }
-.overview-stat::after {
-    position: absolute;
-    top: -35px;
-    right: -16px;
-    width: 112px;
-    height: 92px;
-    border-radius: 50%;
-    background: var(--stat-glow, rgba(139, 92, 246, .13));
-    content: "";
-    filter: blur(22px);
-    pointer-events: none;
-}
+/* Decorative blurred stat glow removed in the design-token pass. */
 .overview-stat-top { position: relative; z-index: 1; display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .overview-stat .stat-label { margin: 0; font-size: 10px; letter-spacing: .09em; }
 .overview-stat .stat-value { position: relative; z-index: 1; margin-top: 9px; font-size: 26px; line-height: 1.15; }
 .overview-stat .stat-sub { position: relative; z-index: 1; margin-top: 5px; font-size: 11px; }
-.overview-stat.stat-accent { --stat-glow: rgba(139, 92, 246, .2); }
-.overview-stat.stat-warning { --stat-glow: rgba(245, 201, 107, .13); }
-.overview-stat.stat-danger { --stat-glow: rgba(251, 113, 133, .13); }
-.overview-stat.stat-success { --stat-glow: rgba(56, 217, 150, .13); }
 .overview-stat-icon {
     display: grid;
     width: 32px;
@@ -231,8 +219,8 @@
 .overview-icon-green { color: #43dca1; background: rgba(56, 217, 150, .1); }
 .overview-status-value { display: flex; align-items: center; gap: 8px; font-size: 18px !important; }
 .overview-status-dot { width: 8px; height: 8px; flex: 0 0 auto; border-radius: 50%; }
-.overview-status-dot.is-online { background: var(--success); box-shadow: 0 0 11px rgba(56, 217, 150, .45); }
-.overview-status-dot.is-offline { background: var(--danger); box-shadow: 0 0 11px rgba(251, 113, 133, .38); }
+.overview-status-dot.is-online { background: var(--success); }
+.overview-status-dot.is-offline { background: var(--danger); }
 
 .overview-section-heading {
     display: flex;
@@ -267,7 +255,7 @@
     padding: 11px 13px;
     border: 1px solid var(--border-soft, var(--border));
     border-radius: 12px;
-    background: linear-gradient(140deg, rgba(17, 26, 44, .92), rgba(12, 17, 32, .96));
+    background: var(--bg2);
     color: var(--text);
     text-decoration: none;
     transition: transform .16s ease, border-color .16s ease, background .16s ease, box-shadow .16s ease;
@@ -275,7 +263,7 @@
 .overview-action:hover {
     transform: translateY(-2px);
     border-color: rgba(151, 113, 255, .42);
-    background: linear-gradient(140deg, rgba(26, 33, 57, .98), rgba(15, 22, 40, .98));
+    background: var(--bg3);
     box-shadow: 0 8px 20px rgba(0, 0, 0, .17);
 }
 .overview-action-icon {
@@ -316,33 +304,20 @@
     overflow: hidden;
     border: 1px solid var(--border-soft, var(--border));
     border-radius: 14px;
-    background: linear-gradient(145deg, rgba(18, 27, 46, .96), rgba(11, 17, 31, .98));
+    background: var(--bg2);
     color: var(--text);
     text-decoration: none;
     box-shadow: 0 8px 24px rgba(0, 0, 0, .12);
     transition: transform .16s ease, border-color .16s ease, background .16s ease, box-shadow .16s ease;
 }
-.overview-module-card::after {
-    position: absolute;
-    top: -46px;
-    right: -32px;
-    width: 125px;
-    height: 105px;
-    border-radius: 50%;
-    background: var(--module-tint);
-    content: "";
-    filter: blur(25px);
-    opacity: .8;
-    pointer-events: none;
-    transition: opacity .16s ease;
-}
+/* Decorative blurred module glow removed in the design-token pass. */
 .overview-module-card:hover {
     transform: translateY(-3px);
     border-color: color-mix(in srgb, var(--module-color) 48%, var(--border));
-    background: linear-gradient(145deg, rgba(22, 31, 52, .98), rgba(12, 18, 33, .99));
+    background: var(--bg3);
     box-shadow: 0 14px 30px rgba(0, 0, 0, .2);
 }
-.overview-module-card:hover::after { opacity: 1; }
+/* (module glow pseudo-element removed — see above) */
 .overview-module-icon {
     position: relative;
     z-index: 1;
@@ -387,6 +362,27 @@
 :root[data-theme="light"] .overview-action small,
 :root[data-theme="light"] .overview-module-description { color: #707a8d; }
 :root[data-theme="light"] .overview-section-kicker { color: #737e92; }
+
+/* Light theme: the dark-theme pastel module/action colours measure
+   only 1.6-2.4:1 on white. Darker steps of the same hues pass AA for
+   the 10px "Open module" links and >=3:1 for the icon chips. */
+:root[data-theme="light"] .module-mvp { --module-color: #8a6100; }
+:root[data-theme="light"] .module-moderation { --module-color: #be123c; }
+:root[data-theme="light"] .module-leveling { --module-color: #047857; }
+:root[data-theme="light"] .module-economy { --module-color: #0369a1; }
+:root[data-theme="light"] .module-boost { --module-color: #6d28d9; }
+:root[data-theme="light"] .module-reactions { --module-color: #a21caf; }
+:root[data-theme="light"] .module-tickets { --module-color: #92400e; }
+:root[data-theme="light"] .module-triggers { --module-color: #4338ca; }
+:root[data-theme="light"] .overview-icon-purple { color: #7c3aed; }
+:root[data-theme="light"] .overview-icon-amber { color: #975f00; }
+:root[data-theme="light"] .overview-icon-rose { color: #e11d48; }
+:root[data-theme="light"] .overview-icon-green { color: #047857; }
+:root[data-theme="light"] .action-purple { color: #7c3aed; }
+:root[data-theme="light"] .action-rose { color: #e11d48; }
+:root[data-theme="light"] .action-amber { color: #975f00; }
+:root[data-theme="light"] .action-blue { color: #0284c7; }
+:root[data-theme="light"] .action-slate { color: #475569; }
 
 @media (max-width: 1150px) {
     .overview-module-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }

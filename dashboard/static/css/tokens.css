@@ -1,0 +1,113 @@
+/* ═══════════════════════════════════════════════
+   NERO DASHBOARD — design tokens
+   ═══════════════════════════════════════════════
+   Single source for colour roles, the violet budget, and type.
+   Loaded BEFORE main.css on every page that loads main.css
+   (base.html, login.html, errors/*.html) so components keep
+   using the legacy role names (--bg, --text2, --accent, …).
+
+   Rules for this file (see dashboard/DESIGN.md):
+   - Every colour token is defined in BOTH theme blocks. A token
+     defined only under :root/:root[data-theme="dark"] leaks its
+     dark value into the light theme (that is how the light-theme
+     topbar ended up dark via --surface-glass).
+   - --accent is a FILL colour: white text on it passes AA
+     (#7f4ee6 → 5.08:1). Never use white on lighter violets
+     such as #9b6bff (3.53:1).
+   - Violet used AS TEXT on dark surfaces goes through
+     --accent-text (#7f4ee6 itself is only 3.70:1 on --bg2).
+   - Status colours keep their meaning; *-text variants exist
+     where the fill colour fails AA as small text (light theme).
+   Contrast figures were computed for the pairings in tests/
+   test_dashboard_design_tokens.py, which pins them.
+*/
+
+/* ── Shared (theme-independent) ───────────────── */
+:root {
+    --font-sans: 'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    --font-display: 'Instrument Serif', Georgia, 'Times New Roman', serif;
+    --font-mono: 'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
+    /* Backwards-compatible alias (older sheets reference --mono). */
+    --mono: var(--font-mono);
+
+    --radius-sm: 8px;
+    --radius-md: 12px;
+    --radius-lg: 16px;
+
+    --sidebar-w: 260px;
+}
+
+/* Display headings only (Instrument Serif). Apply via class or
+   a page-scoped heading rule; never for body/UI text. */
+.display-heading {
+    font-family: var(--font-display);
+    font-weight: 400;
+}
+
+/* ── Dark theme (default) ─────────────────────── */
+:root,
+:root[data-theme="dark"] {
+    --bg:        #070a14;
+    --bg2:       #0c1120;
+    --bg3:       #111a2c;
+    --bg4:       #182238;
+    --border:    #25314a;
+    --text:      #f4f6ff;
+    --text2:     #aeb9ce;
+    --text3:     #74819a;
+
+    --accent:        #7f4ee6;
+    --accent-hover:  #6a36c9;
+    --accent-strong: #5b2ba8;
+    --accent-text:   #b49aff;
+    --on-accent:     #ffffff;
+    /* Legacy aliases kept for sheets that still reference them. */
+    --accent2: #6a36c9;
+    --accent3: #5b2ba8;
+    --accent-glow: rgba(127, 78, 230, .30);
+
+    --surface-glass: rgba(12, 17, 32, .88);
+    --border-soft:   rgba(154, 170, 204, .13);
+
+    --success:       #38d996;
+    --success-text:  #38d996;
+    --warning:       #f5c96b;
+    --warning-text:  #f5c96b;
+    --danger:        #fb7185;
+    --danger-text:   #fb7185;
+    --gold:          #f4c56a;
+    --on-danger:     #2a060d;
+}
+
+/* ── Light theme ──────────────────────────────── */
+:root[data-theme="light"] {
+    --bg:        #f0f2f5;
+    --bg2:       #ffffff;
+    --bg3:       #f8f9fa;
+    --bg4:       #e9ecef;
+    --border:    #dee2e6;
+    --text:      #1a1a2e;
+    --text2:     #555555;
+    --text3:     #5f6b7a;
+
+    --accent:        #7f4ee6;
+    --accent-hover:  #6a36c9;
+    --accent-strong: #5b2ba8;
+    --accent-text:   #6a36c9;
+    --on-accent:     #ffffff;
+    --accent2: #6a36c9;
+    --accent3: #5b2ba8;
+    --accent-glow: rgba(127, 78, 230, .22);
+
+    --surface-glass: #ffffff;
+    --border-soft:   rgba(24, 36, 60, .10);
+
+    --success:       #2d8a4e;
+    --success-text:  #1f7a3d;
+    --warning:       #b8860b;
+    --warning-text:  #8a6100;
+    --danger:        #c0392b;
+    --danger-text:   #c0392b;
+    --gold:          #b8860b;
+    --on-danger:     #ffffff;
+}
