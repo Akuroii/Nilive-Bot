@@ -495,6 +495,46 @@ _DEFAULT_LOAD_TOGGLE_ROW = load_toggle_row
 _DEFAULT_LOAD_ACCESS_POLICY_ROW = load_access_policy_row
 
 
+def check_command_cooldown(
+    guild_id: int,
+    command_name: str,
+    member,
+    cooldown_seconds,
+    bypass_cooldown_roles,
+    cooldowns: Optional[Dict[tuple, float]] = None,
+    now: Optional[float] = None,
+) -> Tuple[bool, Optional[str]]:
+    """Shared cooldown + bypass-role check used by both slash gating and !afk."""
+    if cooldowns is None:
+        cooldowns = _command_cooldowns
+    try:
+        cd = int(cooldown_seconds) if cooldown_seconds is not None else 0
+    except (TypeError, ValueError):
+        cd = 0
+    if cd <= 0:
+        return True, None
+    bypass_roles = set()
+    if bypass_cooldown_roles:
+        try:
+            bypass_roles = {int(r) for r in json.loads(bypass_cooldown_roles)}
+        except Exception:
+            pass
+    member_role_ids = {r.id for r in getattr(member, "roles", [])}
+    if not (member_role_ids & bypass_roles):
+        if now is None:
+            now = time.time()
+        if cooldowns is _command_cooldowns:
+            _prune_command_cooldowns(now)
+        key = (guild_id, getattr(member, "id", None), command_name)
+        last = cooldowns.get(key, 0)
+        if now - last < cd:
+            remaining = round(cd - (now - last), 1)
+            return False, f"Slow down — try again in {remaining}s."
+        cooldowns[key] = now
+    return True, None
+
+
+
 def evaluate_toggle_row(
     row,
     guild_id: int,
@@ -619,21 +659,15 @@ def evaluate_toggle_row(
         return False, "This command can't be used in this channel."
 
     if cooldown_seconds and cooldown_seconds > 0:
-        bypass_roles = set()
-        if bypass_cooldown_roles:
-            try:
-                bypass_roles = {int(r) for r in json.loads(bypass_cooldown_roles)}
-            except Exception:
-                pass
-        if not (member_role_ids & bypass_roles):
-            if now is None:
-                now = time.time()
-            key = (guild_id, getattr(member, "id", None), command_name)
-            last = cooldowns.get(key, 0)
-            if now - last < cooldown_seconds:
-                remaining = round(cooldown_seconds - (now - last), 1)
-                return False, f"Slow down — try again in {remaining}s."
-            cooldowns[key] = now
+        return check_command_cooldown(
+            guild_id,
+            command_name,
+            member,
+            cooldown_seconds,
+            bypass_cooldown_roles,
+            cooldowns=cooldowns,
+            now=now,
+        )
 
     return True, None
 

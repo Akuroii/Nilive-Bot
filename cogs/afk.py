@@ -98,7 +98,7 @@ from datetime import datetime, timezone
 from discord.ext import commands
 
 from database import DB_PATH
-from utils.command_gating import load_toggle_row
+from utils.command_gating import check_command_cooldown, load_toggle_row
 
 # Emojis and appearance follow the project's existing card conventions:
 # 0x7c5cbf is the brand colour used by wallet/economy/leveling/welcome
@@ -424,7 +424,6 @@ class AFK(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self._seen_messages: set[int] = set()
-        self._afk_cooldowns: dict[tuple, float] = {}
 
     # ─── schema (same ensure_table pattern as sticky.py / customcommands.py) ──
 
@@ -601,29 +600,12 @@ class AFK(commands.Cog):
             return
         reason = submitted.strip() or None
         if toggle_row is not None and len(toggle_row) > 5:
-            try:
-                cooldown_seconds = int(toggle_row[4]) if toggle_row[4] is not None else 0
-            except (TypeError, ValueError):
-                cooldown_seconds = 0
-            bypass_cooldown_roles = toggle_row[5]
-            if cooldown_seconds > 0:
-                bypass_roles: set[int] = set()
-                if bypass_cooldown_roles:
-                    try:
-                        import json as _json
-                        bypass_roles = {int(r) for r in _json.loads(bypass_cooldown_roles)}
-                    except Exception:
-                        pass
-                member_role_ids = {r.id for r in getattr(ctx.author, "roles", [])}
-                if not (member_role_ids & bypass_roles):
-                    now = time.time()
-                    key = (ctx.guild.id, ctx.author.id, "afk")
-                    last = self._afk_cooldowns.get(key, 0)
-                    if now - last < cooldown_seconds:
-                        remaining = round(cooldown_seconds - (now - last), 1)
-                        await ctx.send(f"Slow down — try again in {remaining}s.")
-                        return
-                    self._afk_cooldowns[key] = now
+            allowed, cd_msg = check_command_cooldown(
+                ctx.guild.id, "afk", ctx.author, toggle_row[4], toggle_row[5]
+            )
+            if not allowed:
+                await ctx.send(cd_msg)
+                return
         await self.set_afk(ctx.guild.id, ctx.author.id, reason)
         # The activation card carries NO mentions button: snapshots are
         # collected silently. The button belongs to the future cancellation

@@ -1455,6 +1455,36 @@ async def run(db_path):
         await db.execute("DELETE FROM command_toggles WHERE guild_id=1 AND command_name='afk'")
         await db.commit()
 
+    # Shared cooldown state & cog reload checks
+    from utils.command_gating import _command_cooldowns
+    check("cooldown: no independent _afk_cooldowns dict on AFK cog [27]",
+          not hasattr(cog, "_afk_cooldowns"))
+    check("cooldown: shared _command_cooldowns key (guild, user, 'afk') is populated [27]",
+          (1, cd_user.id, "afk") in _command_cooldowns)
+    # Cooldown expiry: backdate timestamp -> new activation succeeds even on reloaded cog
+    _command_cooldowns[(1, cd_user.id, "afk")] -= 120
+    cog_reloaded = AFK(bot)
+    await cog_reloaded.dismiss_afk(1, cd_user.id)
+    cd_user.roles = []
+    async with aiosqlite.connect(db_path) as db:
+        await db.execute(
+            "INSERT OR REPLACE INTO command_toggles "
+            "(guild_id, command_name, enabled, cooldown_seconds, bypass_cooldown_roles) "
+            "VALUES (1, 'afk', 1, 60, '[9001]')"
+        )
+        await db.commit()
+    await cog_reloaded.afk.callback(
+        cog_reloaded,
+        FakeCtx(bot, guild, cd_user, general,
+                FakeMessage(cd_user, guild, general, "!afk expired", 90099)),
+        reason="expired",
+    )
+    check("cooldown: expiry works across reloaded AFK cog [27]",
+          (await cog_reloaded.get_afk_reason(1, cd_user.id)) == (True, "expired"))
+    async with aiosqlite.connect(db_path) as db:
+        await db.execute("DELETE FROM command_toggles WHERE guild_id=1 AND command_name='afk'")
+        await db.commit()
+
     # ── [28] Member-leave cleanup ────────────────────────────────────────
     leaver = FakeUser(802, "leaver", "Leaver")
     await cog.set_afk(1, leaver.id, "bye")
