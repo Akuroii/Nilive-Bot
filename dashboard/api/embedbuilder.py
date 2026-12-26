@@ -25,6 +25,7 @@ from urllib.parse import urlsplit, quote
 from utils.discord_limits import (ATTACHMENTS_MAX, CLOUD_ATTACHMENT_TOTAL_BYTES_MAX,
                                   CLOUD_UPLOAD_REQUEST_BYTES_MAX, MESSAGE_REQUEST_BYTES_MAX, guild_attachment_file_bytes)
 from utils import app_emoji_cache
+from utils.embed_schema import footer_error
 from utils.emoji import parse_emoji_input
 from utils.action_menus import (
     ACTION_SELECT_CUSTOM_ID_PREFIX,
@@ -82,6 +83,14 @@ def _validate_embeds(embeds) -> tuple[bool, str]:
         if not isinstance(e, dict):
             return False, "Each embed must be an object"
     return True, ""
+
+
+def _footer_errors(embeds, files_by_name) -> str | None:
+    for i, embed in enumerate(embeds):
+        err = footer_error(embed, files_by_name)
+        if err:
+            return err.replace("Embed", f"Embed {i + 1}", 1)
+    return None
 
 
 def _verify_channel_in_guild(guild_id: int, channel_id: str, bot_token: str) -> tuple[bool, str | None, int]:
@@ -310,6 +319,10 @@ def api_embedbuilder_send():
             url = value.get(key) if isinstance(value, dict) else None
             if isinstance(url, str) and url.startswith("attachment://") and url[len("attachment://"):] not in names:
                 return jsonify({"success": False, "error": "An embed references an attachment that is not present."}), 400
+
+    err = _footer_errors(embeds, names)
+    if err:
+        return jsonify({"success": False, "error": err}), 400
 
     if not content and not embeds and not files:
         return jsonify({"success": False, "error": "Nothing to send — add content, an embed, or an attachment"})
@@ -1035,6 +1048,9 @@ def api_embedbuilder_save_template():
     ok, err = _validate_embeds(embeds)
     if not ok:
         return jsonify({"success": False, "error": err})
+    err = _footer_errors(embeds, None)
+    if err:
+        return jsonify({"success": False, "error": err}), 400
 
     buttons = data.get("buttons") or []
     select_menus = data.get("select_menus") or []

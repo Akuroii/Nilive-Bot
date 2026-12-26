@@ -2589,6 +2589,8 @@ document.getElementById('eb-send-btn').addEventListener('click', async () => {
     if (attachments.reduce((sum, a) => sum + a.size, 0) > MAX_ATTACH_TOTAL_BYTES) {
         showToast('Attachments exceed the 100 MiB total limit', 'warning'); return;
     }
+    const footErr = EC.footerErrorForEmbeds(state.embeds);
+    if (footErr) { showToast(footErr, 'warning'); return; }
     const embeds = cleanEmbedsForPayload();
     if (!state.content && !embeds.length && !attachments.length) {
         showToast('Nothing to send — add message content, an embed, or an attachment', 'warning');
@@ -2699,6 +2701,8 @@ document.getElementById('eb-send-btn').addEventListener('click', async () => {
 document.getElementById('eb-save-template-btn').addEventListener('click', async () => {
     const name = document.getElementById('eb-template-name').value.trim();
     if (!name) { showToast('Enter a template name', 'warning'); return; }
+    const footErr = EC.footerErrorForEmbeds(state.embeds);
+    if (footErr) { showToast(footErr, 'warning'); return; }
     const combinedSets = [...guildActionSets, ...portableActionSets];
     const res = await fetch('/api/embedbuilder/template/save', {
         method: 'POST',

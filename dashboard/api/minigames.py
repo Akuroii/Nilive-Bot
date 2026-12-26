@@ -1,6 +1,7 @@
 import aiosqlite
 from flask import jsonify, request, session
 from database import DB_PATH
+from utils.embed_schema import footer_error
 from dashboard.utils.async_utils import run_async
 from dashboard.permissions import (
     get_session_guild_id, log_action, require_api_permission,
@@ -79,6 +80,11 @@ def _validate_embed(embed) -> str | None:
                 return f"embed {key} exceeds Discord's {limit}-character limit"
         else:
             return f"embed {key} must be a string"
+
+    # Minigames upload no files, so attachment:// icons are refused too.
+    err = footer_error(embed)
+    if err:
+        return err
 
     color = embed.get("color")
     if color is not None and color != "":

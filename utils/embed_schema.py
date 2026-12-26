@@ -191,21 +191,7 @@ def validate_embed(embed, index: int, files_by_name: dict) -> list:
 
     footer = embed.get("footer")
     if footer not in (None, ""):
-        if not isinstance(footer, dict):
-            _err(errors, f"{prefix}.footer", f"{label} footer must be an object.")
-        else:
-            text = footer.get("text")
-            if _text_len(text) > EMBED_FOOTER_TEXT_MAX:
-                _err(errors, f"{prefix}.footer.text",
-                     f"{label} footer text is {_text_len(text)} characters; "
-                     f"Discord's limit is {EMBED_FOOTER_TEXT_MAX}.")
-            if footer.get("icon_url") not in (None, "") and not _text_len(text):
-                _err(errors, f"{prefix}.footer.text",
-                     f"{label} footer text is required when a footer icon is set.")
-            icon = footer.get("icon_url")
-            if icon not in (None, ""):
-                _check_media_url(errors, f"{prefix}.footer.icon_url", icon,
-                                 f"{label} footer icon", files_by_name)
+        _check_footer(errors, footer, prefix, label, files_by_name)
 
     for key, label_word in (("image", "image"), ("thumbnail", "thumbnail")):
         media = embed.get(key)
@@ -261,6 +247,68 @@ def validate_embed(embed, index: int, files_by_name: dict) -> list:
              f"across all of its text is {MESSAGE_EMBED_TOTAL_CHARS_MAX}.")
 
     return errors
+
+
+def _check_footer(errors, footer, prefix, label, files_by_name) -> None:
+    if not isinstance(footer, dict):
+        _err(errors, f"{prefix}.footer", f"{label} footer must be an object.")
+        return
+    text = footer.get("text")
+    icon = footer.get("icon_url")
+    if text is not None and not isinstance(text, str):
+        _err(errors, f"{prefix}.footer.text", f"{label} footer text must be text.")
+    if _text_len(text) > EMBED_FOOTER_TEXT_MAX:
+        _err(errors, f"{prefix}.footer.text",
+             f"{label} footer text is {_text_len(text)} characters; "
+             f"Discord's limit is {EMBED_FOOTER_TEXT_MAX}.")
+    if icon in (None, ""):
+        return
+    if not isinstance(text, str) or not text.strip():
+        _err(errors, f"{prefix}.footer.text",
+             f"{label} footer text is required when a footer icon is set.")
+    _check_media_url(errors, f"{prefix}.footer.icon_url", icon,
+                     f"{label} footer icon", files_by_name)
+
+
+def flatten_embed_shape(embed: dict) -> dict:
+    """Composer/API shape -> the flat keys the bot-side builders read.
+
+    ``author``/``footer``/``image``/``thumbnail`` objects become strings, with
+    icon URLs in ``author_icon``/``footer_icon``. Flat input passes through.
+    """
+    out = dict(embed)
+    for key, inner, icon_key in (("author", "name", "author_icon"),
+                                 ("footer", "text", "footer_icon"),
+                                 ("image", "url", None),
+                                 ("thumbnail", "url", None)):
+        value = out.get(key)
+        if isinstance(value, dict):
+            found = value.get(inner)
+            out[key] = found if isinstance(found, str) else None
+            if icon_key and value.get("icon_url"):
+                out[icon_key] = value["icon_url"]
+    return out
+
+
+def footer_error(embed: dict, files_by_name=()) -> "str | None":
+    """First footer problem in one stored/posted embed, or None.
+
+    Accepts the object shape and the legacy flat ``footer``/``footer_icon``.
+    ``files_by_name``: attachment names an ``attachment://`` icon may use;
+    ``None`` skips that check (templates are saved without files).
+    """
+    footer = embed.get("footer")
+    if not isinstance(footer, dict):
+        footer = {"text": footer, "icon_url": embed.get("footer_icon")}
+    if footer.get("text") in (None, "") and footer.get("icon_url") in (None, ""):
+        return None
+    if files_by_name is None:
+        icon = footer.get("icon_url")
+        files_by_name = ([icon[len("attachment://"):]]
+                         if _is_attachment_ref(icon) else [])
+    errors: list = []
+    _check_footer(errors, footer, "embed", "Embed", files_by_name)
+    return errors[0]["message"] if errors else None
 
 
 def _check_media_url(errors, path, value, label, files_by_name) -> None:
