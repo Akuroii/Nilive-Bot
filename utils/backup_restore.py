@@ -9,7 +9,6 @@ from __future__ import annotations
 import os
 import re
 import contextlib
-import fcntl
 import json
 import logging
 import shutil
@@ -185,6 +184,8 @@ def _load_trusted_journal(dest: str, journal: str) -> dict:
 def _restore_lock(directory: str):
     """One restore per destination folder. An flock on the folder itself adds no
     file to plant or delete, and the kernel drops it if the process dies."""
+    import fcntl  # Unix only; imported here so the module still loads elsewhere
+
     fd = os.open(directory, os.O_RDONLY)
     try:
         try:
