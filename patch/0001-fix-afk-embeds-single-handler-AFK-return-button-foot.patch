@@ -1,0 +1,1244 @@
+From ae254c353ffa63b77c9a1c79fe8cda742efeaeec Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 19:26:49 +0000
+Subject: [PATCH] fix(afk, embeds): single-handler AFK return button, footer
+ icon validation, composer-shape send paths
+
+- Send the return card with only the DynamicItem so one click runs one handler
+- Require footer text and a valid URL for footer icons (client, send, save)
+- Stop icon-only footers corrupting on re-import
+- /embed_send and minigames read the composer's object shape
+- AFK: raw member-remove event; no duplicate alert on concurrent edits
+---
+ cogs/afk.py                                   |  76 +++++---
+ cogs/embedbuilder.py                          |  33 +++-
+ dashboard/api/embedbuilder.py                 |  16 ++
+ dashboard/api/minigames.py                    |   6 +
+ dashboard/static/js/embed-composer.js         |  37 +++-
+ dashboard/templates/manage/embedbuilder.html  |   4 +
+ .../templates/systems/minigame_builder.html   |   2 +
+ scripts/test_afk.py                           | 176 ++++++++++++------
+ scripts/test_embed_footer_icon.js             |  43 +++++
+ tests/test_embed_footer_paths.py              | 157 ++++++++++++++++
+ utils/embed_schema.py                         |  78 ++++++--
+ utils/minigame_engine.py                      |  16 +-
+ 12 files changed, 536 insertions(+), 108 deletions(-)
+ create mode 100644 tests/test_embed_footer_paths.py
+
+diff --git a/cogs/afk.py b/cogs/afk.py
+index 19e697c..e5d08dd 100644
+--- a/cogs/afk.py
++++ b/cogs/afk.py
+@@ -58,15 +58,15 @@ Dashboard & mentions button (AFK final-corrections pass, 2026-09-23)
+   firing, and the button keeps answering while the feature is disabled.
+ * The ``!afk`` activation card carries NO button: mention snapshots are
+   collected silently while the member is away. The persistent
+-  ``AFKMentionsView`` button (label ``إظهار الرسائل``, attached even when the
++  mentions button (label ``إظهار الرسائل``, attached even when the
+   session collected zero mentions) belongs to the CANCELLATION card — a
+   post-return way to inspect the messages collected during the session that
+   just ended. Its custom_id embeds that session's unique token
+   (``afk:mentions:{guild}:{owner}:{session}``), so an old return card can
+   never open a LATER session of the same owner and two users can never
+-  collide; every live custom_id is re-registered from ``afk_ended_sessions``
+-  on cog load, so the button survives restarts without depending on any
+-  original View object.
++  collide; one ``DynamicItem`` pattern registered on cog load routes every
++  custom_id and checks it against ``afk_ended_sessions``, so the button
++  survives restarts without depending on any original View object.
+ * Only the AFK owner may use the button (Discord cannot hide a public
+   component per-user): anyone else gets the exact ephemeral rejection
+   ``هش هش ناس فضولية <:catto_evil:1438541407743901738>``; the owner gets an
+@@ -310,7 +310,7 @@ class AFKMentionsPager(discord.ui.View):
+ 
+ 
+ class AFKMentionsView(discord.ui.View):
+-    """Persistent mentions button, attached to every AFK cancellation card.
++    """Click logic of the return-card button (never sent; see build_return_view).
+ 
+     Requirements it satisfies: the activation card never carries it — the
+     button appears only on the return/cancellation card, as a post-return way
+@@ -420,6 +420,19 @@ class AFKMentionsDynamicButton(
+         await view._on_click(interaction)
+ 
+ 
++def build_return_view(guild_id: int, owner_id: int,
++                      session_id: str) -> discord.ui.View:
++    """The view actually SENT on a return card.
++
++    It holds only the DynamicItem, so discord.py registers the custom_id
++    pattern and no per-message item: one click, one handler, before and after
++    a restart. Sending ``AFKMentionsView`` itself would run both.
++    """
++    view = discord.ui.View(timeout=None)
++    view.add_item(AFKMentionsDynamicButton(guild_id, owner_id, session_id))
++    return view
++
++
+ class AFK(commands.Cog):
+     def __init__(self, bot):
+         self.bot = bot
+@@ -559,17 +572,19 @@ class AFK(commands.Cog):
+         # endpoints). Approved semantics: it gates ONLY starting NEW AFK
+         # sessions — nothing else in this cog ever reads the toggle, so
+         # dismissal, mention alerts and the mentions button keep working
+-        # while AFK is disabled. Only the enabled flag is honored, not the
+-        # role/channel/cooldown/owner-only columns. enabled is the first
+-        # column of utils.command_gating.TOGGLE_SELECT.
++        # while AFK is disabled. Of the other columns only cooldown_seconds and
++        # bypass_cooldown_roles apply (below); role/channel/owner-only
++        # do not. enabled is the first column of
++        # utils.command_gating.TOGGLE_SELECT.
+         toggle_row = await load_toggle_row(ctx.guild.id, "afk")
+         if toggle_row is not None and not toggle_row[0]:
+             await ctx.send(AFK_DISABLED_TEXT)
+             return
+ 
+-        # Reason policy: <= MAX_REASON_LENGTH characters AS SUBMITTED, so
+-        # every space counts — leading, internal and trailing. The length is
+-        # therefore measured on the raw argument, BEFORE any normalization:
++        # Reason policy: <= MAX_REASON_LENGTH characters as received from
++        # discord.py, which has already skipped the spaces before the reason;
++        # internal spaces count. The length is
++        # measured on that argument BEFORE any further normalization:
+         # padding a reason with spaces can never buy extra characters. An
+         # over-long reason is refused outright (nothing is stored) instead
+         # of being truncated.
+@@ -663,12 +678,15 @@ class AFK(commands.Cog):
+     async def register_mention(self, guild_id: int, target_id: int,
+                                message_id: int, *, author_id: int,
+                                author_name: str, channel_id: int,
+-                               content: str) -> tuple[bool, str | None]:
++                               content: str,
++                               new_only: bool = False) -> tuple[bool, str | None]:
+         """Count one mention of an AFK member and store its snapshot.
+ 
+         Returns ``(is_afk, reason)`` — ``is_afk`` is False when the target is
+         not AFK (nothing was counted); otherwise True with the stored reason
+-        (which may be None). The ``(guild, message, target)`` unique key makes
++        (which may be None). With ``new_only`` an already-counted message also
++        returns False, so the caller does not alert for it again.
++        The ``(guild, message, target)`` unique key makes
+         the increment idempotent per message: INSERT OR IGNORE reports a
+         rowcount of 0 for an already-counted message, so the counter can never
+         be bumped twice by double event processing — while two *different*
+@@ -698,12 +716,15 @@ class AFK(commands.Cog):
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+             """, (guild_id, message_id, target_id,
+                   author_id, author_name, channel_id, content, session_id))
+-            if cursor.rowcount:
++            inserted = bool(cursor.rowcount)
++            if inserted:
+                 await db.execute("""
+                     UPDATE afk_state SET mention_count = mention_count + 1
+                     WHERE guild_id = ? AND user_id = ?
+                 """, (guild_id, target_id))
+             await db.commit()
++        if new_only and not inserted:
++            return (False, None)
+         return (True, reason)
+ 
+     async def dismiss_afk(self, guild_id: int, user_id: int):
+@@ -824,9 +845,9 @@ class AFK(commands.Cog):
+                 message.author, guild, count)
+             # The mentions button belongs to THIS cancellation card only —
+             # created here (never at activation), pinned to the session that
+-            # just ended, and registered so it also dispatches after a
+-            # restart alongside the views rebuilt at cog load.
+-            view = AFKMentionsView(guild.id, message.author.id, session_id)
++            # just ended; clicks are routed by the DynamicItem registered at
++            # cog load, so they also work after a restart.
++            view = build_return_view(guild.id, message.author.id, session_id)
+             try:
+                 await message.channel.send(embed=embed, view=view)
+             except Exception as e:
+@@ -860,18 +881,21 @@ class AFK(commands.Cog):
+                 print(f"[AFK] could not send AFK-mention embed: {e}")
+ 
+     @commands.Cog.listener()
+-    async def on_member_remove(self, member: discord.Member):
+-        if member.guild is None:
+-            return
++    async def on_raw_member_remove(self, payload: discord.RawMemberRemoveEvent):
++        # Raw event: also fires for members missing from the cache. Departures
++        # while the bot is offline are not seen.
+         async with aiosqlite.connect(DB_PATH) as db:
+             await db.execute(
+                 "DELETE FROM afk_state WHERE guild_id = ? AND user_id = ?",
+-                (member.guild.id, member.id),
++                (payload.guild_id, payload.user.id),
+             )
+             await db.commit()
+ 
+     @commands.Cog.listener()
+     async def on_message_edit(self, before: discord.Message, after: discord.Message):
++        # Cached messages only: an uncached edit has no "before" mentions, so
++        # it cannot tell a new mention from one that was already there.
++        # Dedup is per (guild, message, target) across sessions.
+         if after.guild is None or after.author.bot:
+             return
+         before_ids = {u.id for u in (before.mentions or [])}
+@@ -890,15 +914,6 @@ class AFK(commands.Cog):
+             if target_id in handled:
+                 continue
+             handled.add(target_id)
+-            async with aiosqlite.connect(DB_PATH) as db:
+-                cur = await db.execute(
+-                    "SELECT 1 FROM afk_mentions "
+-                    "WHERE guild_id = ? AND message_id = ? AND target_user_id = ?",
+-                    (after.guild.id, after.id, target_id),
+-                )
+-                already_recorded = await cur.fetchone()
+-            if already_recorded:
+-                continue
+             is_afk, reason = await self.register_mention(
+                 after.guild.id,
+                 target_id,
+@@ -907,6 +922,7 @@ class AFK(commands.Cog):
+                 author_name=_display_name(after.author, after.guild),
+                 channel_id=after.channel.id,
+                 content=after.content or "",
++                new_only=True,
+             )
+             if not is_afk:
+                 continue
+diff --git a/cogs/embedbuilder.py b/cogs/embedbuilder.py
+index ad31d28..0dfd8f0 100644
+--- a/cogs/embedbuilder.py
++++ b/cogs/embedbuilder.py
+@@ -4,6 +4,7 @@ from discord import app_commands
+ import aiosqlite
+ import json
+ from database import DB_PATH
++from utils.embed_schema import flatten_embed_shape, footer_error
+ 
+ class EmbedBuilder(commands.Cog):
+     def __init__(self, bot):
+@@ -34,8 +35,11 @@ class EmbedBuilder(commands.Cog):
+             """)
+             await db.commit()
+ 
+-    def parse_color(self, color: str) -> discord.Color:
+-        color = color.strip().lower()
++    def parse_color(self, color) -> discord.Color:
++        # The composer stores colors as integers; commands pass strings.
++        if isinstance(color, int) and 0 <= color <= 0xFFFFFF:
++            return discord.Color(color)
++        color = str(color).strip().lower()
+         colors = {
+             "red": discord.Color.red(), "blue": discord.Color.blue(),
+             "green": discord.Color.green(), "gold": discord.Color.gold(),
+@@ -53,12 +57,13 @@ class EmbedBuilder(commands.Cog):
+             return discord.Color.blurple()
+ 
+     def build_embed(self, data: dict) -> discord.Embed:
++        data = flatten_embed_shape(data)
+         embed = discord.Embed()
+         if data.get("title"):
+             embed.title = data["title"]
+         if data.get("description"):
+             embed.description = data["description"]
+-        if data.get("color"):
++        if data.get("color") not in (None, ""):
+             embed.color = self.parse_color(data["color"])
+         if data.get("footer"):
+             embed.set_footer(text=data["footer"], icon_url=data.get("footer_icon"))
+@@ -97,6 +102,21 @@ class EmbedBuilder(commands.Cog):
+         # Legacy shape: a single embed dict.
+         return None, [self.build_embed(doc)]
+ 
++    def _template_footer_error(self, raw: str) -> str | None:
++        try:
++            doc = json.loads(raw)
++        except Exception:
++            return None  # reported as corrupted by the caller
++        if not isinstance(doc, dict):
++            return None
++        embeds = (doc.get("embeds") or []) if ("embeds" in doc or "content" in doc) else [doc]
++        for i, embed in enumerate(embeds[:10]):
++            # /embed_send uploads no files, so attachment:// cannot resolve.
++            err = footer_error(embed) if isinstance(embed, dict) else None
++            if err:
++                return err.replace("Embed", f"Embed {i + 1}", 1)
++        return None
++
+     @app_commands.command(name="embed_create", description="Create and send a custom embed")
+     @app_commands.checks.has_permissions(manage_messages=True)
+     async def embed_create(self, interaction: discord.Interaction, channel: discord.TextChannel,
+@@ -182,6 +202,13 @@ class EmbedBuilder(commands.Cog):
+             await interaction.response.send_message(f"No template found with name `{name}`.", ephemeral=True)
+             return
+ 
++        err = self._template_footer_error(row[0])
++        if err:
++            await interaction.response.send_message(
++                f"Template `{name}` was not sent. {err} Fix it in the Embed Builder.",
++                ephemeral=True)
++            return
++
+         content, embeds = self._doc_to_content_and_embeds(row[0])
+         if not content and not embeds:
+             await interaction.response.send_message(
+diff --git a/dashboard/api/embedbuilder.py b/dashboard/api/embedbuilder.py
+index f9dde05..c5fb2b8 100644
+--- a/dashboard/api/embedbuilder.py
++++ b/dashboard/api/embedbuilder.py
+@@ -25,6 +25,7 @@ from urllib.parse import urlsplit, quote
+ from utils.discord_limits import (ATTACHMENTS_MAX, CLOUD_ATTACHMENT_TOTAL_BYTES_MAX,
+                                   CLOUD_UPLOAD_REQUEST_BYTES_MAX, MESSAGE_REQUEST_BYTES_MAX, guild_attachment_file_bytes)
+ from utils import app_emoji_cache
++from utils.embed_schema import footer_error
+ from utils.emoji import parse_emoji_input
+ from utils.action_menus import (
+     ACTION_SELECT_CUSTOM_ID_PREFIX,
+@@ -84,6 +85,14 @@ def _validate_embeds(embeds) -> tuple[bool, str]:
+     return True, ""
+ 
+ 
++def _footer_errors(embeds, files_by_name) -> str | None:
++    for i, embed in enumerate(embeds):
++        err = footer_error(embed, files_by_name)
++        if err:
++            return err.replace("Embed", f"Embed {i + 1}", 1)
++    return None
++
++
+ def _verify_channel_in_guild(guild_id: int, channel_id: str, bot_token: str) -> tuple[bool, str | None, int]:
+     """
+     Verify via Discord REST that `channel_id` exists and belongs to `guild_id`.
+@@ -311,6 +320,10 @@ def api_embedbuilder_send():
+             if isinstance(url, str) and url.startswith("attachment://") and url[len("attachment://"):] not in names:
+                 return jsonify({"success": False, "error": "An embed references an attachment that is not present."}), 400
+ 
++    err = _footer_errors(embeds, names)
++    if err:
++        return jsonify({"success": False, "error": err}), 400
++
+     if not content and not embeds and not files:
+         return jsonify({"success": False, "error": "Nothing to send — add content, an embed, or an attachment"})
+ 
+@@ -1035,6 +1048,9 @@ def api_embedbuilder_save_template():
+     ok, err = _validate_embeds(embeds)
+     if not ok:
+         return jsonify({"success": False, "error": err})
++    err = _footer_errors(embeds, None)
++    if err:
++        return jsonify({"success": False, "error": err}), 400
+ 
+     buttons = data.get("buttons") or []
+     select_menus = data.get("select_menus") or []
+diff --git a/dashboard/api/minigames.py b/dashboard/api/minigames.py
+index 9a7d9ac..5623506 100644
+--- a/dashboard/api/minigames.py
++++ b/dashboard/api/minigames.py
+@@ -1,6 +1,7 @@
+ import aiosqlite
+ from flask import jsonify, request, session
+ from database import DB_PATH
++from utils.embed_schema import footer_error
+ from dashboard.utils.async_utils import run_async
+ from dashboard.permissions import (
+     get_session_guild_id, log_action, require_api_permission,
+@@ -80,6 +81,11 @@ def _validate_embed(embed) -> str | None:
+         else:
+             return f"embed {key} must be a string"
+ 
++    # Minigames upload no files, so attachment:// icons are refused too.
++    err = footer_error(embed)
++    if err:
++        return err
++
+     color = embed.get("color")
+     if color is not None and color != "":
+         if isinstance(color, bool) or not isinstance(color, int) or not (0 <= color <= 0xFFFFFF):
+diff --git a/dashboard/static/js/embed-composer.js b/dashboard/static/js/embed-composer.js
+index f5da04e..5128d92 100644
+--- a/dashboard/static/js/embed-composer.js
++++ b/dashboard/static/js/embed-composer.js
+@@ -47,6 +47,24 @@ window.EmbedComposer = (function () {
+         return { title: '', description: '', color: '#7c5cbf', author: '',
+                  footer: '', footerIcon: '', thumbnail: '', image: '', fields: [] };
+     }
++    // Mirrors utils/embed_schema.py: an icon needs footer text and an
++    // http(s) URL (or an attachment:// reference).
++    function footerError(e) {
++        const icon = String((e && e.footerIcon) || '').trim();
++        if (!icon) return null;
++        if (!String(e.footer || '').trim()) return 'Footer text is required when a footer icon is set.';
++        if (!/^(https?:\/\/[^\/?#]+|attachment:\/\/.+)/i.test(icon)) {
++            return 'Footer icon URL must start with http:// or https://.';
++        }
++        return null;
++    }
++    function footerErrorForEmbeds(embeds) {
++        for (let i = 0; i < (embeds || []).length; i++) {
++            const err = footerError(embeds[i]);
++            if (err) return `Embed ${i + 1}: ${err}`;
++        }
++        return null;
++    }
+     function embedHasContent(e) {
+         return !!(e.title || e.description || e.author || e.footer || e.footerIcon ||
+                   e.image || e.thumbnail || (e.fields && e.fields.length));
+@@ -813,9 +831,11 @@ window.EmbedComposer = (function () {
+             if (e.image) html += `<img class="eb-pe-image" src="${attr(e.image)}" alt="" onerror="this.style.display='none'">`;
+             if (e.thumbnail) html += `<img class="eb-pe-thumb" src="${attr(e.thumbnail)}" alt="" onerror="this.style.display='none'">`;
+             if (e.footer || e.footerIcon) {
++                const footErr = footerError(e);
+                 html += `<div class="eb-pe-footer">`;
+-                if (e.footerIcon) html += `<img class="eb-pe-footer-icon" src="${attr(e.footerIcon)}" alt="" onerror="this.style.display='none'" style="width:16px;height:16px;border-radius:50%;vertical-align:middle;margin-right:6px;">`;
++                if (String(e.footerIcon || '').trim() && !footErr) html += `<img class="eb-pe-footer-icon" src="${attr(e.footerIcon)}" alt="" onerror="this.style.display='none'" style="width:16px;height:16px;border-radius:50%;vertical-align:middle;margin-right:6px;">`;
+                 if (e.footer) html += `${esc(e.footer)}`;
++                if (footErr) html += ` <span class="text-muted">⚠ ${esc(footErr)}</span>`;
+                 html += `</div>`;
+             }
+             html += `</div>`;
+@@ -844,7 +864,8 @@ window.EmbedComposer = (function () {
+         if (e.footer || e.footerIcon) {
+             out.footer = {};
+             if (e.footer) out.footer.text = e.footer;
+-            if (e.footerIcon) out.footer.icon_url = e.footerIcon;
++            const icon = String(e.footerIcon || '').trim();
++            if (icon) out.footer.icon_url = icon;
+         }
+         if (e.image) out.image = { url: e.image };
+         if (e.thumbnail) out.thumbnail = { url: e.thumbnail };
+@@ -873,8 +894,10 @@ window.EmbedComposer = (function () {
+                     : String(e.color))
+                 : '#7c5cbf',
+             author: (e.author && e.author.name) || e.author || '',
+-            footer: (e.footer && e.footer.text) || e.footer || '',
+-            footerIcon: (e.footer && e.footer.icon_url) || e.footer_icon || '',
++            footer: typeof e.footer === 'string' ? e.footer
++                : (e.footer && typeof e.footer.text === 'string' ? e.footer.text : ''),
++            footerIcon: [e.footer && e.footer.icon_url, e.footer_icon, e.footerIcon]
++                .find(v => typeof v === 'string' && v) || '',
+             thumbnail: (e.thumbnail && e.thumbnail.url) || e.thumbnail || '',
+             image: (e.image && e.image.url) || e.image || '',
+             fields: (e.fields || []).map(f => ({
+@@ -1063,6 +1086,11 @@ window.EmbedComposer = (function () {
+                 warnings.push({ code: "FOOTER_TRUNCATED", path: `embeds[${eIdx}].footer`, message: "Embed footer text truncated to 2,048 characters." });
+             }
+ 
++            const footErr = footerError(norm);
++            if (footErr) {
++                warnings.push({ code: "FOOTER_ICON_INVALID", path: `embeds[${eIdx}].footer`, message: footErr });
++            }
++
+             let fields = Array.isArray(norm.fields) ? norm.fields : [];
+             if (fields.length > 25) {
+                 warnings.push({ code: "FIELDS_TRUNCATED", path: `embeds[${eIdx}].fields`, message: `Embed has ${fields.length} fields; truncated to Discord maximum of 25.` });
+@@ -1670,6 +1698,7 @@ window.EmbedComposer = (function () {
+         NO_PREVIEW_HINT, DATA_URL_MAX_BYTES,
+         cleanEmbedForPayload, cleanEmbedsForPayload,
+         embedFromApi, embedsFromApi,
++        footerError, footerErrorForEmbeds,
+         fmtPreviewTime,
+         parseMessageJson, exportStudioJson, exportDiscordJson,
+     };
+diff --git a/dashboard/templates/manage/embedbuilder.html b/dashboard/templates/manage/embedbuilder.html
+index 9bce892..edbe1d0 100644
+--- a/dashboard/templates/manage/embedbuilder.html
++++ b/dashboard/templates/manage/embedbuilder.html
+@@ -2589,6 +2589,8 @@ document.getElementById('eb-send-btn').addEventListener('click', async () => {
+     if (attachments.reduce((sum, a) => sum + a.size, 0) > MAX_ATTACH_TOTAL_BYTES) {
+         showToast('Attachments exceed the 100 MiB total limit', 'warning'); return;
+     }
++    const footErr = EC.footerErrorForEmbeds(state.embeds);
++    if (footErr) { showToast(footErr, 'warning'); return; }
+     const embeds = cleanEmbedsForPayload();
+     if (!state.content && !embeds.length && !attachments.length) {
+         showToast('Nothing to send — add message content, an embed, or an attachment', 'warning');
+@@ -2699,6 +2701,8 @@ document.getElementById('eb-send-btn').addEventListener('click', async () => {
+ document.getElementById('eb-save-template-btn').addEventListener('click', async () => {
+     const name = document.getElementById('eb-template-name').value.trim();
+     if (!name) { showToast('Enter a template name', 'warning'); return; }
++    const footErr = EC.footerErrorForEmbeds(state.embeds);
++    if (footErr) { showToast(footErr, 'warning'); return; }
+     const combinedSets = [...guildActionSets, ...portableActionSets];
+     const res = await fetch('/api/embedbuilder/template/save', {
+         method: 'POST',
+diff --git a/dashboard/templates/systems/minigame_builder.html b/dashboard/templates/systems/minigame_builder.html
+index 5fcb23b..55ced04 100644
+--- a/dashboard/templates/systems/minigame_builder.html
++++ b/dashboard/templates/systems/minigame_builder.html
+@@ -650,6 +650,8 @@ function clientValidate() {
+     if (!p.name) return 'Give the game a name';
+     if (!p.category_id) return 'Pick a category';
+     if (!p.game_type) return 'Pick a game type';
++    const footErr = EC.footerError(mbState.embed);
++    if (footErr) return footErr;
+     // A reward row that picked a type but never got a value would be
+     // silently dropped by buildPayload — surface it instead.
+     const rawRewards = readMbRewards();
+diff --git a/scripts/test_afk.py b/scripts/test_afk.py
+index ec4d8c1..d253379 100644
+--- a/scripts/test_afk.py
++++ b/scripts/test_afk.py
+@@ -53,6 +53,7 @@ Run:  DATABASE_PATH=/tmp/afk_test.db OWNER_ID=123 python3 scripts/test_afk.py
+ """
+ 
+ import asyncio
++import types
+ import inspect
+ import os
+ import sys
+@@ -65,6 +66,8 @@ if ROOT not in sys.path:
+ 
+ import discord  # noqa: E402
+ from discord.ext import commands  # noqa: E402
++from discord.components import _component_factory  # noqa: E402
++from discord.ui.view import ViewStore  # noqa: E402
+ 
+ 
+ class FakeChannel:
+@@ -137,19 +140,6 @@ class FakeBot:
+     def add_dynamic_items(self, *items):
+         self.dynamic_items.extend(items)
+ 
+-    async def dispatch_custom_id(self, custom_id: str, interaction):
+-        import re as _re
+-        pattern = _re.compile(
+-            r"afk:mentions:(?P<guild_id>\d+):(?P<owner_id>\d+):(?P<session_id>[^:]+)"
+-        )
+-        for cls in self.dynamic_items:
+-            m = pattern.match(custom_id)
+-            if m:
+-                item = await cls.from_custom_id(interaction, None, m)
+-                await item.callback(interaction)
+-                return
+-        raise KeyError(custom_id)
+-
+     async def get_context(self, message):
+         return message._ctx
+ 
+@@ -166,6 +156,47 @@ class FakeBot:
+         pass
+ 
+ 
++def is_return_view(view):
++    from cogs import afk as afk_mod
++    return (view is not None and len(view.children) == 1
++            and isinstance(view.children[0], afk_mod.AFKMentionsDynamicButton))
++
++
++async def restart_click(bot, custom_id, interaction):
++    from cogs import afk as afk_mod
++    store = ViewStore(None)
++    store.add_dynamic_items(*bot.dynamic_items)
++    _, _, guild_id, owner_id, session_id = custom_id.split(":")
++    view = afk_mod.build_return_view(int(guild_id), int(owner_id), session_id)
++    await click(view, interaction, store=store)
++
++
++async def click(view, interaction, store=None, message_id=777):
++    """Click a return-card button through discord.py's REAL ViewStore.
++
++    ``store=None`` models the running process that just sent the card (the
++    store registers the sent view, exactly as ``channel.send(view=...)`` does).
++    Passing a store that only has the dynamic item models a restart.
++    Returns how many dispatch tasks discord.py started for the one click.
++    """
++    from cogs import afk as afk_mod
++    if store is None:
++        store = ViewStore(None)
++        store.add_dynamic_items(afk_mod.AFKMentionsDynamicButton)
++        store.add_view(view, message_id)
++    custom_id = view.children[0].custom_id
++    interaction.message = types.SimpleNamespace(
++        id=message_id,
++        flags=types.SimpleNamespace(components_v2=False),
++        components=[_component_factory(c) for c in view.to_components()])
++    interaction.data = {"custom_id": custom_id, "component_type": 2}
++    before = asyncio.all_tasks()
++    store.dispatch_view(2, custom_id, interaction)
++    started = asyncio.all_tasks() - before
++    await asyncio.gather(*started)
++    return len(started)
++
++
+ class FakeInteractionResponse:
+     """Records send_message / edit_message calls like a real response object."""
+ 
+@@ -484,26 +515,26 @@ async def run(db_path):
+     # [2] + [5] the CANCELLATION card carries the mentions button.
+     cancel_view = sent_view(games)
+     check("return card [2] carries the mentions button view",
+-          isinstance(cancel_view, afk_mod.AFKMentionsView))
++          is_return_view(cancel_view))
+     check("button view is persistent (timeout=None)",
+           cancel_view.timeout is None)
+-    cancel_button = cancel_view.children[0]
++    cancel_button = cancel_view.children[0].item
+     check("button label [5] on the return card is exact",
+           cancel_button.label == "إظهار الرسائل")
+     check("button emoji [5] on the return card is exact",
+           cancel_button.emoji.id == 1552201663685595198)
+     check("button custom_id is session-scoped (guild+owner+session)",
+           cancel_button.custom_id ==
+-          f"afk:mentions:{guild.id}:{author.id}:{cancel_view.session_id}")
++          f"afk:mentions:{guild.id}:{author.id}:{cancel_view.children[0].session_id}")
+     check("session token is a real identifier, not the owner id",
+-          cancel_view.session_id not in ("", None, "100"))
++          cancel_view.children[0].session_id not in ("", None, "100"))
+ 
+     # Data lifetime: snapshots survive the dismissal for the button.
+     async with aiosqlite.connect(db_path) as db:
+         cur = await db.execute(
+             "SELECT COUNT(*) FROM afk_mentions "
+             "WHERE guild_id=1 AND target_user_id=100 AND session_id=?",
+-            (cancel_view.session_id,))
++            (cancel_view.children[0].session_id,))
+         kept = (await cur.fetchone())[0]
+     check("snapshots survive dismissal for the return button", kept == 2)
+ 
+@@ -532,7 +563,7 @@ async def run(db_path):
+     check("count line [4] sits beneath the cancel text",
+           cancel.description.startswith(afk_mod.AFK_END_TEXT + "\n\n"))
+     check("return card in another channel also carries the button [2]",
+-          isinstance(sent_view(games), afk_mod.AFKMentionsView))
++          is_return_view(sent_view(games)))
+ 
+     # ── no-reason AFK: 0-mention cancel keeps the button (8) + zero-state ─
+     print(f"{BOLD}[8] zero mentions: button still attached + zero-state{RESET}")
+@@ -551,9 +582,9 @@ async def run(db_path):
+           "**عدد المنشن أثناء غيابه: 0**" in last_sent(general)["embed"].description)
+     zero_view = sent_view(general)
+     check("zero mentions still attach the button [8]",
+-          isinstance(zero_view, afk_mod.AFKMentionsView))
++          is_return_view(zero_view))
+     zero_click = FakeInteraction(author, guild)
+-    await zero_view._on_click(zero_click)
++    await click(zero_view, zero_click)
+     zeroed = zero_click.response.sent[-1]
+     check("zero mentions produce the approved zero-state [9]",
+           zeroed["content"] == "لا يوجد منشن محفوظ في جلسة الـ AFK هذه حتى الآن.")
+@@ -667,7 +698,7 @@ async def run(db_path):
+     check("fresh instance reports the persisted count",
+           "**عدد المنشن أثناء غيابه: 1**" in last_sent(games)["embed"].description)
+     check("fresh instance return card carries the button [2]",
+-          isinstance(sent_view(games), afk_mod.AFKMentionsView))
++          is_return_view(sent_view(games)))
+ 
+     # ── 12. full on_message path: !afk doesn't cancel, non-AFK target is
+     # ignored, mentions after cancel never count ───────────────────────────
+@@ -786,7 +817,7 @@ async def run(db_path):
+           in last_sent(general)["embed"].description)
+     view13 = sent_view(general)
+     click13 = FakeInteraction(author, guild)
+-    await view13._on_click(click13)
++    await click(view13, click13)
+     panel13 = click13.response.sent[-1]
+     lines13 = (panel13["embed"].description or "").split("\n")
+     check("panel lists all 4 snapshots of the ended session",
+@@ -824,16 +855,16 @@ async def run(db_path):
+     view_b = sent_view(games)
+ 
+     check("each return card has its own session token [17]",
+-          view_a.session_id != view_b.session_id
+-          and view_a.session_id not in (None, "")
+-          and view_b.session_id not in (None, ""))
++          view_a.children[0].session_id != view_b.children[0].session_id
++          and view_a.children[0].session_id not in (None, "")
++          and view_b.children[0].session_id not in (None, ""))
+     check("old button custom_id pins its own ended session [17]",
+           view_a.children[0].custom_id ==
+-          f"afk:mentions:{guild.id}:{author.id}:{view_a.session_id}"
++          f"afk:mentions:{guild.id}:{author.id}:{view_a.children[0].session_id}"
+           and view_a.children[0].custom_id != view_b.children[0].custom_id)
+ 
+     click_a = FakeInteraction(author, guild)
+-    await view_a._on_click(click_a)
++    await click(view_a, click_a)
+     panel_a = (click_a.response.sent[-1]["embed"].description or "")
+     check("old return button opens its OWN ended session [17]",
+           "A-one" in panel_a)
+@@ -841,7 +872,7 @@ async def run(db_path):
+           "B-one" not in panel_a and "B-two" not in panel_a)
+ 
+     click_b = FakeInteraction(author, guild)
+-    await view_b._on_click(click_b)
++    await click(view_b, click_b)
+     panel_b = (click_b.response.sent[-1]["embed"].description or "")
+     check("later button shows its own session only [18]",
+           "B-one" in panel_b and "B-two" in panel_b
+@@ -855,11 +886,11 @@ async def run(db_path):
+         bot, guild, other, games, "sara back", mid=46))
+     view_o = sent_view(games)
+     check("users' buttons carry distinct session identities [19]",
+-          view_o.session_id not in (view_a.session_id, view_b.session_id)
++          view_o.children[0].session_id not in (view_a.children[0].session_id, view_b.children[0].session_id)
+           and view_o.children[0].custom_id ==
+-          f"afk:mentions:{guild.id}:{other.id}:{view_o.session_id}")
++          f"afk:mentions:{guild.id}:{other.id}:{view_o.children[0].session_id}")
+     click_o = FakeInteraction(other, guild)
+-    await view_o._on_click(click_o)
++    await click(view_o, click_o)
+     panel_o = (click_o.response.sent[-1]["embed"].description or "")
+     check("second user's button shows only her own snapshot [19]",
+           "S-only" in panel_o and "A-one" not in panel_o
+@@ -876,7 +907,7 @@ async def run(db_path):
+           afk_mod.AFKMentionsDynamicButton in bot.dynamic_items
+           and len(bot.added_views) == 0)
+     re_click = FakeInteraction(author, guild)
+-    await bot.dispatch_custom_id(custom_a, re_click)
++    await restart_click(bot, custom_a, re_click)
+     re_panel = (re_click.response.sent[-1]["embed"].description or "")
+     check("re-registered button resolves the correct ended session [20]",
+           "A-one" in re_panel and "B-one" not in re_panel)
+@@ -891,8 +922,8 @@ async def run(db_path):
+         bot, guild, third, games, "zero guy back", mid=47))
+     view_z = sent_view(games)
+     check("zero-mention return card still has its own session token [8]",
+-          isinstance(view_z, afk_mod.AFKMentionsView)
+-          and view_z.session_id not in (None, ""))
++          is_return_view(view_z)
++          and view_z.children[0].session_id not in (None, ""))
+     bot.added_views.clear()
+     cog_z = AFK(bot)
+     await cog_z.cog_load()
+@@ -900,7 +931,7 @@ async def run(db_path):
+     check("zero-mention return button survives restart [20]",
+           afk_mod.AFKMentionsDynamicButton in bot.dynamic_items)
+     z_click = FakeInteraction(third, guild)
+-    await bot.dispatch_custom_id(custom_z, z_click)
++    await restart_click(bot, custom_z, z_click)
+     check("re-registered zero-mention button answers the zero-state [9]",
+           z_click.response.sent[-1]["content"] ==
+           "لا يوجد منشن محفوظ في جلسة الـ AFK هذه حتى الآن.")
+@@ -908,7 +939,7 @@ async def run(db_path):
+     # ── 15. owner gate + owner panel ─────────────────────────────────────
+     print(f"{BOLD}[15] non-owner rejection [6] + owner panel [7]{RESET}")
+     stranger = FakeInteraction(other, guild)
+-    await view_a._on_click(stranger)
++    await click(view_a, stranger)
+     rejected = stranger.response.sent[-1]
+     check("non-owner interaction is rejected ephemerally [6]",
+           rejected["ephemeral"] is True)
+@@ -922,7 +953,7 @@ async def run(db_path):
+           and "A-one" not in (rejected["content"] or ""))
+ 
+     owner_click = FakeInteraction(author, guild)
+-    await view_a._on_click(owner_click)
++    await click(view_a, owner_click)
+     panel = owner_click.response.sent[-1]
+     check("owner response is ephemeral [7]", panel["ephemeral"] is True)
+     check("owner gets the snapshot panel [7]", panel["embed"] is not None)
+@@ -944,7 +975,7 @@ async def run(db_path):
+         bot, guild, author, games, "paged done", mid=62))
+     paged_view = sent_view(games)
+     click1 = FakeInteraction(author, guild)
+-    await paged_view._on_click(click1)
++    await click(paged_view, click1)
+     page1 = click1.response.sent[-1]
+     p1_lines = (page1["embed"].description or "").split("\n")
+     check("page 1 holds exactly 10 snapshots [16]", len(p1_lines) == 10)
+@@ -1023,7 +1054,7 @@ async def run(db_path):
+           "**عدد المنشن أثناء غيابه: 1**" in (canceled.description or ""))
+     disabled_view = sent_view(games)
+     dis_click = FakeInteraction(author, guild)
+-    await disabled_view._on_click(dis_click)
++    await click(disabled_view, dis_click)
+     check("return button keeps working while disabled [23]",
+           dis_click.response.sent[-1]["embed"] is not None
+           and "disabled ping" in
+@@ -1070,16 +1101,16 @@ async def run(db_path):
+         bot, guild, author, games, "back from scenario A", mid=81))
+     sc_a = sent_view(games)
+     click_sc_a = FakeInteraction(author, guild)
+-    await sc_a._on_click(click_sc_a)
++    await click(sc_a, click_sc_a)
+     check("Session A: return card A carries button A",
+-          isinstance(sc_a, afk_mod.AFKMentionsView))
++          is_return_view(sc_a))
+     check("Session A: button A shows A's mention",
+           "Alpha ping" in
+           (click_sc_a.response.sent[-1]["embed"].description or ""))
+     async with aiosqlite.connect(db_path) as db:
+         cur = await db.execute(
+             "SELECT COUNT(*) FROM afk_mentions WHERE session_id=?",
+-            (sc_a.session_id,))
++            (sc_a.children[0].session_id,))
+         a_rows = (await cur.fetchone())[0]
+     check("Session A: snapshots are not deleted at dismissal",
+           a_rows == 1)
+@@ -1091,18 +1122,18 @@ async def run(db_path):
+         bot, guild, author, games, "back from scenario B", mid=82))
+     sc_b = sent_view(games)
+     click_sc_b = FakeInteraction(author, guild)
+-    await sc_b._on_click(click_sc_b)
++    await click(sc_b, click_sc_b)
+     resp_sc_b = click_sc_b.response.sent[-1]
+     check("Session B: zero mentions still get their own session button",
+-          isinstance(sc_b, afk_mod.AFKMentionsView)
+-          and sc_b.session_id != sc_a.session_id)
++          is_return_view(sc_b)
++          and sc_b.children[0].session_id != sc_a.children[0].session_id)
+     check("Session B: button B shows the zero-state",
+           resp_sc_b["content"] == afk_mod.AFK_ZERO_MENTIONS_TEXT
+           and resp_sc_b["ephemeral"] is True and resp_sc_b["embed"] is None)
+ 
+     # After Session B exists, button A still shows A — never B's state.
+     click_sc_a2 = FakeInteraction(author, guild)
+-    await sc_a._on_click(click_sc_a2)
++    await click(sc_a, click_sc_a2)
+     panel_again = click_sc_a2.response.sent[-1]["embed"].description or ""
+     check("after Session B, button A still shows A (not B)",
+           "Alpha ping" in panel_again
+@@ -1177,7 +1208,7 @@ async def run(db_path):
+         ancient_markers = (await cur.fetchone())[0]
+         cur = await db.execute(
+             "SELECT COUNT(*) FROM afk_mentions WHERE session_id=?",
+-            (sc_a.session_id,))
++            (sc_a.children[0].session_id,))
+         a_rows_after = (await cur.fetchone())[0]
+     check("400-day-old snapshots + marker survive startup untouched",
+           ancient_rows == 1 and ancient_markers == 1)
+@@ -1195,15 +1226,15 @@ async def run(db_path):
+           and len(bot.added_views) == 0)
+ 
+     re_a = FakeInteraction(author, guild)
+-    await bot.dispatch_custom_id(custom_sc_a, re_a)
++    await restart_click(bot, custom_sc_a, re_a)
+     check("after restart button A still shows A",
+           "Alpha ping" in (re_a.response.sent[-1]["embed"].description or ""))
+     re_b = FakeInteraction(author, guild)
+-    await bot.dispatch_custom_id(custom_sc_b, re_b)
++    await restart_click(bot, custom_sc_b, re_b)
+     check("after restart button B still shows B's zero-state",
+           re_b.response.sent[-1]["content"] == afk_mod.AFK_ZERO_MENTIONS_TEXT)
+     re_ancient = FakeInteraction(author, guild)
+-    await bot.dispatch_custom_id(custom_ancient, re_ancient)
++    await restart_click(bot, custom_ancient, re_ancient)
+     check("400-day-old button still serves its snapshots (no TTL)",
+           "ancient keep" in
+           (re_ancient.response.sent[-1]["embed"].description or ""))
+@@ -1490,12 +1521,14 @@ async def run(db_path):
+     await cog.set_afk(1, leaver.id, "bye")
+     await cog.set_afk(2, leaver.id, "other guild")
+     leaver_member = type("M", (), {"id": leaver.id, "guild": guild})()
+-    await cog.on_member_remove(leaver_member)
++    await cog.on_raw_member_remove(types.SimpleNamespace(
++        guild_id=guild.id, user=leaver_member))
+     check("member leave: deletes active afk_state in that guild only [28]",
+           (await cog.get_afk_reason(1, leaver.id)) == (False, None)
+           and (await cog.get_afk_reason(2, leaver.id)) == (True, "other guild"))
+     # Missing row is safe.
+-    await cog.on_member_remove(leaver_member)
++    await cog.on_raw_member_remove(types.SimpleNamespace(
++        guild_id=guild.id, user=leaver_member))
+     check("member leave: missing row handled safely [28]", True)
+ 
+     # ── [29] Edited-message mentions ─────────────────────────────────────
+@@ -1534,5 +1567,42 @@ async def run(db_path):
+           len(missing_inter.response.sent) == 1
+           and missing_inter.response.sent[0]["ephemeral"] is True)
+ 
++    # ── [31] one click, exactly one handler (real ViewStore) ─────────────
++    h1_owner = FakeUser(901, "h1owner", "H1 Owner")
++    h1_other = FakeUser(902, "h1other", "H1 Other")
++    await cog.set_afk(1, h1_owner.id, None)
++    before_h1 = len(general.sent)
++    await cog.on_message(FakeMessage(h1_owner, guild, general, "back", 99101))
++    card = sent_view(general)
++    for label, who in (("owner", h1_owner), ("non-owner", h1_other)):
++        inter = FakeInteraction(who, guild)
++        tasks = await click(card, inter)
++        check(f"H1: {label} click starts exactly one handler [31]", tasks == 1,
++              f"tasks={tasks}")
++        check(f"H1: {label} click is acknowledged exactly once [31]",
++              len(inter.response.sent) == 1,
++              f"responses={len(inter.response.sent)}")
++    wrong_guild = FakeInteraction(h1_owner, guild)
++    wrong_guild.guild_id = 2
++    await click(card, wrong_guild)
++    check("H1: another guild's interaction is refused [31]",
++          len(wrong_guild.response.sent) == 1
++          and wrong_guild.response.sent[0]["embed"] is None)
++
++    # ── [32] concurrent edits alert once ─────────────────────────────────
++    race_target = FakeUser(903, "race", "Race")
++    race_author = FakeUser(904, "racer", "Racer")
++    await cog.set_afk(1, race_target.id, None)
++    old = FakeMessage(race_author, guild, general, "x", 99102, mentions=[])
++    new = FakeMessage(race_author, guild, general, "x @r", 99102,
++                      mentions=[race_target])
++    before_race = len(general.sent)
++    await asyncio.gather(cog.on_message_edit(old, new),
++                         cog.on_message_edit(old, new))
++    check("edit mention: concurrent edits send one alert [32]",
++          len(general.sent) == before_race + 1,
++          f"alerts={len(general.sent) - before_race}")
++
++
+ if __name__ == "__main__":
+     main()
+diff --git a/scripts/test_embed_footer_icon.js b/scripts/test_embed_footer_icon.js
+index b1b57aa..d862e89 100644
+--- a/scripts/test_embed_footer_icon.js
++++ b/scripts/test_embed_footer_icon.js
+@@ -120,4 +120,47 @@ check('G. embedsFromApi + cleanEmbedsForPayload preserves footer text and icon_u
+     });
+ });
+ 
++// H. A footer icon without footer text is refused, and never corrupted
++check('H. icon-only footer is reported and survives re-import uncorrupted', () => {
++    const e = EC.blankEmbed();
++    e.footerIcon = 'https://example.com/i.png';
++    assert.ok(/text is required/i.test(EC.footerError(e)));
++    e.footer = '   ';
++    assert.ok(/text is required/i.test(EC.footerError(e)));
++    e.footer = '';
++    const back = EC.embedFromApi(EC.cleanEmbedForPayload(e));
++    assert.strictEqual(back.footer, '');
++    assert.strictEqual(back.footerIcon, 'https://example.com/i.png');
++    assert.deepEqual(EC.cleanEmbedForPayload(back).footer, { icon_url: 'https://example.com/i.png' });
++});
++
++// I. URL validation
++check('I. malformed or unsupported footer icon URLs are refused', () => {
++    const e = EC.blankEmbed();
++    e.footer = 'text';
++    for (const bad of ['not a url', 'ftp://x/a.png', 'https://', 'javascript:alert(1)', 'attachment://']) {
++        e.footerIcon = bad;
++        assert.ok(EC.footerError(e), 'must reject ' + bad);
++    }
++    for (const good of ['', '  ', 'http://x.test/a.png', ' https://x.test/a.png ', 'attachment://a.png']) {
++        e.footerIcon = good;
++        assert.strictEqual(EC.footerError(e), null, 'must accept ' + JSON.stringify(good));
++    }
++    e.footerIcon = ' https://x.test/a.png ';
++    assert.strictEqual(EC.cleanEmbedForPayload(e).footer.icon_url, 'https://x.test/a.png');
++});
++
++// J. Errors name the embed; preview and JSON import agree
++check('J. per-embed message, preview and JSON import flag bad footers', () => {
++    const bad = EC.blankEmbed();
++    bad.footerIcon = 'https://example.com/i.png';
++    assert.ok(/^Embed 2: /.test(EC.footerErrorForEmbeds([EC.blankEmbed(), bad])));
++    const box = sandbox.document.getElementById('ebPreview');
++    EC.renderPreview(box, { embeds: [bad] });
++    assert.ok(!box.innerHTML.includes('<img class="eb-pe-footer-icon"'));
++    assert.ok(box.innerHTML.includes('Footer text is required'));
++    const parsed = EC.parseMessageJson(JSON.stringify({ embeds: [{ footer: { icon_url: 'https://x/i.png' } }] }));
++    assert.ok(parsed.warnings.some(w => w.code === 'FOOTER_ICON_INVALID'));
++});
++
+ console.log(`\n${passed}/${passed} executable Footer Icon URL checks passed.`);
+diff --git a/tests/test_embed_footer_paths.py b/tests/test_embed_footer_paths.py
+new file mode 100644
+index 0000000..5b90df9
+--- /dev/null
++++ b/tests/test_embed_footer_paths.py
+@@ -0,0 +1,157 @@
++"""Footer / composer-shape regressions for the server-side paths (PR #196).
++
++Covers the Embed Builder send + template save routes, /embed_send, and the
++minigame template validation + engine.
++"""
++import asyncio
++import io
++import json
++import os
++import sys
++import tempfile
++import types
++import unittest
++from pathlib import Path
++from unittest.mock import patch
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++os.environ["DASHBOARD_TESTING"] = "1"
++os.environ.setdefault("OWNER_ID", "999999999")
++
++from scripts.phase1_support import GUILD, USER, reset_database, execute  # noqa: E402
++import dashboard.app as dash  # noqa: E402
++import cogs.embedbuilder as cog_module  # noqa: E402
++from dashboard.api.minigames import _validate_embed  # noqa: E402
++from utils.minigame_engine import MinigameEngine  # noqa: E402
++
++ICON = "https://example.com/i.png"
++ICON_ONLY = {"title": "t", "footer": {"icon_url": ICON}}
++BAD_URL = {"title": "t", "footer": {"text": "f", "icon_url": "not a url"}}
++# Exactly what the composer's cleanEmbedForPayload emits.
++COMPOSER = {"title": "t", "color": 0, "author": {"name": "a"},
++            "footer": {"text": "f", "icon_url": ICON},
++            "image": {"url": "https://example.com/m.png"},
++            "thumbnail": {"url": "https://example.com/n.png"}}
++
++
++class Routes(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        asyncio.run(reset_database())
++        execute("INSERT OR REPLACE INTO dashboard_users (guild_id,user_id,permission_level,enabled) "
++                "VALUES (?,?,'owner',1)", (GUILD, USER))
++        dash.app.config.update(TESTING=True)
++
++    def setUp(self):
++        self.client = dash.app.test_client()
++        with self.client.session_transaction() as session:
++            session["user"] = {"id": str(USER), "username": "test"}
++            session["guild_id"] = GUILD
++            session["expires_at"] = 9999999999
++            session["csrf_token"] = "test-csrf"
++
++    def save(self, name, embed):
++        return self.client.post("/api/embedbuilder/template/save",
++                                json={"name": name, "embeds": [embed]},
++                                headers={"X-CSRF-Token": "test-csrf"}).get_json()
++
++    def test_save_accepts_valid_and_round_trips(self):
++        self.assertTrue(self.save("ok", COMPOSER)["success"])
++        got = self.client.get("/api/embedbuilder/template/ok").get_json()
++        self.assertEqual(got["template"]["embeds"][0]["footer"], COMPOSER["footer"])
++
++    def test_save_rejects_bad_footers(self):
++        for i, embed in enumerate((ICON_ONLY, BAD_URL, {"footer_icon": ICON})):
++            body = self.save(f"bad{i}", embed)
++            self.assertFalse(body["success"], embed)
++            self.assertIn("footer", body["error"].lower())
++            self.assertIsNone(self.client.get(f"/api/embedbuilder/template/bad{i}").get_json()["template"])
++
++    def test_send_rejects_before_calling_discord(self):
++        for embed in (ICON_ONLY, BAD_URL):
++            data = {"channel_id": "123", "payload_json": json.dumps({"embeds": [embed]})}
++            with patch("dashboard.api.embedbuilder._req.post") as post, \
++                    patch.dict(os.environ, {"DISCORD_TOKEN": "x"}):
++                resp = self.client.post("/api/embedbuilder/send", data=data,
++                                        content_type="multipart/form-data",
++                                        headers={"X-CSRF-Token": "test-csrf"})
++            self.assertFalse(resp.get_json()["success"])
++            self.assertIn("footer", resp.get_json()["error"].lower())
++            post.assert_not_called()
++
++
++class EmbedSend(unittest.TestCase):
++    def send(self, doc):
++        path = os.path.join(tempfile.mkdtemp(), "t.db")
++        sent, replies = [], []
++
++        async def run():
++            with patch.object(cog_module, "DB_PATH", path):
++                cog = cog_module.EmbedBuilder(types.SimpleNamespace())
++                await cog.ensure_table()
++                import aiosqlite
++                async with aiosqlite.connect(path) as db:
++                    await db.execute("INSERT INTO embed_templates VALUES (1,'n',?)", (json.dumps(doc),))
++                    await db.commit()
++
++                async def send(**kw):
++                    sent.append(kw)
++
++                async def reply(text, **kw):
++                    replies.append(text)
++
++                inter = types.SimpleNamespace(guild=types.SimpleNamespace(id=1),
++                                              response=types.SimpleNamespace(send_message=reply))
++                await cog.embed_send.callback(cog, inter, "n",
++                                              types.SimpleNamespace(send=send, mention="#c"))
++
++        asyncio.run(run())
++        return sent, replies
++
++    def test_composer_shape_is_sent_intact(self):
++        sent, _ = self.send({"content": "", "embeds": [COMPOSER]})
++        got = sent[0]["embeds"][0].to_dict()
++        self.assertEqual(got["footer"], {"text": "f", "icon_url": ICON})
++        self.assertEqual(got["color"], 0)
++        self.assertEqual(got["author"], {"name": "a"})
++        self.assertEqual(got["image"], COMPOSER["image"])
++        self.assertEqual(got["thumbnail"], COMPOSER["thumbnail"])
++
++    def test_legacy_flat_template_still_works(self):
++        sent, _ = self.send({"title": "t", "color": "#ff0000", "footer": "f", "footer_icon": ICON})
++        got = sent[0]["embeds"][0].to_dict()
++        self.assertEqual(got["footer"], {"text": "f", "icon_url": ICON})
++        self.assertEqual(got["color"], 0xFF0000)
++
++    def test_invalid_footer_is_reported_not_sent(self):
++        for embed in (ICON_ONLY, BAD_URL):
++            sent, replies = self.send({"content": "", "embeds": [embed]})
++            self.assertEqual(sent, [])
++            self.assertIn("footer", replies[0].lower())
++
++
++class Minigame(unittest.TestCase):
++    def build(self, embed):
++        engine = MinigameEngine.__new__(MinigameEngine)
++        engine.mode = "live"
++        engine.snapshot = {"embed": embed}
++        return engine.build_embed().to_dict()
++
++    def test_engine_renders_composer_shape(self):
++        got = self.build(COMPOSER)
++        self.assertEqual(got["footer"], {"text": "f", "icon_url": ICON})
++        self.assertEqual(got["author"], {"name": "a"})
++        self.assertEqual(got["image"], COMPOSER["image"])
++        self.assertEqual(got["thumbnail"], COMPOSER["thumbnail"])
++
++    def test_engine_keeps_legacy_strings(self):
++        self.assertEqual(self.build({"footer": "f"})["footer"], {"text": "f"})
++
++    def test_validation(self):
++        self.assertIsNone(_validate_embed(COMPOSER))
++        for embed in (ICON_ONLY, BAD_URL, {"footer": {"text": "f", "icon_url": "attachment://a.png"}}):
++            self.assertIn("footer", _validate_embed(embed).lower())
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/utils/embed_schema.py b/utils/embed_schema.py
+index f031013..2a1998b 100644
+--- a/utils/embed_schema.py
++++ b/utils/embed_schema.py
+@@ -191,21 +191,7 @@ def validate_embed(embed, index: int, files_by_name: dict) -> list:
+ 
+     footer = embed.get("footer")
+     if footer not in (None, ""):
+-        if not isinstance(footer, dict):
+-            _err(errors, f"{prefix}.footer", f"{label} footer must be an object.")
+-        else:
+-            text = footer.get("text")
+-            if _text_len(text) > EMBED_FOOTER_TEXT_MAX:
+-                _err(errors, f"{prefix}.footer.text",
+-                     f"{label} footer text is {_text_len(text)} characters; "
+-                     f"Discord's limit is {EMBED_FOOTER_TEXT_MAX}.")
+-            if footer.get("icon_url") not in (None, "") and not _text_len(text):
+-                _err(errors, f"{prefix}.footer.text",
+-                     f"{label} footer text is required when a footer icon is set.")
+-            icon = footer.get("icon_url")
+-            if icon not in (None, ""):
+-                _check_media_url(errors, f"{prefix}.footer.icon_url", icon,
+-                                 f"{label} footer icon", files_by_name)
++        _check_footer(errors, footer, prefix, label, files_by_name)
+ 
+     for key, label_word in (("image", "image"), ("thumbnail", "thumbnail")):
+         media = embed.get(key)
+@@ -263,6 +249,68 @@ def validate_embed(embed, index: int, files_by_name: dict) -> list:
+     return errors
+ 
+ 
++def _check_footer(errors, footer, prefix, label, files_by_name) -> None:
++    if not isinstance(footer, dict):
++        _err(errors, f"{prefix}.footer", f"{label} footer must be an object.")
++        return
++    text = footer.get("text")
++    icon = footer.get("icon_url")
++    if text is not None and not isinstance(text, str):
++        _err(errors, f"{prefix}.footer.text", f"{label} footer text must be text.")
++    if _text_len(text) > EMBED_FOOTER_TEXT_MAX:
++        _err(errors, f"{prefix}.footer.text",
++             f"{label} footer text is {_text_len(text)} characters; "
++             f"Discord's limit is {EMBED_FOOTER_TEXT_MAX}.")
++    if icon in (None, ""):
++        return
++    if not isinstance(text, str) or not text.strip():
++        _err(errors, f"{prefix}.footer.text",
++             f"{label} footer text is required when a footer icon is set.")
++    _check_media_url(errors, f"{prefix}.footer.icon_url", icon,
++                     f"{label} footer icon", files_by_name)
++
++
++def flatten_embed_shape(embed: dict) -> dict:
++    """Composer/API shape -> the flat keys the bot-side builders read.
++
++    ``author``/``footer``/``image``/``thumbnail`` objects become strings, with
++    icon URLs in ``author_icon``/``footer_icon``. Flat input passes through.
++    """
++    out = dict(embed)
++    for key, inner, icon_key in (("author", "name", "author_icon"),
++                                 ("footer", "text", "footer_icon"),
++                                 ("image", "url", None),
++                                 ("thumbnail", "url", None)):
++        value = out.get(key)
++        if isinstance(value, dict):
++            found = value.get(inner)
++            out[key] = found if isinstance(found, str) else None
++            if icon_key and value.get("icon_url"):
++                out[icon_key] = value["icon_url"]
++    return out
++
++
++def footer_error(embed: dict, files_by_name=()) -> "str | None":
++    """First footer problem in one stored/posted embed, or None.
++
++    Accepts the object shape and the legacy flat ``footer``/``footer_icon``.
++    ``files_by_name``: attachment names an ``attachment://`` icon may use;
++    ``None`` skips that check (templates are saved without files).
++    """
++    footer = embed.get("footer")
++    if not isinstance(footer, dict):
++        footer = {"text": footer, "icon_url": embed.get("footer_icon")}
++    if footer.get("text") in (None, "") and footer.get("icon_url") in (None, ""):
++        return None
++    if files_by_name is None:
++        icon = footer.get("icon_url")
++        files_by_name = ([icon[len("attachment://"):]]
++                         if _is_attachment_ref(icon) else [])
++    errors: list = []
++    _check_footer(errors, footer, "embed", "Embed", files_by_name)
++    return errors[0]["message"] if errors else None
++
++
+ def _check_media_url(errors, path, value, label, files_by_name) -> None:
+     """http(s) (and for images/author/footer icons) or a matching attachment."""
+     if _is_attachment_ref(value):
+diff --git a/utils/minigame_engine.py b/utils/minigame_engine.py
+index 9347b12..47ee1e8 100644
+--- a/utils/minigame_engine.py
++++ b/utils/minigame_engine.py
+@@ -5,6 +5,7 @@ import re
+ import traceback
+ 
+ import discord
++from utils.embed_schema import flatten_embed_shape
+ from utils import minigame_store as store
+ from utils.formatters import snapshot_user
+ from utils.reward_engine import give_reward
+@@ -151,6 +152,13 @@ def _fnum(config: dict, key: str, default: float) -> float:
+         return default
+ 
+ 
++def _web_url(value) -> str | None:
++    """An http(s) icon URL, or None (stored rows are not trusted)."""
++    if isinstance(value, str) and value.strip().lower().startswith(("http://", "https://")):
++        return value.strip()
++    return None
++
++
+ def _parse_color(value):
+     if value is None or value == "":
+         return None
+@@ -232,7 +240,7 @@ class MinigameEngine:
+     def build_embed(self) -> discord.Embed:
+         """Render the admin-designed embed (from stored JSON). Test mode
+         gets a [Test] title/description prefix (D4)."""
+-        d = self.snapshot.get("embed") or {}
++        d = flatten_embed_shape(self.snapshot.get("embed") or {})
+         e = discord.Embed()
+         title = (d.get("title") or "")
+         desc = (d.get("description") or "")
+@@ -253,7 +261,8 @@ class MinigameEngine:
+         author = d.get("author")
+         if author:
+             try:
+-                e.set_author(name=(author or "")[:256])
++                e.set_author(name=(author or "")[:256],
++                             icon_url=_web_url(d.get("author_icon")))
+             except discord.InvalidArgument:
+                 pass
+         if d.get("image"):
+@@ -267,7 +276,8 @@ class MinigameEngine:
+             except discord.InvalidArgument:
+                 pass
+         if d.get("footer"):
+-            e.set_footer(text=str(d["footer"])[:2048])
++            e.set_footer(text=str(d["footer"])[:2048],
++                         icon_url=_web_url(d.get("footer_icon")))
+         for f in (d.get("fields") or [])[:25]:
+             try:
+                 e.add_field(name=(f.get("name") or "Field")[:256],
+-- 
+2.43.0
+

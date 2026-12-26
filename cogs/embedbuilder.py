@@ -4,6 +4,7 @@ from discord import app_commands
 import aiosqlite
 import json
 from database import DB_PATH
+from utils.embed_schema import flatten_embed_shape, footer_error
 
 class EmbedBuilder(commands.Cog):
     def __init__(self, bot):
@@ -34,8 +35,11 @@ class EmbedBuilder(commands.Cog):
             """)
             await db.commit()
 
-    def parse_color(self, color: str) -> discord.Color:
-        color = color.strip().lower()
+    def parse_color(self, color) -> discord.Color:
+        # The composer stores colors as integers; commands pass strings.
+        if isinstance(color, int) and 0 <= color <= 0xFFFFFF:
+            return discord.Color(color)
+        color = str(color).strip().lower()
         colors = {
             "red": discord.Color.red(), "blue": discord.Color.blue(),
             "green": discord.Color.green(), "gold": discord.Color.gold(),
@@ -53,12 +57,13 @@ class EmbedBuilder(commands.Cog):
             return discord.Color.blurple()
 
     def build_embed(self, data: dict) -> discord.Embed:
+        data = flatten_embed_shape(data)
         embed = discord.Embed()
         if data.get("title"):
             embed.title = data["title"]
         if data.get("description"):
             embed.description = data["description"]
-        if data.get("color"):
+        if data.get("color") not in (None, ""):
             embed.color = self.parse_color(data["color"])
         if data.get("footer"):
             embed.set_footer(text=data["footer"], icon_url=data.get("footer_icon"))
@@ -96,6 +101,21 @@ class EmbedBuilder(commands.Cog):
 
         # Legacy shape: a single embed dict.
         return None, [self.build_embed(doc)]
+
+    def _template_footer_error(self, raw: str) -> str | None:
+        try:
+            doc = json.loads(raw)
+        except Exception:
+            return None  # reported as corrupted by the caller
+        if not isinstance(doc, dict):
+            return None
+        embeds = (doc.get("embeds") or []) if ("embeds" in doc or "content" in doc) else [doc]
+        for i, embed in enumerate(embeds[:10]):
+            # /embed_send uploads no files, so attachment:// cannot resolve.
+            err = footer_error(embed) if isinstance(embed, dict) else None
+            if err:
+                return err.replace("Embed", f"Embed {i + 1}", 1)
+        return None
 
     @app_commands.command(name="embed_create", description="Create and send a custom embed")
     @app_commands.checks.has_permissions(manage_messages=True)
@@ -180,6 +200,13 @@ class EmbedBuilder(commands.Cog):
             row = await cursor.fetchone()
         if not row:
             await interaction.response.send_message(f"No template found with name `{name}`.", ephemeral=True)
+            return
+
+        err = self._template_footer_error(row[0])
+        if err:
+            await interaction.response.send_message(
+                f"Template `{name}` was not sent. {err} Fix it in the Embed Builder.",
+                ephemeral=True)
             return
 
         content, embeds = self._doc_to_content_and_embeds(row[0])

@@ -650,6 +650,8 @@ function clientValidate() {
     if (!p.name) return 'Give the game a name';
     if (!p.category_id) return 'Pick a category';
     if (!p.game_type) return 'Pick a game type';
+    const footErr = EC.footerError(mbState.embed);
+    if (footErr) return footErr;
     // A reward row that picked a type but never got a value would be
     // silently dropped by buildPayload — surface it instead.
     const rawRewards = readMbRewards();

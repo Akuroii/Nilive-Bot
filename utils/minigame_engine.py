@@ -5,6 +5,7 @@ import re
 import traceback
 
 import discord
+from utils.embed_schema import flatten_embed_shape
 from utils import minigame_store as store
 from utils.formatters import snapshot_user
 from utils.reward_engine import give_reward
@@ -151,6 +152,13 @@ def _fnum(config: dict, key: str, default: float) -> float:
         return default
 
 
+def _web_url(value) -> str | None:
+    """An http(s) icon URL, or None (stored rows are not trusted)."""
+    if isinstance(value, str) and value.strip().lower().startswith(("http://", "https://")):
+        return value.strip()
+    return None
+
+
 def _parse_color(value):
     if value is None or value == "":
         return None
@@ -232,7 +240,7 @@ class MinigameEngine:
     def build_embed(self) -> discord.Embed:
         """Render the admin-designed embed (from stored JSON). Test mode
         gets a [Test] title/description prefix (D4)."""
-        d = self.snapshot.get("embed") or {}
+        d = flatten_embed_shape(self.snapshot.get("embed") or {})
         e = discord.Embed()
         title = (d.get("title") or "")
         desc = (d.get("description") or "")
@@ -253,7 +261,8 @@ class MinigameEngine:
         author = d.get("author")
         if author:
             try:
-                e.set_author(name=(author or "")[:256])
+                e.set_author(name=(author or "")[:256],
+                             icon_url=_web_url(d.get("author_icon")))
             except discord.InvalidArgument:
                 pass
         if d.get("image"):
@@ -267,7 +276,8 @@ class MinigameEngine:
             except discord.InvalidArgument:
                 pass
         if d.get("footer"):
-            e.set_footer(text=str(d["footer"])[:2048])
+            e.set_footer(text=str(d["footer"])[:2048],
+                         icon_url=_web_url(d.get("footer_icon")))
         for f in (d.get("fields") or [])[:25]:
             try:
                 e.add_field(name=(f.get("name") or "Field")[:256],

@@ -47,6 +47,24 @@ window.EmbedComposer = (function () {
         return { title: '', description: '', color: '#7c5cbf', author: '',
                  footer: '', footerIcon: '', thumbnail: '', image: '', fields: [] };
     }
+    // Mirrors utils/embed_schema.py: an icon needs footer text and an
+    // http(s) URL (or an attachment:// reference).
+    function footerError(e) {
+        const icon = String((e && e.footerIcon) || '').trim();
+        if (!icon) return null;
+        if (!String(e.footer || '').trim()) return 'Footer text is required when a footer icon is set.';
+        if (!/^(https?:\/\/[^\/?#]+|attachment:\/\/.+)/i.test(icon)) {
+            return 'Footer icon URL must start with http:// or https://.';
+        }
+        return null;
+    }
+    function footerErrorForEmbeds(embeds) {
+        for (let i = 0; i < (embeds || []).length; i++) {
+            const err = footerError(embeds[i]);
+            if (err) return `Embed ${i + 1}: ${err}`;
+        }
+        return null;
+    }
     function embedHasContent(e) {
         return !!(e.title || e.description || e.author || e.footer || e.footerIcon ||
                   e.image || e.thumbnail || (e.fields && e.fields.length));
@@ -813,9 +831,11 @@ window.EmbedComposer = (function () {
             if (e.image) html += `<img class="eb-pe-image" src="${attr(e.image)}" alt="" onerror="this.style.display='none'">`;
             if (e.thumbnail) html += `<img class="eb-pe-thumb" src="${attr(e.thumbnail)}" alt="" onerror="this.style.display='none'">`;
             if (e.footer || e.footerIcon) {
+                const footErr = footerError(e);
                 html += `<div class="eb-pe-footer">`;
-                if (e.footerIcon) html += `<img class="eb-pe-footer-icon" src="${attr(e.footerIcon)}" alt="" onerror="this.style.display='none'" style="width:16px;height:16px;border-radius:50%;vertical-align:middle;margin-right:6px;">`;
+                if (String(e.footerIcon || '').trim() && !footErr) html += `<img class="eb-pe-footer-icon" src="${attr(e.footerIcon)}" alt="" onerror="this.style.display='none'" style="width:16px;height:16px;border-radius:50%;vertical-align:middle;margin-right:6px;">`;
                 if (e.footer) html += `${esc(e.footer)}`;
+                if (footErr) html += ` <span class="text-muted">⚠ ${esc(footErr)}</span>`;
                 html += `</div>`;
             }
             html += `</div>`;
@@ -844,7 +864,8 @@ window.EmbedComposer = (function () {
         if (e.footer || e.footerIcon) {
             out.footer = {};
             if (e.footer) out.footer.text = e.footer;
-            if (e.footerIcon) out.footer.icon_url = e.footerIcon;
+            const icon = String(e.footerIcon || '').trim();
+            if (icon) out.footer.icon_url = icon;
         }
         if (e.image) out.image = { url: e.image };
         if (e.thumbnail) out.thumbnail = { url: e.thumbnail };
@@ -873,8 +894,10 @@ window.EmbedComposer = (function () {
                     : String(e.color))
                 : '#7c5cbf',
             author: (e.author && e.author.name) || e.author || '',
-            footer: (e.footer && e.footer.text) || e.footer || '',
-            footerIcon: (e.footer && e.footer.icon_url) || e.footer_icon || '',
+            footer: typeof e.footer === 'string' ? e.footer
+                : (e.footer && typeof e.footer.text === 'string' ? e.footer.text : ''),
+            footerIcon: [e.footer && e.footer.icon_url, e.footer_icon, e.footerIcon]
+                .find(v => typeof v === 'string' && v) || '',
             thumbnail: (e.thumbnail && e.thumbnail.url) || e.thumbnail || '',
             image: (e.image && e.image.url) || e.image || '',
             fields: (e.fields || []).map(f => ({
@@ -1061,6 +1084,11 @@ window.EmbedComposer = (function () {
             if (footLen > 2048) {
                 norm.footer = norm.footer.slice(0, 2048);
                 warnings.push({ code: "FOOTER_TRUNCATED", path: `embeds[${eIdx}].footer`, message: "Embed footer text truncated to 2,048 characters." });
+            }
+
+            const footErr = footerError(norm);
+            if (footErr) {
+                warnings.push({ code: "FOOTER_ICON_INVALID", path: `embeds[${eIdx}].footer`, message: footErr });
             }
 
             let fields = Array.isArray(norm.fields) ? norm.fields : [];
@@ -1670,6 +1698,7 @@ window.EmbedComposer = (function () {
         NO_PREVIEW_HINT, DATA_URL_MAX_BYTES,
         cleanEmbedForPayload, cleanEmbedsForPayload,
         embedFromApi, embedsFromApi,
+        footerError, footerErrorForEmbeds,
         fmtPreviewTime,
         parseMessageJson, exportStudioJson, exportDiscordJson,
     };
