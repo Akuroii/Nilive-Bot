@@ -8,7 +8,8 @@ from discord import app_commands
 from utils.mission_engine import (
     ensure_tables, get_definitions, get_user_progress,
     record_activity, record_activities,
-    create_definition, delete_definition,
+    create_definition, delete_definition_checked,
+    channel_kind_allowed,
     seconds_until_daily_reset, seconds_until_weekly_reset,
     format_reset_countdown,
 )
@@ -142,6 +143,34 @@ def _mission_description(m: dict, guild) -> str:
     desc = (m.get("description") or "").strip() or _auto_description(m)
     desc = desc.rstrip(".")
     return desc + "."
+
+
+def _channel_kind(channel) -> str | None:
+    """Abstract kind of a discord.py channel, matching
+    utils.mission_engine.MISSION_CHANNEL_KINDS. None means "not a channel a
+    mission can count in" (category, or something exotic)."""
+    if isinstance(channel, discord.Thread):
+        return "thread"
+    if isinstance(channel, discord.StageChannel):
+        return "stage"
+    if isinstance(channel, discord.VoiceChannel):
+        return "voice"
+    if isinstance(channel, discord.ForumChannel):
+        return "forum"
+    # Newer discord.py has Announcement/News and Media channel classes; older
+    # ones fold announcements into TextChannel. Both map to a text-like kind,
+    # so the rule below is the same either way (resolved via getattr so this
+    # file keeps importing on older library versions).
+    news = getattr(discord, "NewsChannel", None) or getattr(
+        discord, "AnnouncementChannel", None)
+    if news is not None and isinstance(channel, news):
+        return "announcement"
+    media = getattr(discord, "MediaChannel", None)
+    if media is not None and isinstance(channel, media):
+        return "media"
+    if isinstance(channel, discord.TextChannel):
+        return "text"
+    return None
 
 
 def _reward_display_sync(m: dict, cur: dict | None) -> str:
@@ -593,6 +622,34 @@ class Missions(commands.Cog):
                                             discord.StageChannel,
                                             discord.ForumChannel] = None):
         mtype = (type or "").lower().strip()
+        # F2 parity with the dashboard. Discord resolves `channel` within this
+        # guild, but the binding is still verified here: the channel must
+        # belong to THIS guild and be a kind this mission type can count in
+        # (shared rule: utils.mission_engine.MISSION_CHANNEL_KINDS). The engine
+        # has no Discord objects, so this is where the channel type is checked
+        # on the slash-command path — the dashboard checks the same table.
+        if channel is not None:
+            channel_guild = getattr(channel, "guild", None)
+            if channel_guild is None or channel_guild.id != interaction.guild.id:
+                await interaction.response.send_message(
+                    "That channel belongs to another server, so it can't be "
+                    "used for a mission here.", ephemeral=True)
+                return
+            kind = _channel_kind(channel)
+            if kind == "thread":
+                await interaction.response.send_message(
+                    "Pick the parent channel instead of a thread — a thread "
+                    "counts as part of its channel, so a mission bound to one "
+                    "would never progress.", ephemeral=True)
+                return
+            if not channel_kind_allowed(mtype, kind):
+                wanted = ("a voice or stage channel" if mtype == "voice_minutes"
+                          else "a text, announcement, forum or media channel")
+                await interaction.response.send_message(
+                    f"This mission type counts activity in {wanted}, and "
+                    f"{channel.mention} is not one. Pick a matching channel "
+                    f"or leave the channel option empty.", ephemeral=True)
+                return
         try:
             await create_definition(
                 interaction.guild.id, name=name, mtype=mtype, target=target,
@@ -655,10 +712,25 @@ class Missions(commands.Cog):
     @app_commands.checks.has_permissions(administrator=True)
     async def mission_remove(self, interaction: discord.Interaction,
                              mission_id: int):
-        found = await delete_definition(interaction.guild.id, mission_id)
-        if found:
+        # delete_definition_checked, not delete_definition: a mission that
+        # already has progress, completions or parked rewards is refused
+        # instead of being removed over the top of that history (which used to
+        # leave mission_progress rows pointing at an id that no longer
+        # existed). Disabling keeps the records and stops new progress.
+        result = await delete_definition_checked(interaction.guild.id, mission_id)
+        if result.get("ok"):
             await interaction.response.send_message(
                 f"Removed mission #{mission_id}.", ephemeral=True)
+        elif result.get("code") == "has_activity":
+            activity = result.get("activity") or {}
+            await interaction.response.send_message(
+                f"Mission #{mission_id} already has activity "
+                f"({activity.get('progress_rows', 0)} member progress record(s), "
+                f"{activity.get('completed', 0)} completion(s), "
+                f"{activity.get('pending_rewards', 0)} unclaimed reward(s)), "
+                f"so it was not deleted — disabling it keeps that history. "
+                f"Use /mission_list to check its state.",
+                ephemeral=True)
         else:
             await interaction.response.send_message(
                 f"No mission #{mission_id} found.", ephemeral=True)
