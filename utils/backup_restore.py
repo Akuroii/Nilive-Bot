@@ -12,6 +12,7 @@ import contextlib
 import json
 import logging
 import shutil
+import stat
 import uuid
 import tempfile
 from pathlib import Path
@@ -31,6 +32,51 @@ class ProtectedLiveDatabaseError(ValueError):
     Raised regardless of force/confirm_stopped: those flags must never be
     able to overwrite the live database through a restore path.
     """
+
+
+# Sidecars a SQLite destination can have. Checked by type WITHOUT following links.
+SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
+
+
+class UnsafeSidecarError(ValueError):
+    """A SQLite sidecar beside a destination is not safe to proceed past.
+
+    Raised for a symlink (dangling, to an empty file or to a non-empty one),
+    any other non-regular object, or a non-empty file that nothing proves is
+    safe to drop. Subclasses ValueError; ``force`` never bypasses it.
+    """
+
+
+def assert_destination_sidecars_safe(dest, *, refuse_nonempty: bool) -> None:
+    """Refuse a destination whose ``-wal``/``-shm``/``-journal`` is unsafe.
+
+    Uses ``lstat`` only, so nothing is opened or followed and a dangling
+    symlink counts as present. Anything that is not a plain regular file is
+    refused; an unreadable entry is refused too (fail closed). With
+    ``refuse_nonempty`` a regular sidecar holding data is refused as well,
+    because SQLite would apply a stale ``-wal``/``-journal`` (or trust a stale
+    ``-shm``) against the new main file. Empty regular files are harmless.
+    """
+    dest = str(dest)
+    for suffix in SIDECAR_SUFFIXES:
+        sidecar = dest + suffix
+        try:
+            info = os.lstat(sidecar)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as exc:
+            raise UnsafeSidecarError(
+                f"Cannot inspect SQLite sidecar next to the destination: {sidecar} "
+                f"({exc.strerror or exc}); move it aside or choose another destination"
+            ) from None
+        if not stat.S_ISREG(info.st_mode):
+            raise UnsafeSidecarError(
+                f"SQLite sidecar next to the destination is a symlink or not a regular "
+                f"file: {sidecar}; move it aside or choose another destination")
+        if refuse_nonempty and info.st_size > 0:
+            raise UnsafeSidecarError(
+                f"SQLite sidecar next to the destination: {sidecar}; "
+                "move it aside or choose another destination")
 
 
 def _normalized_absolute(path) -> str:
@@ -280,6 +326,11 @@ async def restore_sqlite_database(source: str, destination: str, *,
 async def _restore_locked(src: str, dest: str, destination: str, force: bool,
                           live_db_path) -> dict:
     _recover_interrupted_restore(dest)
+    # Sidecars are judged before any database is opened. With a main file in
+    # place they belong to the database being replaced (moved to the rollback
+    # directory below); with none, a non-empty one is an orphan nothing proves
+    # safe to drop. Symlinks and other objects are never accepted.
+    assert_destination_sidecars_safe(dest, refuse_nonempty=not os.path.lexists(dest))
 
     source_check = await verify_sqlite_database(src)
     if not source_check["ok"]:
@@ -307,6 +358,7 @@ async def _restore_locked(src: str, dest: str, destination: str, force: bool,
         assert_destination_not_live_database(destination, live_db_path=live_db_path)
         if not force and os.path.lexists(dest):
             raise FileExistsError(f"Destination exists: {dest} (pass force=True to replace it)")
+        assert_destination_sidecars_safe(dest, refuse_nonempty=not os.path.lexists(dest))
 
         os.mkdir(rollback_dir, 0o700)
         # Journal BEFORE the first rename: a kill between any two file moves is

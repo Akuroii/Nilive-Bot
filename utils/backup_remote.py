@@ -421,11 +421,13 @@ def apply_retention(cfg: RemoteConfig, *, required_key: str, now: datetime | Non
 
 # --------------------------------------------------------------------------- download
 def _refuse_stale_sidecars(out_path: str) -> None:
-    for sidecar in (out_path + "-wal", out_path + "-journal"):
-        if os.path.exists(sidecar) and os.path.getsize(sidecar) > 0:
-            raise RemoteBackupError(
-                f"SQLite sidecar next to the destination: {sidecar}; "
-                "move it aside or choose another destination")
+    """Refuse any ``-wal``/``-shm``/``-journal`` that is not an absent or empty
+    regular file (checked with ``lstat``; symlinks are never followed)."""
+    from utils.backup_restore import UnsafeSidecarError, assert_destination_sidecars_safe
+    try:
+        assert_destination_sidecars_safe(out_path, refuse_nonempty=True)
+    except UnsafeSidecarError as exc:
+        raise RemoteBackupError(str(exc)) from None
 
 
 def download_backup(cfg: RemoteConfig, key: str, out_path: str, *, force: bool = False,
@@ -435,8 +437,10 @@ def download_backup(cfg: RemoteConfig, key: str, out_path: str, *, force: bool =
     installs nothing at ``out_path``. Without ``force`` an existing destination
     is never overwritten, even one created during the download.
     ``validate(temp_path)`` runs before installing; if it raises, the existing
-    destination is left as it was. A non-empty ``-wal``/``-journal`` beside the
-    destination is refused, because SQLite would apply it to the new file.
+    destination is left as it was. A non-empty ``-wal``/``-shm``/``-journal``
+    beside the destination is refused, because SQLite would apply it to the new
+    file; so is any sidecar that is a symlink (even dangling or to an empty
+    file) or not a regular file.
 
     ``out_path`` may never be the live database or a SQLite sidecar
     (``-wal``/``-shm``/``-journal``) under any spelling/symlink, and
