@@ -1257,6 +1257,114 @@ async def run(db_path):
     check("legacy snapshots resolve session-scoped via the legacy token [25]",
           legacy_page[1] == 1 and legacy_page[0][0][1] == "")
 
+    # ── 26. reason policy: 30 characters AS SUBMITTED — every space counts
+    # (leading, internal, trailing), an over-long reason is REFUSED with the
+    # Arabic validation message, and nothing is written for a refusal.
+    # Fresh member ids keep this section independent of the sessions above.
+    print(f"{BOLD}[26] reason policy: 30 chars as submitted, spaces counted{RESET}")
+    check("MAX_REASON_LENGTH [26] is exactly 30",
+          afk_mod.MAX_REASON_LENGTH == 30)
+
+    async def afk_rows(user_id):
+        async with aiosqlite.connect(db_path) as db:
+            cur = await db.execute(
+                "SELECT COUNT(*) FROM afk_state WHERE guild_id=1 AND user_id=?",
+                (user_id,))
+            return (await cur.fetchone())[0]
+
+    # Exactly 30 characters: accepted and stored verbatim.
+    at_limit = FakeUser(700, "limit", "Limit")
+    exactly30 = "أ" * 30
+    assert len(exactly30) == 30
+    await run_afk(at_limit, general, exactly30)
+    check("a 30-character reason is accepted and stored in full [26]",
+          (await cog.get_afk_reason(1, at_limit.id)) == (True, exactly30))
+
+    # 31 characters: refused, one text message, and no row at all.
+    too_long = FakeUser(701, "toolong", "Too Long")
+    text31 = "أ" * 31
+    assert len(text31) == 31
+    before = len(general.sent)
+    await run_afk(too_long, general, text31)
+    added = general.sent[before:]
+    check("a 31-character reason is refused (no session created) [26]",
+          (await cog.get_afk_reason(1, too_long.id)) == (False, None))
+    check("a refused reason writes no afk_state row [26]",
+          await afk_rows(too_long.id) == 0)
+    check("the refusal is one text message naming 30 max / 31 sent [26]",
+          len(added) == 1 and added[0]["embed"] is None
+          and added[0]["content"] == afk_mod.AFK_REASON_TOO_LONG_TEXT.format(
+              max=30, length=31))
+    check("the refusal message carries no truncated copy of the reason [26]",
+          text31[:30] not in added[0]["content"]
+          and "الحد الأقصى 30" in added[0]["content"]
+          and "31" in added[0]["content"])
+
+    # Internal spaces count: 15 letters + 15 spaces + 1 letter = 31 -> refused,
+    # while the same shape at exactly 30 is accepted.
+    spaced_long = FakeUser(702, "spaced", "Spaced")
+    spaced_31 = ("a" * 15) + (" " * 15) + "b"
+    assert len(spaced_31) == 31
+    await run_afk(spaced_long, general, spaced_31)
+    check("internal spaces count toward the limit (31 → refused) [26]",
+          (await cog.get_afk_reason(1, spaced_long.id)) == (False, None)
+          and await afk_rows(spaced_long.id) == 0)
+
+    spaced_ok = FakeUser(703, "spacedok", "Spaced OK")
+    spaced_30 = ("a" * 14) + (" " * 15) + "b"
+    assert len(spaced_30) == 30
+    await run_afk(spaced_ok, general, spaced_30)
+    check("a 30-character reason with 15 internal spaces is accepted [26]",
+          (await cog.get_afk_reason(1, spaced_ok.id)) == (True, spaced_30))
+
+    # Leading / trailing spaces are submitted characters too: 29 letters plus
+    # one leading (or trailing) space is exactly 30 and accepted, and the
+    # stored value keeps the long-standing trimmed normalization.
+    lead_ok = FakeUser(704, "leadok", "Lead OK")
+    lead_30 = " " + ("b" * 29)
+    assert len(lead_30) == 30
+    await run_afk(lead_ok, general, lead_30)
+    check("a leading space at the 30-char boundary is accepted (29 stored) [26]",
+          (await cog.get_afk_reason(1, lead_ok.id)) == (True, "b" * 29))
+
+    trail_ok = FakeUser(705, "trailok", "Trail OK")
+    trail_30 = ("c" * 28) + "  "          # two trailing spaces
+    assert len(trail_30) == 30
+    await run_afk(trail_ok, general, trail_30)
+    check("two trailing spaces at the boundary are accepted (28 stored) [26]",
+          (await cog.get_afk_reason(1, trail_ok.id)) == (True, "c" * 28))
+
+    # ...and one extra space of either kind makes it 31 and is refused.
+    lead_31 = FakeUser(706, "lead31", "Lead 31")
+    lead31 = " " + ("b" * 30)
+    assert len(lead31) == 31
+    await run_afk(lead_31, general, lead31)
+    check("a leading space pushing the reason to 31 is refused [26]",
+          (await cog.get_afk_reason(1, lead_31.id)) == (False, None)
+          and await afk_rows(lead_31.id) == 0)
+
+    trail_31 = FakeUser(707, "trail31", "Trail 31")
+    trail31 = ("c" * 30) + " "
+    assert len(trail31) == 31
+    await run_afk(trail_31, general, trail31)
+    check("a trailing space pushing the reason to 31 is refused [26]",
+          (await cog.get_afk_reason(1, trail_31.id)) == (False, None)
+          and await afk_rows(trail_31.id) == 0)
+
+    # Padding can no longer be used to slip an over-long reason through:
+    # 30 letters plus surrounding spaces is 34 submitted characters.
+    padded = FakeUser(708, "padded", "Padded")
+    await run_afk(padded, general, "  " + exactly30 + "  ")
+    check("surrounding spaces count too (30 letters padded to 34 → refused) [26]",
+          (await cog.get_afk_reason(1, padded.id)) == (False, None)
+          and await afk_rows(padded.id) == 0)
+
+    # Whitespace-only input keeps its old meaning: AFK with no reason.
+    blank = FakeUser(709, "blank", "Blank")
+    await run_afk(blank, general, "   ")
+    check("whitespace-only reason still starts AFK with no reason [26]",
+          (await cog.get_afk_reason(1, blank.id)) == (True, None)
+          and await afk_rows(blank.id) == 1)
 
 if __name__ == "__main__":
     main()

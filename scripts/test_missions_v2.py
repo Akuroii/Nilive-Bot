@@ -1000,13 +1000,36 @@ def api_tests():
     # ID survives the picker string → API → engine int() → storage →
     # list-as-string journey with no trailing-digit corruption.
     BIG_CH = 1549206183498481714
-    r = call(A, "POST", "/api/missions/definition", {
-        "name": "API words", "type": "words", "target": 50,
-        "period": "daily", "reward_type": "coins", "reward_value": "250",
-        "channel_id": str(BIG_CH)})
-    j = r.get_json()
-    check("create with channel (as string from the picker) succeeds",
-          r.status_code == 200 and j.get("success"), f"{r.status_code} {j}")
+    # F2: the dashboard now FAILS CLOSED on a channel it cannot verify against
+    # Discord, and this harness has no bot token — so the real path is a 400.
+    # Inject the channel list for this guild instead of weakening the
+    # production check (the check itself is production code, untouched): the
+    # id below is what THIS guild's list contains, so the ownership rule is
+    # still exercised end to end (string in -> int stored -> string out).
+    from dashboard.utils import channel_validation as _cv
+    _real_fetch = _cv.fetch_guild_channels
+    _cv.fetch_guild_channels = lambda guild_id: (
+        [{"id": str(BIG_CH), "name": "general", "type": 0}], None)
+    try:
+        r = call(A, "POST", "/api/missions/definition", {
+            "name": "API words", "type": "words", "target": 50,
+            "period": "daily", "reward_type": "coins", "reward_value": "250",
+            "channel_id": str(BIG_CH)})
+        j = r.get_json()
+        check("create with channel (as string from the picker) succeeds",
+              r.status_code == 200 and j.get("success"), f"{r.status_code} {j}")
+        # …and a channel this guild's list does NOT contain is still refused,
+        # with the same injected source: the mock cannot be used to bypass
+        # ownership.
+        r = call(A, "POST", "/api/missions/definition", {
+            "name": "API foreign channel", "type": "words", "target": 5,
+            "period": "daily", "reward_type": "coins", "reward_value": "1",
+            "channel_id": "1549206183498480000"})
+        check("create with a channel outside the guild list → 400",
+              r.status_code == 400 and not r.get_json().get("success"),
+              f"{r.status_code} {r.get_json()}")
+    finally:
+        _cv.fetch_guild_channels = _real_fetch
     conn = sqlite3.connect(DB_PATH)
     rows = conn.execute(
         "SELECT channel_id, target FROM missions_definitions "

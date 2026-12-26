@@ -42,12 +42,35 @@ from dashboard.api import api_bp
 def api_trade_history():
     guild_id = get_session_guild_id()
     user_id  = request.args.get("user_id")
-    limit    = min(int(request.args.get("limit", 100)), 500)
+    # Guarded parse, same shape as dashboard/api/missions.py's completions
+    # route: ?limit=abc used to raise a bare 500, and a negative limit was
+    # passed straight to SQLite, where LIMIT -1 means "no limit at all" —
+    # i.e. a caller could ask for the guild's entire trade history.
+    try:
+        limit = int(request.args.get("limit", 100))
+    except (TypeError, ValueError):
+        limit = 100
+    limit = max(1, min(limit, 500))
+
+    # Same guarded-parse stance as ?limit, one step stricter: ?user_id=abc
+    # used to raise a bare 500 from int() inside the async body below. A
+    # non-numeric id is a malformed request, not a server fault, so it is
+    # answered as 400 with the same JSON error shape the other API routes
+    # use instead of a traceback page.
+    if user_id:
+        try:
+            user_id = int(user_id)
+        except (TypeError, ValueError):
+            return jsonify({"success": False,
+                            "error": "user_id must be a numeric Discord ID"}), 400
+    else:
+        # Absent or empty (?user_id=) keeps its old meaning: the guild's
+        # whole history rather than a single member's.
+        user_id = None
 
     async def fetch():
         from utils.trade_engine import get_trade_history
-        uid = int(user_id) if user_id else None
-        return await get_trade_history(guild_id, uid, limit=limit)
+        return await get_trade_history(guild_id, user_id, limit=limit)
 
     rows = run_async(fetch())
 

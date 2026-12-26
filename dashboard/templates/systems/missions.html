@@ -115,6 +115,72 @@
     </div>
 </div>
 
+<!-- MISSION EDITOR ───────────────────────────────────────────────────
+     Field policy (utils/mission_engine.MISSION_*_FIELDS, mirrored on every
+     row as `editable_fields`): name/description are display-only and always
+     editable; target/reward_* change what a mission counts and pays, so they
+     are only editable while the mission has NO activity; type/period/channel
+     are never editable (they would reinterpret work members already did) and
+     `enabled` stays on the Enable/Disable button. The server enforces all of
+     this — disabling an input here is a convenience, not the gate. -->
+<div id="ms-edit-modal" class="modal-overlay" style="display:none;">
+    <div class="modal" style="width:560px;">
+        <div class="modal-title">Edit Mission —
+            <span id="ms-edit-title" style="color:var(--accent)"></span></div>
+        <div class="modal-body" id="ms-edit-note"></div>
+
+        <div class="form-group">
+            <label class="form-label" for="ms-edit-name">Name</label>
+            <input class="form-input" id="ms-edit-name" maxlength="100">
+        </div>
+        <div class="form-group">
+            <label class="form-label" for="ms-edit-desc">Description</label>
+            <input class="form-input" id="ms-edit-desc" maxlength="200"
+                   placeholder="Shown to members in /missions">
+        </div>
+        <div class="form-group">
+            <label class="form-label">Type · Period · Channel</label>
+            <div class="text-muted text-sm" id="ms-edit-locked"
+                 style="padding:8px 10px;border:1px dashed var(--border);border-radius:8px;"></div>
+        </div>
+
+        <div class="form-row">
+            <div class="form-group">
+                <label class="form-label" for="ms-edit-target">Target</label>
+                <input class="form-input" id="ms-edit-target" type="number" min="1">
+            </div>
+            <div class="form-group">
+                <label class="form-label" for="ms-edit-reward-type">Reward type</label>
+                <select class="form-input" id="ms-edit-reward-type"
+                        onchange="msEditDurationField()">
+                    <option value="coins">{{ currency_icon_text(currency.coins.emoji) }} {{ currency.coins.name }}</option>
+                    <option value="diamonds">{{ currency_icon_text(currency.diamonds.emoji) }} {{ currency.diamonds.name }}</option>
+                    <option value="xp">⭐ XP</option>
+                    <option value="role">Permanent Role</option>
+                    <option value="temp_role">Temporary Role</option>
+                    <option value="item">Item</option>
+                </select>
+            </div>
+            <div class="form-group">
+                <label class="form-label" id="ms-edit-reward-value-label"
+                       for="ms-edit-reward-value">Amount</label>
+                <input class="form-input" id="ms-edit-reward-value">
+            </div>
+            <div class="form-group" id="ms-edit-duration-field" style="display:none;">
+                <label class="form-label" for="ms-edit-duration">Duration hours (temp_role only)</label>
+                <input class="form-input" id="ms-edit-duration" type="number" min="1">
+            </div>
+        </div>
+
+        <div class="modal-actions">
+            <button class="btn btn-secondary" onclick="closeMissionEditor()">Cancel</button>
+            <button class="btn btn-primary" id="ms-edit-save"
+                    onclick="saveMissionEdit()">Save changes</button>
+        </div>
+        <div id="ms-edit-status" style="margin-top:10px;font-size:12px;"></div>
+    </div>
+</div>
+
 <script>
 (function () {
 // Re-published for the markup's inline handlers (onclick/onchange) and for
@@ -136,6 +202,10 @@ __neroGlobal.loadMissions = loadMissions;
 __neroGlobal.addMission = addMission;
 __neroGlobal.toggleMission = toggleMission;
 __neroGlobal.deleteMission = deleteMission;
+__neroGlobal.openMissionEditor = openMissionEditor;
+__neroGlobal.closeMissionEditor = closeMissionEditor;
+__neroGlobal.saveMissionEdit = saveMissionEdit;
+__neroGlobal.msEditDurationField = msEditDurationField;
 __neroGlobal.loadMissionLog = loadMissionLog;
 
 const MS_TYPE_LABEL = {messages:'Messages', words:'Words', voice_minutes:'Voice min', daily_completions:'Daily missions'};
@@ -147,6 +217,11 @@ const MS_LOG_COLS = 5;
 // fetches the same list separately (select2 wraps its own <select>),
 // so this is one extra GET per page load, never per row.
 let msChannelMap = null;
+// Row snapshot from the last /api/missions/list, so the editor can open on
+// the same data the table is showing (and knows what the server said about
+// which fields are editable) instead of re-fetching per click.
+let msById = {};
+let msEditingId = null;
 
 function msEsc(str) {
     // Mission names/descriptions are admin-entered text inserted via
@@ -238,6 +313,8 @@ async function loadMissions() {
             return;
         }
         const data = await listRes.json();
+        msById = {};
+        (data.missions || []).forEach(m => { msById[m.id] = m; });
         if (!data.missions || !data.missions.length) {
             tbody.innerHTML = `<tr><td colspan="${MS_COLS}" class="empty">No missions configured yet.</td></tr>`;
             return;
@@ -254,6 +331,10 @@ async function loadMissions() {
             <td style="display:flex;gap:6px;">
                 <button class="btn btn-sm btn-secondary" onclick="toggleMission(${m.id}, ${m.enabled ? 0 : 1})">
                     ${m.enabled ? 'Disable' : 'Enable'}
+                </button>
+                <button class="btn btn-sm btn-secondary"
+                    onclick="openMissionEditor(${m.id})">
+                    Edit
                 </button>
                 <button class="btn btn-sm btn-danger"
                     data-name="${msEsc(m.name)}"
@@ -336,6 +417,163 @@ async function deleteMission(id) {
         showToast('Connection error', 'error');
     }
 }
+
+// ── Mission editor ───────────────────────────────────────────────────
+// Field policy is the server's (utils/mission_engine.MISSION_EDITABLE_FIELDS,
+// mirrored per row as `editable_fields`). This modal only reflects it: locked
+// inputs are a hint, the POST is still validated server-side and a refusal is
+// always shown, never swallowed.
+function msEditDurationField() {
+    const type = document.getElementById('ms-edit-reward-type').value;
+    document.getElementById('ms-edit-duration-field').style.display =
+        type === 'temp_role' ? 'block' : 'none';
+    const label = document.getElementById('ms-edit-reward-value-label');
+    if (type === 'role' || type === 'temp_role') label.textContent = 'Role ID';
+    else if (type === 'item') label.textContent = 'Item name';
+    else label.textContent = 'Amount';
+}
+
+function msEditStatus(message, isError) {
+    const status = document.getElementById('ms-edit-status');
+    status.style.color = isError ? 'var(--danger)' : 'var(--text2)';
+    status.textContent = message || '';
+}
+
+function openMissionEditor(id) {
+    const m = msById[id];
+    if (!m) { showToast('Mission not found — reload the page', 'error'); return; }
+    msEditingId = id;
+
+    const activity = m.activity || {};
+    const locked = !!activity.has_activity;
+    const editable = m.editable_fields || ['name', 'description'];
+    const canSensitive = editable.indexOf('target') !== -1;
+
+    document.getElementById('ms-edit-title').textContent = '#' + id + ' ' + (m.name || '');
+    document.getElementById('ms-edit-name').value = m.name || '';
+    document.getElementById('ms-edit-desc').value = m.description || '';
+    document.getElementById('ms-edit-target').value = parseInt(m.target, 10) || '';
+    document.getElementById('ms-edit-reward-type').value = m.reward_type;
+    document.getElementById('ms-edit-reward-value').value = m.reward_value == null ? '' : m.reward_value;
+    document.getElementById('ms-edit-duration').value = m.reward_duration_hours || '';
+    msEditDurationField();
+
+    // type/period/channel are immutable for every mission, in every state.
+    const lockedEl = document.getElementById('ms-edit-locked');
+    lockedEl.innerHTML =
+        `${MS_TYPE_LABEL[m.type] || msEsc(m.type)} · `
+        + `${MS_PERIOD_LABEL[m.period] || msEsc(m.period)} · `
+        + `${msChannelCell(m.channel_id)}`
+        + '<div style="margin-top:6px;">Locked after creation: what a mission '
+        + 'counts (type), when it resets (period) and where it counts (channel) '
+        + 'cannot change, because that would reinterpret work members have '
+        + 'already done.</div>';
+
+    ['ms-edit-target', 'ms-edit-reward-type', 'ms-edit-reward-value', 'ms-edit-duration']
+        .forEach(fid => { document.getElementById(fid).disabled = !canSensitive; });
+    document.getElementById('ms-edit-save').disabled = false;
+
+    document.getElementById('ms-edit-note').innerHTML = locked
+        ? '<strong>This mission already has activity</strong> — '
+          + `${activity.progress_rows || 0} member progress record(s), `
+          + `${activity.completed || 0} completion(s), `
+          + `${activity.pending_rewards || 0} unclaimed reward(s). `
+          + 'Its target and reward are locked so finished work is never '
+          + 're-priced or re-counted. Name and description stay editable. '
+          + 'To change what it counts or pays, disable this one and create a '
+          + 'new mission.'
+        : 'No member has started this mission yet, so its target and reward are '
+          + 'still editable. They lock as soon as the first activity arrives.';
+
+    msEditStatus('');
+    document.getElementById('ms-edit-modal').style.display = 'flex';
+    document.getElementById('ms-edit-name').focus();
+}
+
+function closeMissionEditor() {
+    msEditingId = null;
+    document.getElementById('ms-edit-modal').style.display = 'none';
+}
+
+async function saveMissionEdit() {
+    const m = msById[msEditingId];
+    if (!m) { closeMissionEditor(); return; }
+    const btn = document.getElementById('ms-edit-save');
+
+    const name = document.getElementById('ms-edit-name').value.trim();
+    const description = document.getElementById('ms-edit-desc').value.trim() || null;
+    if (!name) { msEditStatus('Enter a mission name', true); return; }
+
+    // Only changed fields are sent: an untouched field can never trigger a
+    // lock, and a locked mission whose name was edited stays a 200.
+    const payload = {};
+    if (name !== (m.name || '')) payload.name = name;
+    if (description !== (m.description || null)) payload.description = description;
+
+    const canSensitive = (m.editable_fields || []).indexOf('target') !== -1;
+    if (canSensitive) {
+        const target = parseInt(document.getElementById('ms-edit-target').value, 10);
+        if (!target || target < 1) { msEditStatus('Enter a valid target', true); return; }
+        const rtype = document.getElementById('ms-edit-reward-type').value;
+        const rvalue = document.getElementById('ms-edit-reward-value').value.trim();
+        if (!rvalue) { msEditStatus('Enter a reward value', true); return; }
+        const duration = rtype === 'temp_role'
+            ? (parseInt(document.getElementById('ms-edit-duration').value, 10) || null)
+            : null;
+        if (target !== parseInt(m.target, 10)) payload.target = target;
+        if (rtype !== m.reward_type) payload.reward_type = rtype;
+        if (rvalue !== String(m.reward_value == null ? '' : m.reward_value)) payload.reward_value = rvalue;
+        if ((duration || null) !== (m.reward_duration_hours || null)) {
+            payload.reward_duration_hours = duration;
+        }
+    }
+
+    if (!Object.keys(payload).length) {
+        closeMissionEditor();
+        showToast('No changes to save', 'info');
+        return;
+    }
+
+    btn.disabled = true;
+    msEditStatus('Saving…');
+    try {
+        const res = await fetch(`/api/missions/definition/${msEditingId}`, {
+            method: 'POST', headers: {'Content-Type':'application/json'},
+            body: JSON.stringify(payload),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.success) {
+            showToast('Mission updated', 'success');
+            closeMissionEditor();
+            loadMissions();
+            return;
+        }
+        // Never a false success: the modal stays open with the server's own
+        // message. A 409 means the mission gained activity while this form was
+        // open, so the table is refreshed and the inputs re-lock on next open.
+        msEditStatus(data.error || `Could not save (HTTP ${res.status})`, true);
+        btn.disabled = false;
+        if (res.status === 409) loadMissions();
+    } catch (err) {
+        msEditStatus('Connection error — nothing was saved', true);
+        btn.disabled = false;
+    }
+}
+
+// Backdrop click and Escape close the editor (same affordance as the other
+// modals) — but never while a save is in flight, so a slow response can't be
+// turned into a silent no-op.
+document.getElementById('ms-edit-modal').addEventListener('click', function (e) {
+    if (e.target && e.target.id === 'ms-edit-modal') {
+        if (!document.getElementById('ms-edit-save').disabled) closeMissionEditor();
+    }
+});
+document.addEventListener('keydown', function (e) {
+    const modal = document.getElementById('ms-edit-modal');
+    if (e.key === 'Escape' && modal && modal.style.display === 'flex') {
+        if (!document.getElementById('ms-edit-save').disabled) closeMissionEditor();
+    }
+});
 
 async function loadMissionLog() {
     const tbody = document.getElementById('ms-log-tbody');

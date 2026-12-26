@@ -3,12 +3,14 @@
 - No one may use /trade until they've been a member of the server for at
   least MIN_SERVER_MEMBERSHIP_DAYS (7) days — checked for BOTH the
   initiator and the target member.
-- No one may open more than WEEKLY_TRADE_LIMIT (4) trades within a rolling
-  WEEKLY_TRADE_WINDOW_DAYS (7) day window — also checked for both sides.
-  This is a rolling window read off trade_history.created_at (see
-  utils/trade_engine.count_recent_trades), so the limit frees up one slot
-  at a time as each old trade ages out of the window, rather than all
-  four resetting together on a fixed calendar day.
+- No one may open more than WEEKLY_TRADE_LIMIT (4) trades in one Cairo
+  calendar week (Saturday 00:00 Cairo -> next Saturday 00:00 Cairo), also
+  checked for both sides. The week is read off trade_history.created_at
+  (utils/trade_engine.count_week_trades / cairo_week_window) and open
+  sessions the member is holding are counted on top, so the limit resets
+  for everyone together and unused trades do not carry over. The week
+  boundary itself, concurrent sessions and settlement-time enforcement are
+  covered by tests/test_trade_weekly_quota.py.
 
 Both checks happen before a TradeSession is created, so a disqualified
 pair never gets an open trade to begin with.
@@ -80,7 +82,7 @@ async def reset_trade_history_db():
     # The scratch DB file (set via DATABASE_PATH above) persists across
     # separate test-process runs, not just within one run -- wipe this
     # guild's rows before every test so repeated local reruns can't leak
-    # old trade_history rows into count_recent_trades() and skew the
+    # old trade_history rows into count_week_trades() and skew the
     # weekly-limit checks.
     import aiosqlite
     await trade_engine.ensure_trade_table()
@@ -174,10 +176,10 @@ async def test_weekly_limit_blocks_the_initiator_at_four_recent_trades(monkeypat
     target = member(22, days_in_server=30)
     interaction = FakeInteraction(initiator)
 
-    async def fake_count(guild_id, user_id, days=7):
+    async def fake_count(guild_id, user_id, now=None):
         return 4 if user_id == initiator.id else 0
 
-    monkeypatch.setattr(trade, "count_recent_trades", fake_count)
+    monkeypatch.setattr(trade, "count_week_trades", fake_count)
 
     await trade.Trade.trade.callback(cog, interaction, target)
 
@@ -194,10 +196,10 @@ async def test_weekly_limit_blocks_the_target_too(monkeypatch):
     target = member(22, days_in_server=30)
     interaction = FakeInteraction(initiator)
 
-    async def fake_count(guild_id, user_id, days=7):
+    async def fake_count(guild_id, user_id, now=None):
         return 4 if user_id == target.id else 1
 
-    monkeypatch.setattr(trade, "count_recent_trades", fake_count)
+    monkeypatch.setattr(trade, "count_week_trades", fake_count)
 
     await trade.Trade.trade.callback(cog, interaction, target)
 
@@ -214,7 +216,8 @@ async def test_three_recent_trades_is_still_allowed(monkeypatch):
     target = member(22, days_in_server=30)
     interaction = FakeInteraction(initiator)
 
-    monkeypatch.setattr(trade, "count_recent_trades", AsyncMock(return_value=3))
+    monkeypatch.setattr(trade, "count_week_trades",
+                        AsyncMock(return_value=3))
 
     await trade.Trade.trade.callback(cog, interaction, target)
 

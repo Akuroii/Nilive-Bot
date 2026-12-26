@@ -87,6 +87,22 @@ def _cairo_saturday_of(dt: datetime) -> datetime.date:
     days_since_sat = (c.weekday() - 5) % 7
     return (c.date() - timedelta(days=days_since_sat))
 
+def cairo_week_bounds(now: datetime | None = None) -> tuple[datetime, datetime]:
+    """Start/end instants of the Cairo week containing ``now``.
+
+    The week runs Saturday 00:00 Cairo -> next Saturday 00:00 Cairo. Both
+    edges are built as Cairo wall-clock midnights and returned as aware
+    UTC datetimes, so a week that straddles a DST change is still exactly
+    the calendar week Cairo observes (167 h / 169 h), not a fixed 168 h.
+    """
+    utc = _ensure_utc(now) if now is not None else datetime.now(timezone.utc)
+    this_sat = _cairo_saturday_of(utc)
+    next_sat = this_sat + timedelta(days=7)
+    start = datetime(this_sat.year, this_sat.month, this_sat.day, tzinfo=CAIRO_TZ)
+    end = datetime(next_sat.year, next_sat.month, next_sat.day, tzinfo=CAIRO_TZ)
+    return start.astimezone(timezone.utc), end.astimezone(timezone.utc)
+
+
 def get_cairo_weekly_key(now: datetime | None = None) -> str:
     """Weekly period key = Saturday date ISO in Cairo."""
     utc = _ensure_utc(now) if now is not None else datetime.now(timezone.utc)
