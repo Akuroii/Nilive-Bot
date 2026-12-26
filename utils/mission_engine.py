@@ -1,3 +1,4 @@
+import json
 import aiosqlite
 from datetime import datetime, timezone, timedelta
 from database import DB_PATH
@@ -204,46 +205,64 @@ def _validate_reward_value(reward_type: str, reward_value: str) -> str:
     return reward_value
 
 
-async def create_definition(guild_id: int, *, name: str, mtype: str,
-                            target: int, reward_type: str, reward_value: str,
-                            period: str = "daily", description: str = None,
-                            reward_duration_hours=None,
-                            channel_id=None) -> int:
-    """Validates and inserts one mission definition, returning its id.
+# ─── Definition field policy (Mission Edit) ────────────────────────────
+# Metadata edits are always safe: they change how a mission is described,
+# never what it counts or pays. Everything that changes the meaning or the
+# payout is editable ONLY while the mission has no activity at all, so an
+# administrator can never re-price work members have already done.
+MISSION_METADATA_FIELDS = ("name", "description")
+MISSION_SENSITIVE_FIELDS = ("target", "reward_type", "reward_value",
+                            "reward_duration_hours")
+MISSION_EDITABLE_FIELDS = MISSION_METADATA_FIELDS + MISSION_SENSITIVE_FIELDS
+# Immutable after creation by policy (not because the table forbids it):
+# `type`/`period` would reinterpret existing progress, `channel_id` would
+# redirect where future activity counted, and `enabled` already has its own
+# toggle endpoint that this editor must not duplicate or bypass.
+MISSION_IMMUTABLE_FIELDS = ("type", "period", "channel_id", "enabled")
 
-    Raises ValueError with a member-facing message on bad input — the
-    slash command turns that into an ephemeral reply, the API into a
-    400. This is the only place mission input shape is enforced."""
+
+def _normalize_name(name) -> str:
     name = (name or "").strip()
     if not name:
         raise ValueError("name is required")
     if len(name) > MAX_NAME_LENGTH:
         raise ValueError(
             f"name must be {MAX_NAME_LENGTH} characters or fewer")
+    return name
 
+
+def _normalize_description(description):
+    description = (description or "").strip() or None
+    if description and len(description) > MAX_DESCRIPTION_LENGTH:
+        raise ValueError(
+            f"description must be {MAX_DESCRIPTION_LENGTH} characters or fewer")
+    return description
+
+
+def _normalize_type(mtype) -> str:
     mtype = (mtype or "").lower().strip()
     if mtype not in VALID_TYPES:
         raise ValueError(f"type must be one of: {', '.join(VALID_TYPES)}")
+    return mtype
 
+
+def _normalize_period(period) -> str:
     period = (period or "daily").lower().strip()
     if period not in VALID_PERIODS:
         raise ValueError(f"period must be one of: {', '.join(VALID_PERIODS)}")
+    return period
 
+
+def _normalize_reward(reward_type, reward_value, reward_duration_hours):
+    """Validate one reward triple. Shared by create and edit, so the two
+    surfaces can never disagree about what a reward may be."""
     if reward_type not in VALID_REWARD_TYPES:
         raise ValueError(
             f"reward_type must be one of: {', '.join(VALID_REWARD_TYPES)}")
-
     reward_value = str(reward_value).strip() if reward_value is not None else ""
     if not reward_value:
         raise ValueError("reward_value is required")
     reward_value = _validate_reward_value(reward_type, reward_value)
-
-    try:
-        target = int(target)
-    except (TypeError, ValueError):
-        raise ValueError("target must be a number")
-    if target <= 0:
-        raise ValueError("target must be positive")
 
     duration_hours = reward_duration_hours
     if duration_hours not in (None, ""):
@@ -255,30 +274,102 @@ async def create_definition(guild_id: int, *, name: str, mtype: str,
             raise ValueError("reward_duration_hours must be positive")
     else:
         duration_hours = None
+    return reward_type, reward_value, duration_hours
 
+
+def _normalize_target(target) -> int:
+    try:
+        target = int(target)
+    except (TypeError, ValueError):
+        raise ValueError("target must be a number")
+    if target <= 0:
+        raise ValueError("target must be positive")
+    return target
+
+
+# Which channel kinds a mission type can actually count activity in. One
+# table, used by BOTH creation surfaces (dashboard F2 validation and
+# /mission_create) so a mission can never be bound to a channel type it would
+# silently never count in. Kinds are abstract ("text", "voice", …) because the
+# dashboard sees Discord's numeric channel types while the slash command sees
+# discord.py channel classes.
+MISSION_CHANNEL_KINDS = {
+    "messages": frozenset({"text", "announcement", "forum", "media"}),
+    "words": frozenset({"text", "announcement", "forum", "media"}),
+    "voice_minutes": frozenset({"voice", "stage"}),
+}
+
+
+def channel_kind_allowed(mtype, kind) -> bool:
+    """True when ``mtype`` can count in a channel of ``kind``.
+
+    A mission type that isn't channel-bound (daily_completions) — or a type
+    the caller hasn't validated yet — is not restricted here; the type itself
+    is rejected by _normalize_type().
+    """
+    allowed = MISSION_CHANNEL_KINDS.get(str(mtype or "").strip().lower())
+    return True if allowed is None else str(kind or "") in allowed
+
+
+def expected_channel_kinds(mtype) -> frozenset:
+    """The kinds ``mtype`` can count in (empty = not channel-bound)."""
+    return MISSION_CHANNEL_KINDS.get(str(mtype or "").strip().lower(),
+                                     frozenset())
+
+
+def _normalize_channel_id(mtype, channel_id):
     # daily_completions progress isn't channel-bound (see
     # CHANNEL_BOUND_TYPES), so a channel restriction would be a silent
     # no-op — drop it rather than storing a setting that can't work.
     if mtype == "daily_completions":
-        channel_id = None
-    elif channel_id in (None, ""):
-        channel_id = None
-    else:
-        try:
-            channel_id = int(channel_id)
-        except (TypeError, ValueError):
-            raise ValueError("channel_id must be a channel ID")
+        return None
+    if channel_id in (None, ""):
+        return None
+    try:
+        return int(channel_id)
+    except (TypeError, ValueError):
+        raise ValueError("channel_id must be a channel ID")
 
-    description = (description or "").strip() or None
-    if description and len(description) > MAX_DESCRIPTION_LENGTH:
-        raise ValueError(
-            f"description must be {MAX_DESCRIPTION_LENGTH} characters or fewer")
 
-    if reward_type == "item":
-        # An item reward lands in the Inventory under this name, so it must
-        # not share it with a potion, title or role item (ValueError).
-        from utils.item_identity import ensure_name_available, KIND_PLAIN
-        await ensure_name_available(guild_id, reward_value, KIND_PLAIN)
+async def ensure_item_reward_name(guild_id: int, reward_type: str,
+                                  reward_value: str) -> None:
+    """An item reward lands in the Inventory under this name, so it must not
+    share it with a potion, title or role item (raises ValueError)."""
+    if reward_type != "item":
+        return
+    from utils.item_identity import ensure_name_available, KIND_PLAIN
+    await ensure_name_available(guild_id, reward_value, KIND_PLAIN)
+
+
+async def create_definition(guild_id: int, *, name: str, mtype: str,
+                            target: int, reward_type: str, reward_value: str,
+                            period: str = "daily", description: str = None,
+                            reward_duration_hours=None,
+                            channel_id=None) -> int:
+    """Validates and inserts one mission definition, returning its id.
+
+    Raises ValueError with a member-facing message on bad input — the
+    slash command turns that into an ephemeral reply, the API into a
+    400. The normalizers below are shared with update_definition(), so
+    creation and editing enforce exactly the same shape.
+
+    ``channel_id`` is stored as given (only its numeric shape is checked
+    here): this module has no Discord access, so CHANNEL OWNERSHIP and the
+    channel's kind must be established by every caller before it gets here —
+    dashboard/api/missions.py via dashboard/utils/channel_validation.py (F2),
+    and cogs/missions.py::mission_create against the guild's resolved channel.
+    A new caller that skips that check would let a mission point at a channel
+    it can never count in."""
+    name = _normalize_name(name)
+    mtype = _normalize_type(mtype)
+    period = _normalize_period(period)
+    reward_type, reward_value, duration_hours = _normalize_reward(
+        reward_type, reward_value, reward_duration_hours)
+    target = _normalize_target(target)
+    channel_id = _normalize_channel_id(mtype, channel_id)
+    description = _normalize_description(description)
+
+    await ensure_item_reward_name(guild_id, reward_type, reward_value)
 
     async with aiosqlite.connect(DB_PATH) as db:
         cursor = await db.execute("""
@@ -313,6 +404,238 @@ async def set_definition_enabled(guild_id: int, mission_id: int,
             (int(bool(enabled)), mission_id, guild_id))
         await db.commit()
         return cursor.rowcount > 0
+
+
+# ─── Mission activity (edit / delete eligibility) ───────────────────────
+def _pending_reward_mission_id(payload, guild_id: int):
+    """The mission a parked reward belongs to, or None.
+
+    Mission rewards are parked with an idempotency key of the shape
+    ``mission:{guild}:{user}:{mission_id}:{period_key}`` (see
+    record_activities below) — the only link a pending_rewards row keeps
+    back to its definition. An unparseable payload cannot be attributed to
+    any single mission, so it is not counted for one.
+    """
+    try:
+        data = json.loads(payload) if isinstance(payload, str) else payload
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    parts = str(data.get("idempotency_key") or "").split(":")
+    if len(parts) < 5 or parts[0] != "mission":
+        return None
+    try:
+        if int(parts[1]) != int(guild_id):
+            return None
+        return int(parts[3])
+    except (TypeError, ValueError):
+        return None
+
+
+async def _activity_on(db, guild_id: int, mission_id: int) -> dict:
+    """Activity evidence for one definition, read on an OPEN connection so a
+    caller's transaction sees (and blocks) concurrent progress writes."""
+    cursor = await db.execute(
+        "SELECT COUNT(*), COALESCE(SUM(completed), 0) FROM mission_progress "
+        "WHERE guild_id=? AND mission_id=?", (guild_id, int(mission_id)))
+    progress_rows, completed = await cursor.fetchone()
+    cursor = await db.execute(
+        "SELECT payload FROM pending_rewards WHERE guild_id=?", (guild_id,))
+    pending = 0
+    for (payload,) in await cursor.fetchall():
+        if _pending_reward_mission_id(payload, guild_id) == int(mission_id):
+            pending += 1
+    return {
+        "progress_rows": int(progress_rows or 0),
+        "completed": int(completed or 0),
+        "pending_rewards": pending,
+        # A progress row is created by the first event that touches the
+        # mission, even at 0 progress, so ANY row means the mission has been
+        # live for at least one member and is conservatively "in use".
+        "has_activity": bool(progress_rows or pending),
+    }
+
+
+async def definition_activity(guild_id: int, mission_id: int) -> dict:
+    """Activity evidence for one definition (used by tests and callers that
+    only need to explain a lock)."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        return await _activity_on(db, guild_id, mission_id)
+
+
+async def definition_activity_map(guild_id: int) -> dict:
+    """{mission_id: activity} for every definition of a guild, in two
+    queries — so the admin list can show which missions are locked without
+    one query per row."""
+    activity: dict[int, dict] = {}
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute(
+            "SELECT mission_id, COUNT(*), COALESCE(SUM(completed), 0) "
+            "FROM mission_progress WHERE guild_id=? GROUP BY mission_id",
+            (guild_id,))
+        for mission_id, rows, completed in await cursor.fetchall():
+            activity[int(mission_id)] = {
+                "progress_rows": int(rows or 0),
+                "completed": int(completed or 0),
+                "pending_rewards": 0,
+            }
+        cursor = await db.execute(
+            "SELECT payload FROM pending_rewards WHERE guild_id=?", (guild_id,))
+        for (payload,) in await cursor.fetchall():
+            mission_id = _pending_reward_mission_id(payload, guild_id)
+            if mission_id is None:
+                continue
+            entry = activity.setdefault(mission_id, {
+                "progress_rows": 0, "completed": 0, "pending_rewards": 0})
+            entry["pending_rewards"] += 1
+    for entry in activity.values():
+        entry["has_activity"] = bool(
+            entry["progress_rows"] or entry["pending_rewards"])
+    return activity
+
+
+async def update_definition(guild_id: int, mission_id: int,
+                            changes: dict) -> dict:
+    """Apply one validated edit, or explain why it is refused.
+
+    Returns ``{"ok": True, "changed": [...], "activity": {...},
+    "definition": {...}}``, or ``{"ok": False, "code": "not_found"}`` /
+    ``{"ok": False, "code": "has_activity", "activity": {...}}``.
+    Malformed or disallowed fields raise ValueError (the API maps it to 400).
+
+    The activity check and the UPDATE run inside ONE ``BEGIN IMMEDIATE``
+    transaction, so the check cannot go stale: a progress write that
+    committed first is always seen (and locks sensitive fields), and no
+    writer can slip between the check and the write.
+
+    Note on the remaining window: a progress *event* that already read the
+    definition before this transaction started applies its own in-memory
+    target when it finally writes. That is inherent to the event path
+    storing no definition version (a version column would be a schema
+    change, which is out of scope). It only affects a mission with zero
+    activity at edit time, and it cannot corrupt progress or re-pay a
+    completed mission.
+    """
+    if not isinstance(changes, dict) or not changes:
+        raise ValueError("no fields to update")
+    blocked = sorted(k for k in changes if k in MISSION_IMMUTABLE_FIELDS)
+    if blocked:
+        raise ValueError("these fields are fixed after creation and cannot "
+                         "be edited: " + ", ".join(blocked))
+    unknown = sorted(k for k in changes if k not in MISSION_EDITABLE_FIELDS)
+    if unknown:
+        raise ValueError("fields that cannot be edited: " + ", ".join(unknown))
+
+    edits = dict(changes)
+    # Metadata is normalized before the write lock: a bad name/description is
+    # a 400 that never touches the database.
+    if "name" in edits:
+        edits["name"] = _normalize_name(edits["name"])
+    if "description" in edits:
+        edits["description"] = _normalize_description(edits["description"])
+    if "target" in edits:
+        edits["target"] = _normalize_target(edits["target"])
+    sensitive = any(k in edits for k in MISSION_SENSITIVE_FIELDS)
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            cursor = await db.execute(
+                "SELECT * FROM missions_definitions WHERE id=? AND guild_id=?",
+                (int(mission_id), guild_id))
+            row = await cursor.fetchone()
+            if row is None:
+                await db.rollback()
+                return {"ok": False, "code": "not_found"}
+            current = dict(zip([c[0] for c in cursor.description], row))
+
+            activity = await _activity_on(db, guild_id, mission_id)
+            if sensitive and activity["has_activity"]:
+                await db.rollback()
+                return {"ok": False, "code": "has_activity",
+                        "activity": activity}
+
+            if any(k in edits for k in ("reward_type", "reward_value",
+                                        "reward_duration_hours")):
+                reward_type, reward_value, duration_hours = _normalize_reward(
+                    edits.get("reward_type", current["reward_type"]),
+                    edits.get("reward_value", current["reward_value"]),
+                    edits.get("reward_duration_hours",
+                              current.get("reward_duration_hours")),
+                )
+                await ensure_item_reward_name(
+                    guild_id, reward_type, reward_value)
+                edits["reward_type"] = reward_type
+                edits["reward_value"] = reward_value
+                edits["reward_duration_hours"] = duration_hours
+
+            # Column names come from the fixed allowlist above, never from
+            # the request, so the statement cannot be built out of user text.
+            assignments = ", ".join(f"{field}=?" for field in edits)
+            params = list(edits.values()) + [int(mission_id), guild_id]
+            cursor = await db.execute(
+                "UPDATE missions_definitions SET " + assignments +
+                " WHERE id=? AND guild_id=?", params)
+            if cursor.rowcount < 1:
+                await db.rollback()
+                return {"ok": False, "code": "not_found"}
+            await db.commit()
+            return {"ok": True, "changed": sorted(edits),
+                    "activity": activity,
+                    "definition": {**current, **edits}}
+        except BaseException:
+            if db.in_transaction:
+                await db.rollback()
+            raise
+
+
+async def delete_definition_checked(guild_id: int, mission_id: int) -> dict:
+    """Delete a definition only while it has no history to orphan.
+
+    Returns ``{"ok": True}``, or ``{"ok": False, "code": "not_found"}`` /
+    ``{"ok": False, "code": "has_activity", "activity": {...}}``. The check
+    and the DELETE share one ``BEGIN IMMEDIATE`` transaction, so a progress
+    write cannot land between them.
+
+    utils/mission_engine.delete_definition() stays as the raw primitive
+    (existing callers/tests); every admin surface goes through this.
+    """
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        try:
+            cursor = await db.execute(
+                "SELECT id FROM missions_definitions WHERE id=? AND guild_id=?",
+                (int(mission_id), guild_id))
+            if await cursor.fetchone() is None:
+                await db.rollback()
+                return {"ok": False, "code": "not_found"}
+            activity = await _activity_on(db, guild_id, mission_id)
+            if activity["has_activity"]:
+                await db.rollback()
+                return {"ok": False, "code": "has_activity",
+                        "activity": activity}
+            await db.execute(
+                "DELETE FROM missions_definitions WHERE id=? AND guild_id=?",
+                (int(mission_id), guild_id))
+            await db.commit()
+            return {"ok": True}
+        except BaseException:
+            if db.in_transaction:
+                await db.rollback()
+            raise
+
+
+async def get_definition(guild_id: int, mission_id: int):
+    """One definition of this guild, or None. Guild scoping is part of the
+    query, so a cross-guild id can never resolve."""
+    query = "SELECT * FROM missions_definitions WHERE id=? AND guild_id=?"
+    async with aiosqlite.connect(DB_PATH) as db:
+        cursor = await db.execute(query, (int(mission_id), guild_id))
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+        return dict(zip([c[0] for c in cursor.description], row))
 
 
 async def get_definitions(guild_id: int, enabled_only: bool = True) -> list[dict]:
@@ -393,7 +716,22 @@ async def record_activity(bot, guild_id: int, user_id: int,
 
 
 HELD_REWARD_NOTICE = ("Your mission is complete! Your reward is waiting for "
-                      "delivery because of an item conflict.")
+                      "delivery because of {cause}.")
+# The hold notice used to say "because of an item conflict" for every reward
+# type, which is only true on the item path: a held coins payout involves no
+# item, and a role the bot cannot assign is not an item clash either. The
+# cause is now chosen per type, and the fallback names no cause rather than a
+# wrong one.
+HELD_REWARD_CAUSE = {
+    "item": "an item conflict",
+    "level_claim": "an item conflict",
+    "role": "a role assignment problem",
+    "temp_role": "a role assignment problem",
+}
+HELD_REWARD_DEFAULT_CAUSE = "a payout problem"
+# `/inventory` is where an item hold is visible; a currency or role hold is
+# not on that page, so the pointer is only appended where it is true.
+HELD_REWARD_INVENTORY_TYPES = frozenset({"item", "level_claim"})
 
 
 async def _send_member_notice(bot, guild_id: int, user_id: int, text: str,
@@ -422,9 +760,14 @@ async def _send_member_notice(bot, guild_id: int, user_id: int, text: str,
 async def _notify_held_reward(bot, guild_id: int, user_id: int,
                               definition: dict, channel_id) -> bool:
     """Tell the member their completed mission's reward is being held."""
-    text = (f"**{definition.get('name')}** — {HELD_REWARD_NOTICE} It will be "
-            f"delivered automatically once that is resolved; you do not need "
-            f"to do the mission again. See `/inventory`.")
+    rtype = str(definition.get("reward_type") or "").strip().lower()
+    cause = HELD_REWARD_CAUSE.get(rtype, HELD_REWARD_DEFAULT_CAUSE)
+    hint = (" See `/inventory`."
+            if rtype in HELD_REWARD_INVENTORY_TYPES else "")
+    text = (f"**{definition.get('name')}** — "
+            + HELD_REWARD_NOTICE.format(cause=cause)
+            + " It will be delivered automatically once that is resolved; "
+              "you do not need to do the mission again." + hint)
     return await _send_member_notice(
         bot, guild_id, user_id, text, channel_id, kind="held-reward")
 
@@ -489,6 +832,10 @@ async def record_activities(bot, guild_id: int, user_id: int,
     # period. Kept beside the list rather than written into the definition dicts
     # because those are returned to (and rendered by) callers.
     period_keys: dict[int, str] = {}
+    # Reward row id per completed mission, for every non-XP reward that was
+    # parked in the same transaction as the completion. Delivered right after
+    # the commit (below), and durable if that attempt or the process fails.
+    parked: dict[int, int] = {}
 
     async with aiosqlite.connect(DB_PATH) as db:
         for d in matching:
@@ -526,6 +873,53 @@ async def record_activities(bot, guild_id: int, user_id: int,
                     new_progress, int(just_completed),
                     now.isoformat() if just_completed else None,
                 ))
+                if just_completed and d["reward_type"] != "xp":
+                    # Same crash window as the XP queue below, for every other
+                    # reward type. Once `completed=1` commits this mission can
+                    # never complete again, so a coins/diamonds/role/item grant
+                    # attempted afterwards has exactly one chance: a refusal
+                    # (item name clash, missing member, misconfigured role) or
+                    # a crash in between loses the reward permanently. Parking
+                    # the debt in the SAME transaction makes the completion and
+                    # the debt land together; utils/pending_rewards then
+                    # delivers it, retries refusals, and routes an unknown
+                    # outcome to staff review. Existing table, existing API —
+                    # no schema change, and no change to what a mission pays.
+                    from utils.pending_rewards import park
+                    try:
+                        parked[d["id"]] = await park(
+                            guild_id, user_id, d["reward_type"],
+                            {
+                                "amount": (d["reward_value"]
+                                           if d["reward_type"] in ("coins", "diamonds") else None),
+                                "role_id": (d["reward_value"]
+                                            if d["reward_type"] in ("role", "temp_role") else None),
+                                "item_name": (d["reward_value"]
+                                              if d["reward_type"] == "item" else None),
+                                "duration_hours": d.get("reward_duration_hours"),
+                                "reason": f"Mission complete: {d['name']}",
+                                "source": "mission",
+                                "idempotency_key": (
+                                    f"mission:{guild_id}:{user_id}:{d['id']}:"
+                                    f"{period_key}"),
+                            },
+                            source="mission",
+                            reason=f"Mission complete: {d['name']}",
+                            error="Queued with the mission completion",
+                            db=db,
+                            # No attempt has happened yet: the first one is the immediate
+                            # delivery right after this commits. Counting it this way keeps
+                            # `attempts` identical to the pre-existing mission path, where
+                            # the engine parked only after a refused first attempt.
+                            attempts=0,
+                        )
+                    except Exception as exc:
+                        # A DB fault here must not cost the member their progress: the
+                        # completion still commits, and the reward falls back to the single
+                        # post-commit attempt this path used before (printed, not durable).
+                        print(f"[MISSIONS] could not park the reward for mission "
+                              f"{d['id']} ({d['name']}) guild={guild_id} "
+                              f"user={user_id}: {exc}")
                 if just_completed and d["reward_type"] == "xp":
                     # Queue the award in the SAME transaction that commits the
                     # completion - this is the crash window. Once `completed=1`
@@ -582,16 +976,56 @@ async def record_activities(bot, guild_id: int, user_id: int,
             # award, and a replay of this completion must not park it twice.
             idem = (f"mission:{guild_id}:{user_id}:{d['id']}:"
                     f"{period_keys.get(d['id'])}")
-            result = await give_reward(
-                bot, guild_id, user_id, d["reward_type"],
-                amount=d["reward_value"] if d["reward_type"] in ("coins", "diamonds", "xp") else None,
-                role_id=d["reward_value"] if d["reward_type"] in ("role", "temp_role") else None,
-                item_name=d["reward_value"] if d["reward_type"] == "item" else None,
-                duration_hours=d.get("reward_duration_hours"),
-                reason=f"Mission complete: {d['name']}",
-                source="mission",
-                idempotency_key=idem,
-            )
+            if d["id"] in parked:
+                # Non-XP: the debt is already committed (step above), so this
+                # is only the immediate delivery attempt. pending_rewards owns
+                # the retry/needs_review/escalation rules and keeps the row as
+                # the single ledger entry for this completion, so a refused
+                # grant here can never be paid twice and never silently
+                # disappears.
+                from utils.pending_rewards import retry as retry_pending
+                outcome = await retry_pending(
+                    bot, guild_id=guild_id, user_id=user_id,
+                    row_id=parked[d["id"]], details=True)
+                details = outcome.get("details") or []
+                if details:
+                    result = details[0]["result"]
+                else:
+                    # The row is no longer `pending` (a concurrent sweep
+                    # claimed it, or staff already decided it), so there is
+                    # nothing to announce from here; the row is the record.
+                    result = {"success": bool(outcome.get("delivered"))}
+                if outcome.get("still_pending") and not result.get("pending"):
+                    result = {**result, "pending": True}
+                if outcome.get("delivered"):
+                    # Paid on the spot: the row existed only as insurance
+                    # against dying between the commit and this delivery, so
+                    # it is dropped again. A row that is still outstanding
+                    # (pending / needs_review) stays, which is the whole point.
+                    from utils.pending_rewards import discard_delivered
+                    await discard_delivered(
+                        parked[d["id"]], guild_id=guild_id, user_id=user_id)
+            elif d["reward_type"] == "xp":
+                result = await give_reward(
+                    bot, guild_id, user_id, "xp",
+                    amount=d["reward_value"],
+                    reason=f"Mission complete: {d['name']}",
+                    source="mission",
+                    idempotency_key=idem,
+                )
+            else:
+                # Defensive: a reward type that somehow failed to park still
+                # gets its single direct attempt rather than being skipped.
+                result = await give_reward(
+                    bot, guild_id, user_id, d["reward_type"],
+                    amount=d["reward_value"] if d["reward_type"] in ("coins", "diamonds") else None,
+                    role_id=d["reward_value"] if d["reward_type"] in ("role", "temp_role") else None,
+                    item_name=d["reward_value"] if d["reward_type"] == "item" else None,
+                    duration_hours=d.get("reward_duration_hours"),
+                    reason=f"Mission complete: {d['name']}",
+                    source="mission",
+                    idempotency_key=idem,
+                )
             if result.get("pending"):
                 # Held, not lost (utils.pending_rewards). Said once, here: a
                 # later retry goes through give_reward only, never this loop.

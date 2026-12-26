@@ -8,8 +8,9 @@ from discord import app_commands
 from database import DB_PATH
 from utils.trade_engine import (
     ensure_trade_table, execute_trade, _empty_offer, TradeError,
-    MAX_ITEM_LINES_PER_SIDE, count_recent_trades,
+    MAX_ITEM_LINES_PER_SIDE, count_week_trades,
 )
+from utils.timezone import cairo_week_bounds
 from utils.inventory import has_item, get_inventory
 from utils.economy_safe import get_balance
 from utils.currency import (
@@ -24,7 +25,11 @@ TRADE_TIMEOUT_SECONDS = 600  # 10 minutes
 # BOTH participants (initiator and target) before a trade session opens.
 MIN_SERVER_MEMBERSHIP_DAYS = 7
 WEEKLY_TRADE_LIMIT = 4
-WEEKLY_TRADE_WINDOW_DAYS = 7
+# The limit is a Cairo calendar week: Saturday 00:00 Cairo -> next
+# Saturday 00:00 Cairo (utils.trade_engine.cairo_week_window), shared by
+# the whole guild per member, with no carry-over of unused slots. It used
+# to be a rolling WEEKLY_TRADE_WINDOW_DAYS (7) day window, which is why
+# utils/trade_engine.py still keeps a rolling count_recent_trades() helper.
 
 
 def _meets_membership_age(member: discord.Member) -> bool:
@@ -43,6 +48,33 @@ def _meets_membership_age(member: discord.Member) -> bool:
 # state in memory rather than the DB (the DB only ever sees the final
 # completed trade, via trade_history).
 _active_trades: dict[tuple[int, frozenset], "TradeSession"] = {}
+
+
+def _discord_ts(when) -> str:
+    """Discord relative timestamp for an aware datetime or ISO string."""
+    if isinstance(when, str):
+        try:
+            when = datetime.fromisoformat(when)
+        except ValueError:
+            return "next week"
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return f"<t:{int(when.timestamp())}:R>"
+
+
+def _open_session_count(guild_id: int, user_id: int) -> int:
+    """Trades the member has already claimed a slot for but not settled.
+
+    A session that is open (posted, not finished) is a slot the member is
+    holding: counting it at open time stops one member from opening a
+    session with every other member and settling them all. Settled trades
+    are counted from trade_history instead, never from here, so no single
+    trade is ever counted twice.
+    """
+    return sum(
+        1 for (gid, pair), session in _active_trades.items()
+        if gid == guild_id and not session.finished and user_id in pair
+    )
 
 
 class TradeSession:
@@ -521,7 +553,13 @@ class TradeView(discord.ui.View):
                 result = await execute_trade(
                     self.session.guild_id, a_id, self.session.offers[a_id],
                     b_id, self.session.offers[b_id], reason="Player trade",
-                    idempotency_key=self.session.idempotency_key)
+                    idempotency_key=self.session.idempotency_key,
+                    # Re-checked inside execute_trade's BEGIN IMMEDIATE.
+                    # The gate at session open only reserves a slot; several
+                    # sessions opened while under the limit (or one held
+                    # across the weekly reset) must still not settle a 5th
+                    # trade into the same Cairo week.
+                    weekly_quota=WEEKLY_TRADE_LIMIT)
             except Exception as exc:
                 print(f"[TRADE] Settlement attempt failed ({type(exc).__name__}).")
                 try:
@@ -530,6 +568,34 @@ class TradeView(discord.ui.View):
                     print(f"[TRADE] Ready-state display recovery failed ({type(edit_exc).__name__}).")
                 await self._private_error(
                     interaction, "Trade could not be completed. The offers remain open; please try Ready again.")
+                return
+
+            quota_block = result.get("quota") if not result.get("success") else None
+            if quota_block:
+                # Nothing was exchanged: the quota check runs before any leg
+                # of the settlement. Keep the session open so the offers are
+                # not thrown away, and drop both Ready flags so a retry in
+                # the next week needs a fresh confirmation from both sides.
+                self.session.ready.clear()
+                blocked = quota_block.get("blocked") or []
+                who = ", ".join(
+                    f"<@{entry['user_id']}> ({entry['used']}/{quota_block['limit']})"
+                    for entry in blocked) or "One player"
+                embed = discord.Embed(
+                    title="❌ Weekly trade limit reached",
+                    description=(
+                        f"{who} used all {quota_block['limit']} trades for this "
+                        f"Cairo week.\nNothing was exchanged and this trade is "
+                        f"still open.\nThe limit resets "
+                        f"{_discord_ts(quota_block.get('window_end'))} "
+                        "(Saturday 00:00 Cairo)."),
+                    color=0xED4245)
+                try:
+                    await message.edit(embed=embed, view=self)
+                except Exception as exc:
+                    print(f"[TRADE] Quota notice update failed ({type(exc).__name__}).")
+                await self._complete_deferred_response(
+                    interaction, "Weekly trade limit reached — nothing was exchanged.")
                 return
 
             self.session.finished = True
@@ -612,6 +678,7 @@ class Trade(commands.Cog):
         await ensure_trade_table()
 
     @app_commands.command(name="trade", description="Start a trade with another member")
+    @app_commands.guild_only()
     async def trade(self, interaction: discord.Interaction, member: discord.Member):
         if member.id == interaction.user.id:
             await interaction.response.send_message("You cannot trade with yourself.", ephemeral=True)
@@ -629,37 +696,75 @@ class Trade(commands.Cog):
                 return
 
         guild_id = interaction.guild.id
+        now = datetime.now(timezone.utc)
+        _, window_end = cairo_week_bounds(now)
 
+        # Completed trades are the only part of the count that needs I/O, so
+        # they are read first; every step after this point is synchronous,
+        # which makes the check-and-reserve below one atomic step on the
+        # event loop (nothing can interleave) and stops two concurrent
+        # /trade invocations from both spending the same free slot.
+        settled: dict[int, int] = {}
         for participant in (interaction.user, member):
-            trades_this_week = await count_recent_trades(
-                guild_id, participant.id, days=WEEKLY_TRADE_WINDOW_DAYS)
-            if trades_this_week >= WEEKLY_TRADE_LIMIT:
-                await interaction.response.send_message(
-                    f"{participant.mention} has reached the weekly trade limit "
-                    f"({WEEKLY_TRADE_LIMIT} trades per {WEEKLY_TRADE_WINDOW_DAYS} days). "
-                    "The limit frees up as their oldest trade from this week ages out.",
-                    ephemeral=True)
-                return
+            settled[participant.id] = await count_week_trades(
+                guild_id, participant.id, now=now)
 
         key = (guild_id, frozenset({interaction.user.id, member.id}))
+        denial = None
         if key in _active_trades:
-            await interaction.response.send_message(
-                "There is already an open trade between you two. Finish or let it time out first.",
-                ephemeral=True)
+            denial = ("There is already an open trade between you two. "
+                      "Finish or let it time out first.")
+        else:
+            for participant in (interaction.user, member):
+                # Completed trades this Cairo week plus the sessions they are
+                # holding open right now. The two sets never overlap (an open
+                # session has no trade_history row yet), so each trade is
+                # counted exactly once.
+                held = _open_session_count(guild_id, participant.id)
+                if settled[participant.id] + held >= WEEKLY_TRADE_LIMIT:
+                    detail = (f"{settled[participant.id]}/{WEEKLY_TRADE_LIMIT} "
+                              "completed this week")
+                    if held:
+                        detail += f" and {held} open"
+                    denial = (f"{participant.mention} has reached the weekly "
+                              f"trade limit ({detail}). The limit resets "
+                              f"{_discord_ts(window_end)} (Saturday 00:00 Cairo) "
+                              "— unused trades do not carry over.")
+                    break
+
+        if denial is not None:
+            await interaction.response.send_message(denial, ephemeral=True)
             return
 
         session = TradeSession(guild_id, interaction.user, member)
         _active_trades[key] = session
-        cur = await get_currency_config(guild_id)
-        view = TradeView(session, cur)
-        embed = await session.build_embed(cur)
+        try:
+            cur = await get_currency_config(guild_id)
+            view = TradeView(session, cur)
+            embed = await session.build_embed(cur)
 
-        await interaction.response.send_message(
-            content=f"{interaction.user.mention} 🤝 {member.mention}",
-            embed=embed, view=view)
-        session.message = await interaction.original_response()
+            await interaction.response.send_message(
+                content=f"{interaction.user.mention} 🤝 {member.mention}",
+                embed=embed, view=view)
+            session.message = await interaction.original_response()
+        except Exception as exc:
+            # Nothing was posted, so no Ready/Cancel click and no timeout
+            # can ever release this session: leaving it in _active_trades
+            # would block the pair from trading with each other for the
+            # rest of the process lifetime (and hold their quota slot).
+            print(f"[TRADE] Trade session could not be opened ({type(exc).__name__}).")
+            session.finished = True
+            _active_trades.pop(key, None)
+            if not interaction.response.is_done():
+                try:
+                    await interaction.response.send_message(
+                        "Could not open the trade. Please try again.", ephemeral=True)
+                except Exception as send_exc:
+                    print(f"[TRADE] Fallback notice failed ({type(send_exc).__name__}).")
+            return
 
     @app_commands.command(name="trade_history", description="View your recent trades")
+    @app_commands.guild_only()
     async def trade_history(self, interaction: discord.Interaction, member: discord.Member = None):
         from utils.trade_engine import get_trade_history
         target = member or interaction.user

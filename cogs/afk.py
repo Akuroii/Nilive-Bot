@@ -122,6 +122,13 @@ AFK_DISABLED_TEXT = "الـ AFK معطّل حاليًا في هذا السيرف
 # Final-corrections replacement for the PR #50 non-owner wording:
 AFK_NOT_OWNER_TEXT = "هش هش ناس فضولية <:catto_evil:1438541407743901738>"
 AFK_ZERO_MENTIONS_TEXT = "لا يوجد منشن محفوظ في جلسة الـ AFK هذه حتى الآن."
+# Over-long reason: explicit rejection (2026-12 policy). The message names
+# the maximum and the submitted length so the member can trim the reason
+# without guessing instead of having it silently cut.
+AFK_REASON_TOO_LONG_TEXT = (
+    "سبب الـ AFK طويل جدًا: الحد الأقصى {max} حرفًا كما أُرسل "
+    "(كل مسافة تُحتسب: الأولى والداخلية والأخيرة)، وقد أرسلت {length}.\n"
+    "اختصره ثم أعد المحاولة: `!afk <السبب>`")
 
 # Persistent "show saved messages" button on the AFK cancellation card. The
 # approved label is a custom emoji plus this exact Arabic label — in
@@ -141,9 +148,12 @@ MENTIONS_PANEL_TIMEOUT = 300
 # for display so 10 entries can never overflow the embed description limit.
 MAX_PANEL_CONTENT_LENGTH = 200
 
-# Reasons longer than this are defensively truncated so the embed can never
-# overflow Discord's field/description limits.
-MAX_REASON_LENGTH = 1000
+# Approved reason policy (2026-12): at most 30 characters AS SUBMITTED, and
+# every space counts — leading, internal and trailing. A longer reason is
+# REFUSED with a clear message (AFK_REASON_TOO_LONG_TEXT above), never
+# silently trimmed — a truncated reason would be stored and later shown as
+# if the member had written the short version themselves.
+MAX_REASON_LENGTH = 30
 # Bounded in-memory guard against re-processing the same message within a
 # single process run (belt and braces on top of the SQL dedup key).
 SEEN_MESSAGES_CAP = 4096
@@ -521,7 +531,22 @@ class AFK(commands.Cog):
             await ctx.send(AFK_DISABLED_TEXT)
             return
 
-        reason = (reason or "").strip()[:MAX_REASON_LENGTH] or None
+        # Reason policy: <= MAX_REASON_LENGTH characters AS SUBMITTED, so
+        # every space counts — leading, internal and trailing. The length is
+        # therefore measured on the raw argument, BEFORE any normalization:
+        # padding a reason with spaces can never buy extra characters. An
+        # over-long reason is refused outright (nothing is stored) instead
+        # of being truncated.
+        #
+        # Storage keeps the long-standing normalization (strip) and the
+        # empty / whitespace-only meaning: no reason at all. That runs after
+        # the length check, so it never influences what is accepted.
+        submitted = reason or ""
+        if len(submitted) > MAX_REASON_LENGTH:
+            await ctx.send(AFK_REASON_TOO_LONG_TEXT.format(
+                max=MAX_REASON_LENGTH, length=len(submitted)))
+            return
+        reason = submitted.strip() or None
         await self.set_afk(ctx.guild.id, ctx.author.id, reason)
         # The activation card carries NO mentions button: snapshots are
         # collected silently. The button belongs to the future cancellation
