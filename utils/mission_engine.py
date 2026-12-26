@@ -1,4 +1,5 @@
 import json
+import re
 import aiosqlite
 from datetime import datetime, timezone, timedelta
 from database import DB_PATH
@@ -278,9 +279,22 @@ def _normalize_reward(reward_type, reward_value, reward_duration_hours):
 
 
 def _normalize_target(target) -> int:
-    try:
+    """A mission target must be a genuine whole number. Booleans (True would
+    silently become 1) and fractional values (2.9 would silently become 2)
+    are refused rather than coerced. Accepted: ints, integral floats such as
+    50.0, and strings of plain ASCII digits with an optional sign."""
+    if isinstance(target, bool):
+        raise ValueError("target must be a whole number")
+    if isinstance(target, float):
+        if not target.is_integer():          # also False for nan / inf
+            raise ValueError("target must be a whole number")
         target = int(target)
-    except (TypeError, ValueError):
+    elif isinstance(target, str):
+        text = target.strip()
+        if not re.fullmatch(r"[+-]?[0-9]+", text):
+            raise ValueError("target must be a number")
+        target = int(text)
+    elif not isinstance(target, int):
         raise ValueError("target must be a number")
     if target <= 0:
         raise ValueError("target must be positive")
@@ -509,13 +523,13 @@ async def update_definition(guild_id: int, mission_id: int,
     committed first is always seen (and locks sensitive fields), and no
     writer can slip between the check and the write.
 
-    Note on the remaining window: a progress *event* that already read the
-    definition before this transaction started applies its own in-memory
-    target when it finally writes. That is inherent to the event path
-    storing no definition version (a version column would be a schema
-    change, which is out of scope). It only affects a mission with zero
-    activity at edit time, and it cannot corrupt progress or re-pay a
-    completed mission.
+    Interaction with in-flight progress events: record_activities() reads the
+    definitions list before it takes its write lock, so it re-reads the
+    mission's row INSIDE its own BEGIN IMMEDIATE and uses that fresh target
+    and reward (and skips a mission that was deleted or disabled meanwhile).
+    This transaction and that one are serialized by SQLite's write lock, so
+    an event always sees either the definition from before this edit or the
+    one after it, never a stale copy. No version column is needed.
     """
     if not isinstance(changes, dict) or not changes:
         raise ValueError("no fields to update")
@@ -842,6 +856,26 @@ async def record_activities(bot, guild_id: int, user_id: int,
             period_key = get_period_key(d["period"], now)
             await db.execute("BEGIN IMMEDIATE")
             try:
+                # `matching` was read BEFORE this write lock, so an admin edit,
+                # disable or delete (update_definition / set_definition_enabled /
+                # delete_definition_checked, all write-locked too) may have
+                # committed in between. Re-read the definition now that the lock
+                # is held: nothing can change it until this transaction ends, so
+                # the target and reward used below are exactly the ones in force
+                # at commit. A mission that no longer exists (or was disabled)
+                # records no progress and pays nothing - no orphan progress row,
+                # no reward for a deleted mission. No schema change needed.
+                cursor = await db.execute(
+                    "SELECT name, target, reward_type, reward_value, "
+                    "reward_duration_hours, enabled FROM missions_definitions "
+                    "WHERE id=? AND guild_id=?", (d["id"], guild_id))
+                fresh = await cursor.fetchone()
+                if fresh is None or not fresh[5]:
+                    await db.execute("ROLLBACK")
+                    continue
+                d = {**d, "name": fresh[0], "target": fresh[1],
+                     "reward_type": fresh[2], "reward_value": fresh[3],
+                     "reward_duration_hours": fresh[4]}
                 cursor = await db.execute("""
                     SELECT progress, completed FROM mission_progress
                     WHERE guild_id=? AND user_id=? AND mission_id=? AND period_key=?
