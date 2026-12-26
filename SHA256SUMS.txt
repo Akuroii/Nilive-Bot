@@ -1,0 +1,3 @@
+5c88a46051d29e0fbc2d551acf98a0389ee3cf529ae5b5c7d41ae0925322d27f  pr191-sidecar-fix.bundle
+0cfb74e014e5f7aa93add81597031f446a28efd3990e334fb8a6dffd8a5562ab  pr191-f54da47-plus-sidecar-fix.patch
+cd3038c44a445cb831be3b5d53e4369c90e1add6908c5b9c17a3d8b3d5fabfb0  sidecar-fix-only.patch
