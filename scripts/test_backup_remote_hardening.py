@@ -822,7 +822,129 @@ class RestoreJournalTrustTests(unittest.IsolatedAsyncioTestCase):
                     await self._restore(dest)
                 self.assertEqual(seen, ["saved" if phase == "prepared" else "current"])
                 self.assertEqual(_probe_value(dest), "new")
-                self.assertEqual(list(root.iterdir()), [dest])
+                # A database was in the way or "committed": nothing is deleted.
+                self.assertEqual(sorted(root.iterdir()), sorted([dest, rollback]))
+
+
+class RestoreRecoveryNeverDestroysTests(unittest.IsolatedAsyncioTestCase):
+    """A tampered ``phase`` passes every journal check, so recovery itself must
+    never delete or overwrite a database file."""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(dir=_TMP.name))
+        self.source = self.dir / "source.db"
+        _make_db(self.source, "new")
+        self.root = self.dir / "staging"
+        self.root.mkdir()
+        self.dest = self.root / "out.db"
+        self.rollback = self.root / f".out.db.restore-{uuid.uuid4().hex}"
+        self.rollback.mkdir()
+        self.journal = Path(f"{self.dest}.restore-journal.json")
+
+    def _journal(self, phase):
+        self.journal.write_text(json.dumps(
+            {"destination": str(self.dest), "rollback_dir": str(self.rollback),
+             "phase": phase}))
+
+    def _recover(self):
+        br_restore._recover_interrupted_restore(str(self.dest))
+
+    def _all_contents(self):
+        return sorted(p.read_bytes() for p in self.root.rglob("*") if p.is_file()
+                      and p != self.journal)
+
+    def test_tampered_phase_cannot_destroy_either_copy(self):
+        for phase in ("committed", "prepared"):
+            with self.subTest(phase):
+                self.rollback.mkdir(exist_ok=True)
+                for old in self.rollback.iterdir():
+                    old.unlink()
+                self.dest.write_bytes(b"CURRENT")
+                (self.rollback / "main").write_bytes(b"PREVIOUS")
+                self._journal(phase)
+                self._recover()
+                self.assertEqual(self._all_contents(), [b"CURRENT", b"PREVIOUS"])
+                self.assertFalse(self.journal.exists())
+
+    def test_new_sidecars_are_not_left_beside_the_recovered_database(self):
+        self.dest.write_bytes(b"NEW")
+        Path(f"{self.dest}-wal").write_bytes(b"NEW-WAL")
+        (self.rollback / "main").write_bytes(b"OLD")
+        self._journal("prepared")
+        self._recover()
+        self.assertEqual(self.dest.read_bytes(), b"OLD")
+        self.assertFalse(Path(f"{self.dest}-wal").exists())
+        self.assertEqual(self._all_contents(), [b"NEW", b"NEW-WAL", b"OLD"])
+
+    def test_recovery_killed_midway_can_be_run_again(self):
+        saved = {"": b"OLD", "-wal": b"OLD-WAL", "-journal": b"OLD-J"}
+        real = os.rename
+        for stop_at in range(1, 5):
+            with self.subTest(stop_at=stop_at):
+                self.rollback.mkdir(exist_ok=True)
+                for path in [*self.rollback.iterdir(),
+                             *(p for p in self.root.iterdir() if p.is_file())]:
+                    path.unlink()
+                self.dest.write_bytes(b"NEW")
+                for suffix, data in saved.items():
+                    (self.rollback / f"main{suffix}").write_bytes(data)
+                self._journal("prepared")
+                calls = []
+
+                def dying(a, b):
+                    calls.append(a)
+                    if len(calls) == stop_at:
+                        raise KeyboardInterrupt
+                    real(a, b)
+
+                with patch.object(os, "rename", dying), self.assertRaises(KeyboardInterrupt):
+                    self._recover()
+                self._recover()
+                for suffix, data in saved.items():
+                    self.assertEqual(Path(f"{self.dest}{suffix}").read_bytes(), data)
+                self.assertIn(b"NEW", self._all_contents())
+
+
+class RestoreConcurrencyTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(dir=_TMP.name))
+        self.source = self.dir / "source.db"
+        _make_db(self.source, "new")
+        self.dest = _make_db(self.dir / "staging" / "out.db", "current")
+
+    def _restore(self):
+        return restore_sqlite_database(
+            str(self.source), str(self.dest), force=True, confirm_stopped=True,
+            live_db_path=str(self.dir / "live.db"))
+
+    async def test_second_restore_is_refused_while_first_is_running(self):
+        results = await asyncio.gather(
+            self._restore(), self._restore(), return_exceptions=True)
+        errors = [r for r in results if isinstance(r, BaseException)]
+        self.assertEqual(len(errors), 1, results)
+        self.assertIn("Another restore", str(errors[0]))
+        self.assertEqual(_probe_value(self.dest), "new")
+        self.assertEqual(list(self.dest.parent.iterdir()), [self.dest])
+
+    async def test_lock_held_by_another_process_blocks_recovery_too(self):
+        code = ("import fcntl,os,sys;fd=os.open(sys.argv[1],os.O_RDONLY);"
+                "fcntl.flock(fd,fcntl.LOCK_EX);print('ok',flush=True);sys.stdin.read()")
+        holder = subprocess.Popen(
+            [sys.executable, "-c", code, str(self.dest.parent)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        try:
+            self.assertEqual(holder.stdout.readline().strip(), b"ok")
+            journal = Path(f"{self.dest}.restore-journal.json")
+            journal.write_text("in progress elsewhere")
+            with self.assertRaisesRegex(RuntimeError, "Another restore"):
+                await self._restore()
+            self.assertEqual(journal.read_text(), "in progress elsewhere")
+            self.assertEqual(_probe_value(self.dest), "current")
+            journal.unlink()
+        finally:
+            holder.communicate(timeout=10)
+        await self._restore()  # released when the holder exits
+        self.assertEqual(_probe_value(self.dest), "new")
 
 
 class MinFreeMbParsingTests(unittest.TestCase):

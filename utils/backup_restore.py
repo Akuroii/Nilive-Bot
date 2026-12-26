@@ -8,7 +8,10 @@ from __future__ import annotations
 
 import os
 import re
+import contextlib
+import fcntl
 import json
+import logging
 import shutil
 import uuid
 import tempfile
@@ -178,31 +181,64 @@ def _load_trusted_journal(dest: str, journal: str) -> dict:
     return state
 
 
+@contextlib.contextmanager
+def _restore_lock(directory: str):
+    """One restore per destination folder. An flock on the folder itself adds no
+    file to plant or delete, and the kernel drops it if the process dies."""
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError(f"Another restore is running in {directory}") from None
+        yield
+    finally:
+        os.close(fd)
+
+
 def _recover_interrupted_restore(dest: str) -> None:
     """Roll back a process-killed restore before starting another one.
 
-    Old main/WAL/SHM/journal files are retained under a private rollback directory.
-    Recovery only runs when this destination has a matching journal; it never
-    guesses at another database's sidecars.
+    The journal is untrusted even when well formed (``phase`` can be edited), so
+    recovery only renames: it never deletes or overwrites a database file. A file
+    in the way is set aside in the rollback directory, and that directory is kept
+    whenever it still holds anything.
     """
-    root = os.path.dirname(dest)
     journal = dest + ".restore-journal.json"
     if not os.path.lexists(journal):
         return
     state = _load_trusted_journal(dest, journal)
     rollback_dir = state["rollback_dir"]
-    if state.get("phase") != "committed" and os.path.isdir(rollback_dir):
-        for suffix in ("-wal", "-shm", "-journal", ""):
-            saved = os.path.join(rollback_dir, "main" + suffix)
-            if os.path.exists(saved):
-                os.rename(saved, dest + suffix)
-        _fsync_directory(root)
-    try:
-        os.remove(journal)
-    except FileNotFoundError:
-        pass
+
+    def set_aside(suffix: str) -> None:
+        if os.path.lexists(dest + suffix):
+            os.rename(dest + suffix, os.path.join(
+                rollback_dir, f"displaced-{uuid.uuid4().hex}{suffix}"))
+
+    if state["phase"] == "prepared" and os.path.isdir(rollback_dir):
+        def saved(suffix: str) -> str:
+            return os.path.join(rollback_dir, "main" + suffix)
+
+        # Old main still saved: whatever sits at dest belongs to a newer file
+        # and must not be paired with the old one. Main goes back first, so a
+        # rerun after a second kill never sets aside restored sidecars.
+        if os.path.exists(saved("")):
+            for suffix in ("-wal", "-shm", "-journal", ""):
+                set_aside(suffix)
+            os.rename(saved(""), dest)
+        for suffix in ("-wal", "-shm", "-journal"):
+            if os.path.exists(saved(suffix)):
+                set_aside(suffix)
+                os.rename(saved(suffix), dest + suffix)
+        _fsync_directory(os.path.dirname(dest))
+    os.remove(journal)
     if os.path.isdir(rollback_dir):
-        shutil.rmtree(rollback_dir)
+        try:
+            os.rmdir(rollback_dir)  # succeeds only when empty
+        except OSError:
+            logging.getLogger(__name__).warning(
+                "Restore recovery kept earlier database files in %s; "
+                "remove it by hand once checked", rollback_dir)
 
 
 async def restore_sqlite_database(source: str, destination: str, *,
@@ -235,13 +271,19 @@ async def restore_sqlite_database(source: str, destination: str, *,
         raise RuntimeError("Stop the bot and dashboard before restoring; then pass confirm_stopped=True")
     if os.path.exists(dest) and not force:
         raise FileExistsError(f"Destination exists: {dest} (pass force=True to replace it)")
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    with _restore_lock(os.path.dirname(dest)):
+        return await _restore_locked(src, dest, destination, force, live_db_path)
+
+
+async def _restore_locked(src: str, dest: str, destination: str, force: bool,
+                          live_db_path) -> dict:
     _recover_interrupted_restore(dest)
 
     source_check = await verify_sqlite_database(src)
     if not source_check["ok"]:
         raise RuntimeError(f"Source backup failed integrity_check: {source_check['results']}")
 
-    os.makedirs(os.path.dirname(dest), exist_ok=True)
     fd, temp_path = tempfile.mkstemp(prefix=".nilive-restore-", suffix=".db",
                                      dir=os.path.dirname(dest))
     os.close(fd)
