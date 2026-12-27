@@ -64,6 +64,8 @@ class ContrastTests(unittest.TestCase):
         ("--on-accent", "--accent"),        # white on primary buttons
         ("--accent-text", "--bg2"),         # violet links/code on dark, text on light
         ("--text3", "--bg2"),               # muted text
+        ("--text3", "--bg3"),               # muted text on cards (regression: was 4.43:1)
+        ("--text3", "--bg4"),               # muted text on raised surfaces
         ("--text2", "--bg2"),               # secondary text
         ("--success-text", "--bg2"),
         ("--warning-text", "--bg2"),

@@ -54,7 +54,9 @@
     --border:    #25314a;
     --text:      #f4f6ff;
     --text2:     #aeb9ce;
-    --text3:     #74819a;
+    /* #7f8ca6 (was #74819a, 4.43:1 on --bg3) keeps muted text ≥4.5:1 on
+       every dark surface incl. cards (--bg3 5.14:1, --bg4 4.68:1). */
+    --text3:     #7f8ca6;
 
     --accent:        #7f4ee6;
     --accent-hover:  #6a36c9;
