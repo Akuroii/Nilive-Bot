@@ -607,6 +607,24 @@ class MvpPhase(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(itx.response.send_message.await_args.kwargs['ephemeral'])
             self.assertEqual(await self.q('SELECT * FROM mvp_config'), [])
 
+    async def test_setup_partial_update_preserves_omitted_configuration(self):
+        g = self.make_guild(G1, [1], role_id=777)
+        channel = SimpleNamespace(id=888, mention='<#888>')
+        await self.configure(G1, ranks=2, hours=12, role=777)
+        await self.x('UPDATE mvp_config SET announce_channel_id=888, chat_word_weight=3, voice_minute_weight=4 WHERE guild_id=?', (G1,))
+        itx = SimpleNamespace(guild=g, response=AsyncMock())
+
+        # Set each option independently and assert every omitted value stays.
+        for args, expected in (
+            ({'chat_weight': 7.5}, (777, 888, 12, 7.5, 4.0)),
+            ({'mvp_role': g.role}, (777, 888, 12, 7.5, 4.0)),
+            ({'announce_channel': channel}, (777, 888, 12, 7.5, 4.0)),
+            ({'cycle_hours': 9}, (777, 888, 9, 7.5, 4.0)),
+            ({'voice_weight': 6.0}, (777, 888, 9, 7.5, 6.0)),
+        ):
+            await cogs.mvp.MVP.mvp_setup.callback(SimpleNamespace(), itx, **args)
+            self.assertEqual(await self.q('SELECT mvp_role_id, announce_channel_id, cycle_hours, chat_word_weight, voice_minute_weight FROM mvp_config WHERE guild_id=?', (G1,)), [expected])
+
     async def test_unavailable_guild_is_not_a_winnerless_cycle(self):
         await self.configure(G1, ranks=1)
         g = self.make_guild(G1, [1, 2], role_id=777)
