@@ -35,6 +35,23 @@
    Command Manager, price is moot. Confirm no charge path exists there.
 8. **Bounds/validation** — integer only? Minimum 0? Maximum cap? Validation
    copy for invalid input (non-numeric, negative, overflow)?
+9. **Paid Curiosity thumbnail** — exact thumbnail image URL for the purchase
+   embed (none exists in the repo today).
+10. **Purchase-button emoji** — custom emoji name **and ID** for the purchase
+    button (the approved privacy-response emoji `catto_evil` is a different
+    element and must not be assumed to be this one).
+11. **Unlock scope** — what paying unlocks (one return-card view? the whole
+    session's saved mentions?), expiry, and whether repeat access re-charges.
+
+> Final-completion re-search (2026-12-27, HEAD eb956f7): `git log --all -S
+> curiosity/Curiosity/afk_price/"paid curiosity"` returns **zero commits in
+> all history**; repo-wide grep for "curiosity" returns only this file;
+> GitHub issue/PR search returns nothing (sole open issue #157 is about
+> Action Menus). Items 9–11 are therefore as unrecoverable as 1–8: no
+> thumbnail URL, button emoji, unlock scope, or purchase wording exists
+> anywhere to implement from. Decisions 1–11 above are the complete,
+> minimal owner input needed; nothing was invented and no inert price
+> field was added.
 
 ## Integration points when decided (implementation-ready)
 
