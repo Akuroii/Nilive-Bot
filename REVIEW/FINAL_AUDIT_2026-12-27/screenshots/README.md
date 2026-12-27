@@ -29,3 +29,7 @@ Method (honest limits):
   7-day inactivity note); a deleted ID shows the explicit inline error.
   jQuery/select2 pinned CDN builds were served from identical local npm
   copies because the sandbox cannot reach CDNs. Not live Discord.
+- `classic-filled.png`, `classic-sent.png` — **real page, mocked Discord**:
+  full Classic workflow drive (all embed fields → preview, mention
+  insertion, JSON Bridge export→re-import→apply, template save/load,
+  send) at HEAD 85a659a, 9/9 verdicts PASS.

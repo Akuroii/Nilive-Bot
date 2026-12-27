@@ -42,3 +42,19 @@ layout direction is ⛔ until the owner approves an EB spec.
 - 🔒 Forum/media **posting** (creating threads in forum parents) is a
   future capability, explicitly out of scope: forum/media parents are
   excluded from send destinations and reported, never converted.
+
+## Final verification addendum (pre-review pass, HEAD 85a659a)
+
+Fresh end-to-end Chromium drive of the existing Classic workflow (real
+page + real select2/jQuery, mocked Discord HTTP): content + all embed
+fields (title/author/footer/footer-icon/thumbnail/image/description/
+color) → live preview reflects them; toolbar mention inserts `<#100>`
+at cursor; JSON Bridge studio export → re-import → Apply restores the
+editor (footer icon_url, color int and mention all preserved); template
+save → list → load restores the embed; send to a text channel succeeds
+with the confirm gate. 9/9 verdicts PASS (screenshots:
+`classic-filled.png`, `classic-sent.png`). Focused suites re-run fresh
+at this HEAD: threads, footer-paths, design-tokens, action-select,
+cloud-uploads, booster-entitlement, boost-delivery, boost-tamper,
+mvp-phase3 — all PASS; `lint:js` + `test:dom` PASS; `npm test` 38/40
+harnesses (2 failures verified identical at base c8afe31).

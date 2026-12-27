@@ -46,3 +46,13 @@ warning-text 5.54 · on-danger 5.44.
   Fonts unreachable); real Geist/Instrument Serif rendering is pinned by
   `test_dashboard_design_tokens.py`, not visually verified here.
 - No other design defects found; no further design changes made.
+
+## Final verification addendum (pre-review pass, HEAD 85a659a)
+
+Design-token suite re-run fresh at this HEAD: PASS (token completeness
+both themes, violet pin, AA pairs incl. --bg3/--bg4 muted text, font
+families + load order). PR-vs-base diff re-checked: no schema/migration
+changes; embed-composer.css diff remains editor-chrome only (preview
+palette untouched); only intended non-dashboard files are
+`cogs/boost.py`, `cogs/mvp.py`, `utils/boost_roles.py` (Booster #187
+port + MVP partial-update).
