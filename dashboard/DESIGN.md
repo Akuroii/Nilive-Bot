@@ -23,9 +23,11 @@ baseline before any styling change.
   - Geist Mono — numbers, technical values, code.
   - No other font families.
 - **Architecture:**
-  - `dashboard/static/css/tokens.css` — single source for colour/font/spacing
+  - `dashboard/static/css/tokens.css` — single source for colour/font/radius
     tokens (dark + light), loaded before `main.css` everywhere `main.css`
-    loads.
+    loads. (Final audit 2026-12-27: no spacing scale was ever defined or
+    approved — an earlier draft of this line claimed one; corrected here
+    rather than inventing tokens.)
   - `dashboard/templates/macros/ui.html` — shared UI macros for patterns that
     actually repeat (stat cards, empty states, badges, card titles).
   - Legacy variable names (`--bg`, `--text2`, `--accent`, …) remain as the
