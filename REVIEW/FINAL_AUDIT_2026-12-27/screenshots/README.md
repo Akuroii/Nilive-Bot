@@ -18,3 +18,14 @@ Method (honest limits):
   mirror; Discord renders them as emoji. The long-content line overflows the
   mirror's fixed width (Discord wraps) — truncation itself is builder-side
   and test-covered. Use `afk-embeds.json` as the authoritative payloads.
+- `threads-picker-v2.png`, `threads-resolve-offer.png`, `threads-resolve-error.png`,
+  `threads-sent-v2.png` — **real page, mocked Discord HTTP** (local Flask +
+  headless Chromium, desktop): corrected thread contracts run verified
+  (bare `GET /guilds/{id}/threads/active`, membership via
+  `/thread-members/@me`, wrong `/members/@me` never called); send picker
+  excludes voice/stage/forum while the mention picker still lists them;
+  typing an off-list snowflake offers “Use this ID”, resolves server-side,
+  and the archived thread is reopened then posted to (status shows the
+  7-day inactivity note); a deleted ID shows the explicit inline error.
+  jQuery/select2 pinned CDN builds were served from identical local npm
+  copies because the sandbox cannot reach CDNs. Not live Discord.
