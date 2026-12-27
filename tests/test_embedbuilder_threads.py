@@ -1,15 +1,22 @@
 """Thread destinations for the Embed Builder (channel picker + send path).
 
-Covers:
-- /api/guild/channels?threads=1 listing: active public/announcement/private
-  (joined only), archived public, archived private-joined; locked/archived
-  state fields; private threads the bot has not joined are excluded.
+Covers (official Discord API contracts):
+- /api/guild/channels?threads=1 listing: List Active Threads is
+  UNPAGINATED (single call, no limit/since/has_more); archived public
+  pages via before=<archive_timestamp>, joined-private archived pages via
+  before=<thread id>; private-thread membership uses
+  GET /channels/{id}/thread-members/@me (the /members/@me route must
+  never be called) and fails closed; locked/archived state fields;
+  threads_truncated is flagged instead of silently truncating.
 - Without ?threads=1 the listing is unchanged (no thread rows).
+- /api/guild/channels/resolve: server-side resolution of one snowflake ID
+  (bot token) — guild/type/membership verified before a row is returned.
 - Send resolution at send time: archived unlocked thread is explicitly
   unarchived then posted to; archived+locked without Manage Threads is a
   hard explicit error with NO message attempt and NO parent fallback;
   locked-thread 403 is reported as a locked-thread error; deleted/unknown
-  destinations error explicitly; normal text channels are unchanged.
+  destinations error explicitly; voice/stage/category/forum/media parents
+  are rejected server-side; normal text channels are unchanged.
 
 Discord HTTP is mocked at the module `_req` boundary (same pattern as the
 footer-paths tests). No network, no live Discord.
@@ -57,12 +64,12 @@ class Resp:
         return self._payload
 
 
-def _thread(tid, name, ttype, parent, archived=False, locked=False):
+def _thread(tid, name, ttype, parent, archived=False, locked=False, ts=None):
     return {
         "id": tid, "name": name, "type": ttype, "parent_id": parent,
         "thread_metadata": {"archived": archived, "locked": locked,
                             "auto_archive_duration": 1440,
-                            "archive_timestamp": "2026-01-01T00:00:00+00:00"},
+                            "archive_timestamp": ts or "2026-01-01T00:00:00+00:00"},
     }
 
 
@@ -93,26 +100,69 @@ ARCHIVED_PRIVATE_JOINED_BY_PARENT = {
 JOINED_PRIVATE = {ACTIVE_PRIVATE_JOINED}
 
 
-def make_core_get(calls):
+WRONG_MEMBERSHIP_CALLS = []
+
+
+def _expected_cursor(prev_threads, kind):
+    if kind == "public":
+        stamps = [(t.get("thread_metadata") or {}).get("archive_timestamp") for t in prev_threads]
+        stamps = [s for s in stamps if isinstance(s, str) and s]
+        return min(stamps) if stamps else None
+    ids = [int(t["id"]) for t in prev_threads if str(t.get("id") or "").isdigit()]
+    return str(min(ids)) if ids else None
+
+
+def make_core_get(calls, archived_pages=None, channels_payload=None):
+    """Mock Discord GETs for the listing.
+
+    archived_pages: {(parent_id, "public"|"private"): [(threads, has_more), ...]}
+    Pages are served in order; a follow-up request whose `before` cursor
+    does not match the previous page's cursor gets an empty page, so the
+    pagination tests fail if the code walks cursors incorrectly.
+    """
+    page_counts = {}
+
+    def _archived(url, pid, kind, default_rows):
+        key = (pid, kind)
+        if archived_pages and key in archived_pages:
+            pages = archived_pages[key]
+            idx = page_counts.get(key, 0)
+            page_counts[key] = idx + 1
+            if idx > 0:
+                before = None
+                for part in url.split("?", 1)[-1].split("&"):
+                    if part.startswith("before="):
+                        before = part[len("before="):]
+                expected = _expected_cursor(pages[idx - 1][0], kind)
+                if before != expected:
+                    return Resp(200, {"threads": [], "has_more": False})
+            threads, has_more = pages[min(idx, len(pages) - 1)]
+            return Resp(200, {"threads": threads, "has_more": has_more})
+        return Resp(200, {"threads": default_rows, "has_more": False})
+
     def _get(url, headers=None, timeout=None, **kw):
         calls.append(("GET", url, None))
         if url.endswith(f"/guilds/{GUILD}/channels"):
-            return Resp(200, CHANNELS_PAYLOAD)
+            return Resp(200, channels_payload if channels_payload is not None else CHANNELS_PAYLOAD)
         if "/threads/active" in url:
             return Resp(200, {"threads": ACTIVE_THREADS, "has_more": False})
         if "/threads/archived/public" in url:
             for pid, rows in ARCHIVED_PUBLIC_BY_PARENT.items():
                 if f"/channels/{pid}/" in url:
-                    return Resp(200, {"threads": rows, "has_more": False})
+                    return _archived(url, pid, "public", rows)
             return Resp(200, {"threads": [], "has_more": False})
         if "/users/@me/threads/archived/private" in url:
             for pid, rows in ARCHIVED_PRIVATE_JOINED_BY_PARENT.items():
                 if f"/channels/{pid}/" in url:
-                    return Resp(200, {"threads": rows, "has_more": False})
+                    return _archived(url, pid, "private", rows)
             return Resp(200, {"threads": [], "has_more": False})
-        if "/members/@me" in url:
+        if "/thread-members/@me" in url:
             tid = url.rstrip("/").split("/channels/")[1].split("/")[0]
             return Resp(200, {}) if tid in JOINED_PRIVATE else Resp(404, {})
+        if "/members/@me" in url:
+            # The wrong route must never be used for thread membership.
+            WRONG_MEMBERSHIP_CALLS.append(url)
+            return Resp(404, {})
         return Resp(404, {})
     return _get
 
@@ -174,9 +224,9 @@ class ThreadListingTests(unittest.TestCase):
             session["expires_at"] = 9999999999
             session["csrf_token"] = "test-csrf"
 
-    def _channels(self, qs=""):
+    def _channels(self, qs="", **mock_kw):
         calls = []
-        with patch.object(core_module, "_req", _Req(get=make_core_get(calls))):
+        with patch.object(core_module, "_req", _Req(get=make_core_get(calls, **mock_kw))):
             resp = self.client.get(f"/api/guild/channels{qs}")
         self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
         return resp.get_json(), calls
@@ -202,6 +252,65 @@ class ThreadListingTests(unittest.TestCase):
         self.assertEqual(by_id[ACTIVE_LOCKED]["thread_state"], "active")
         self.assertEqual(by_id[ARCHIVED_PUBLIC]["parent_id"], PARENT)
         self.assertEqual(by_id[PARENT].get("is_thread", False), False)
+
+    def test_active_threads_fetched_once_without_pagination_params(self):
+        # GET /guilds/{id}/threads/active takes NO limit/since/before and
+        # returns no has_more — exactly one call, bare URL.
+        _data, calls = self._channels("?threads=1")
+        active = [u for _m, u, _j in calls if "/threads/active" in u]
+        self.assertEqual(len(active), 1, active)
+        self.assertNotIn("?", active[0], active[0])
+        self.assertNotIn("limit=", active[0])
+        self.assertNotIn("since=", active[0])
+
+    def test_membership_uses_thread_members_route_only(self):
+        WRONG_MEMBERSHIP_CALLS.clear()
+        _data, calls = self._channels("?threads=1")
+        self.assertEqual(WRONG_MEMBERSHIP_CALLS, [],
+                         f"wrong membership route called: {WRONG_MEMBERSHIP_CALLS}")
+        for _m, url, _j in calls:
+            if "/members/@me" in url:
+                self.assertIn("/thread-members/@me", url, url)
+        checked = [u for _m, u, _j in calls if "/thread-members/@me" in u]
+        self.assertTrue(any(f"/channels/{ACTIVE_PRIVATE_JOINED}/" in u for u in checked), checked)
+        self.assertTrue(any(f"/channels/{ACTIVE_PRIVATE_NOT_JOINED}/" in u for u in checked), checked)
+
+    def test_archived_public_paginates_with_before_timestamp(self):
+        page1 = [_thread("301", "p1-a", 11, PARENT, archived=True, ts="2026-01-03T00:00:00+00:00"),
+                 _thread("302", "p1-b", 11, PARENT, archived=True, ts="2026-01-02T00:00:00+00:00")]
+        page2 = [_thread("303", "p2-a", 11, PARENT, archived=True, ts="2026-01-01T00:00:00+00:00")]
+        data, calls = self._channels(
+            "?threads=1",
+            archived_pages={(PARENT, "public"): [(page1, True), (page2, False)]})
+        by_id = {r["id"]: r for r in data["results"]}
+        for tid in ("301", "302", "303"):
+            self.assertIn(tid, by_id, tid)
+        befores = [u for _m, u, _j in calls
+                   if f"/channels/{PARENT}/threads/archived/public" in u and "before=" in u]
+        self.assertTrue(any("before=2026-01-02T00:00:00+00:00" in u for u in befores), befores)
+        self.assertNotIn("threads_truncated", data)
+
+    def test_archived_private_paginates_with_before_id(self):
+        page1 = [_thread("401", "s1-a", 12, PARENT, archived=True),
+                 _thread("402", "s1-b", 12, PARENT, archived=True)]
+        page2 = [_thread("403", "s2-a", 12, PARENT, archived=True)]
+        data, calls = self._channels(
+            "?threads=1",
+            archived_pages={(PARENT, "private"): [(page1, True), (page2, False)]})
+        by_id = {r["id"]: r for r in data["results"]}
+        for tid in ("401", "402", "403"):
+            self.assertIn(tid, by_id, tid)
+        befores = [u for _m, u, _j in calls
+                   if f"/channels/{PARENT}/users/@me/threads/archived/private" in u and "before=" in u]
+        self.assertTrue(any("before=401" in u for u in befores), befores)
+
+    def test_threads_truncated_flagged_when_parent_cap_exceeded(self):
+        many = [{"id": "900", "name": "Info", "type": 4, "position": 0}]
+        many += [{"id": str(1000 + i), "name": f"ch{i}", "type": 0,
+                  "parent_id": "900", "position": i} for i in range(51)]
+        data, _calls = self._channels("?threads=1", channels_payload=many)
+        self.assertTrue(data.get("threads_truncated"),
+                        "cap hit must be explicit, never a silent first-N list")
 
     def test_without_threads_param_listing_unchanged(self):
         data, _calls = self._channels("")
@@ -320,6 +429,34 @@ class ThreadSendTests(unittest.TestCase):
         self.assertEqual(resp.status_code, 404)
         self.assertEqual(self._posts(calls), [])
 
+    def test_voice_stage_category_forum_destinations_rejected_server_side(self):
+        # A crafted/hand-edited destination must be rejected by the server
+        # even though the picker never offers these types for sending.
+        cases = [
+            ("400", 2, "voice"), ("401", 13, "stage"),
+            ("402", 4, "category"), ("403", 15, "forum"),
+            ("404", 16, "media"),
+        ]
+        for cid, raw_type, label in cases:
+            meta = {cid: (200, {"id": cid, "name": f"x{cid}", "type": raw_type,
+                                "guild_id": str(GUILD)})}
+            resp, calls = self._send(cid, meta)
+            data = resp.get_json()
+            self.assertFalse(data["success"], (cid, data))
+            self.assertEqual(resp.status_code, 400, (cid, data))
+            self.assertIn(label, data["error"].lower())
+            self.assertEqual(self._posts(calls), [], cid)
+            self.assertFalse([c for c in calls if c[0] == "PATCH"], cid)
+
+    def test_news_channel_send_unchanged(self):
+        meta = {PARENT2: (200, {"id": PARENT2, "name": "news", "type": 5, "guild_id": str(GUILD)})}
+        resp, calls = self._send(PARENT2, meta)
+        data = resp.get_json()
+        self.assertTrue(data["success"], data)
+        self.assertEqual(data["destination_type"], "channel")
+        self.assertEqual(len(self._posts(calls)), 1)
+        self._assert_no_parent_fallback(calls)
+
     def test_archived_unlocked_unarchive_refused_then_send_403_is_thread_error(self):
         meta = {ARCHIVED_PUBLIC: (200, _meta(ARCHIVED_PUBLIC, "old-topic", 11, PARENT, archived=True))}
         resp, calls = self._send(ARCHIVED_PUBLIC, meta, patch_status=403, post_status=403)
@@ -327,6 +464,142 @@ class ThreadSendTests(unittest.TestCase):
         self.assertFalse(data["success"])
         self.assertIn("thread", data["error"].lower())
         self._assert_no_parent_fallback(calls)
+
+
+RESOLVE_TEXT = "206000000000000001"
+RESOLVE_THREAD = "206000000000000002"
+RESOLVE_THREAD_DUP2 = "206000000000000003"
+RESOLVE_PRIVATE_JOINED = "206000000000000004"
+RESOLVE_PRIVATE_NOT = "206000000000000005"
+RESOLVE_VOICE = "206000000000000006"
+RESOLVE_FORUM = "206000000000000007"
+RESOLVE_CROSS_GUILD = "206000000000000008"
+RESOLVE_DELETED = "206000000000000099"
+
+
+class ResolveEndpointTests(unittest.TestCase):
+    """GET /api/guild/channels/resolve?id=… — server-verified row or explicit error."""
+
+    @classmethod
+    def setUpClass(cls):
+        asyncio.run(reset_database())
+        execute("INSERT OR REPLACE INTO dashboard_users (guild_id,user_id,permission_level,enabled) "
+                "VALUES (?,?,'owner',1)", (GUILD, USER))
+        dash.app.config.update(TESTING=True)
+
+    def setUp(self):
+        clear_cache()
+        WRONG_MEMBERSHIP_CALLS.clear()
+        self.client = dash.app.test_client()
+        with self.client.session_transaction() as session:
+            session["user"] = {"id": str(USER), "username": "test"}
+            session["guild_id"] = GUILD
+            session["expires_at"] = 9999999999
+            session["csrf_token"] = "test-csrf"
+
+    def _resolve(self, raw_id):
+        objects = {
+            RESOLVE_TEXT: (200, {"id": RESOLVE_TEXT, "name": "rules", "type": 0,
+                                 "guild_id": str(GUILD), "parent_id": "900", "position": 3}),
+            RESOLVE_THREAD: (200, _meta(RESOLVE_THREAD, "topic", 11, RESOLVE_TEXT, archived=True)),
+            RESOLVE_THREAD_DUP2: (200, _meta(RESOLVE_THREAD_DUP2, "topic", 11, PARENT, archived=True)),
+            RESOLVE_PRIVATE_JOINED: (200, _meta(RESOLVE_PRIVATE_JOINED, "secret-in", 12, RESOLVE_TEXT)),
+            RESOLVE_PRIVATE_NOT: (200, _meta(RESOLVE_PRIVATE_NOT, "secret-out", 12, RESOLVE_TEXT)),
+            RESOLVE_VOICE: (200, {"id": RESOLVE_VOICE, "name": "Lounge", "type": 2,
+                                  "guild_id": str(GUILD)}),
+            RESOLVE_FORUM: (200, {"id": RESOLVE_FORUM, "name": "showcase", "type": 15,
+                                  "guild_id": str(GUILD)}),
+            RESOLVE_CROSS_GUILD: (200, _meta(RESOLVE_CROSS_GUILD, "elsewhere", 11, RESOLVE_TEXT)),
+        }
+        objects[RESOLVE_CROSS_GUILD][1]["guild_id"] = "111111111111111111"
+        joined = {RESOLVE_PRIVATE_JOINED}
+        calls = []
+
+        def _get(url, headers=None, timeout=None, **kw):
+            calls.append(("GET", url, None))
+            if url.endswith(f"/guilds/{GUILD}/channels"):
+                return Resp(200, CHANNELS_PAYLOAD + [
+                    {"id": RESOLVE_TEXT, "name": "rules", "type": 0,
+                     "parent_id": "900", "position": 3}])
+            if "/thread-members/@me" in url:
+                tid = url.rstrip("/").split("/channels/")[1].split("/")[0]
+                return Resp(200, {}) if tid in joined else Resp(404, {})
+            if "/members/@me" in url:
+                WRONG_MEMBERSHIP_CALLS.append(url)
+                return Resp(404, {})
+            cid = url.rstrip("/").split("/")[-1].split("?")[0]
+            if cid in objects:
+                status, payload = objects[cid]
+                return Resp(status, payload)
+            return Resp(404, {})
+
+        with patch.object(core_module, "_req", _Req(get=_get)):
+            resp = self.client.get(f"/api/guild/channels/resolve?id={raw_id}")
+        self.assertEqual(WRONG_MEMBERSHIP_CALLS, [])
+        return resp, calls
+
+    def test_resolve_thread_outside_listing_returns_verified_row(self):
+        resp, _calls = self._resolve(RESOLVE_THREAD)
+        data = resp.get_json()
+        self.assertEqual(resp.status_code, 200, data)
+        self.assertTrue(data["success"])
+        row = data["result"]
+        self.assertEqual(row["id"], RESOLVE_THREAD)
+        self.assertTrue(row["is_thread"])
+        self.assertEqual(row["raw_type"], 11)
+        self.assertEqual(row["thread_state"], "archived")
+        # Parent "rules" resolves from the guild channel list → context for duplicates.
+        self.assertEqual(row["parent_id"], RESOLVE_TEXT)
+        self.assertEqual(row["parent_name"], "rules")
+
+    def test_resolve_duplicate_names_stay_distinguishable(self):
+        resp1, _ = self._resolve(RESOLVE_THREAD)
+        resp2, _ = self._resolve(RESOLVE_THREAD_DUP2)
+        row1, row2 = resp1.get_json()["result"], resp2.get_json()["result"]
+        self.assertEqual(row1["name"], row2["name"])
+        self.assertNotEqual(row1["id"], row2["id"])
+        self.assertNotEqual(row1["parent_name"], row2["parent_name"])
+
+    def test_resolve_text_channel(self):
+        resp, _calls = self._resolve(RESOLVE_TEXT)
+        data = resp.get_json()
+        self.assertEqual(resp.status_code, 200, data)
+        self.assertEqual(data["result"]["type"], "text")
+        self.assertFalse(data["result"]["is_thread"])
+
+    def test_resolve_malformed_id(self):
+        for raw in ("abc", "123", "", RESOLVE_TEXT + "99999"):
+            resp, _calls = self._resolve(raw)
+            self.assertEqual(resp.status_code, 400, (raw, resp.get_json()))
+            self.assertFalse(resp.get_json()["success"])
+
+    def test_resolve_unknown_or_deleted(self):
+        resp, _calls = self._resolve(RESOLVE_DELETED)
+        self.assertEqual(resp.status_code, 404)
+        self.assertIn("no channel or thread", resp.get_json()["error"].lower())
+
+    def test_resolve_cross_guild_rejected(self):
+        resp, _calls = self._resolve(RESOLVE_CROSS_GUILD)
+        data = resp.get_json()
+        self.assertEqual(resp.status_code, 403, data)
+        self.assertIn("different server", data["error"].lower())
+
+    def test_resolve_unsupported_types_rejected(self):
+        resp, _calls = self._resolve(RESOLVE_VOICE)
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("voice", resp.get_json()["error"].lower())
+        resp, _calls = self._resolve(RESOLVE_FORUM)
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("forum", resp.get_json()["error"].lower())
+
+    def test_resolve_private_thread_requires_membership(self):
+        resp, _calls = self._resolve(RESOLVE_PRIVATE_NOT)
+        data = resp.get_json()
+        self.assertEqual(resp.status_code, 403, data)
+        self.assertIn("has not joined", data["error"].lower())
+        resp, _calls = self._resolve(RESOLVE_PRIVATE_JOINED)
+        self.assertEqual(resp.status_code, 200, resp.get_json())
+        self.assertTrue(resp.get_json()["success"])
 
 
 if __name__ == "__main__":

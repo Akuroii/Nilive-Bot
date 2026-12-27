@@ -562,6 +562,17 @@ def api_embedbuilder_send():
     if not ch_ok:
         return jsonify({"success": False, "error": ch_err}), ch_status
 
+    # Ordinary message sends target text/news channels and threads only.
+    # Voice/stage/forum/media parents and categories are rejected here
+    # server-side (the picker filters them too, but the client is not
+    # trusted); a Forum parent is never silently treated as a thread.
+    if dest_meta.get("raw_type") not in (0, 5, 10, 11, 12):
+        _type_labels = {1: "a DM", 2: "a voice channel", 3: "a group DM",
+                        4: "a category", 13: "a stage channel",
+                        15: "a forum channel", 16: "a media channel"}
+        _label = _type_labels.get(dest_meta.get("raw_type"), "an unsupported channel type")
+        return jsonify({"success": False, "error": f"That destination is {_label} — the Embed Builder can only send to text/news channels and threads."}), 400
+
     # Thread destinations: resolve archived/locked state at send time and
     # unarchive when necessary and permitted. No parent-channel fallback,
     # no success reported unless Discord actually accepts the message below.

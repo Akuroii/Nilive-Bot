@@ -1262,6 +1262,34 @@ code {
     flex-shrink: 0;
     white-space: nowrap;
 }
+/* "Type an ID" resolver footer (opt-in destination pickers only) */
+.ns-resolve-footer {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px 10px;
+    border-top: 1px solid var(--border, rgba(128, 128, 128, .25));
+}
+.ns-resolve-btn {
+    align-self: flex-start;
+    font: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    padding: 6px 12px;
+    border-radius: 6px;
+    border: 1px solid var(--accent, #7f4ee6);
+    background: var(--accent, #7f4ee6);
+    color: #fff;
+    cursor: pointer;
+}
+.ns-resolve-btn:hover { background: var(--accent-hover, #6a36c9); }
+.ns-resolve-btn:disabled { opacity: .6; cursor: default; }
+.ns-resolve-btn:focus-visible { outline: 2px solid var(--accent, #7f4ee6); outline-offset: 2px; }
+.ns-resolve-error {
+    font-size: 13px;
+    color: var(--danger, #f87171);
+}
+.ns-resolve-error:empty { display: none; }
 .ns-role-badge {
     font-size: 10px;
     font-weight: 600;
