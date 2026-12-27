@@ -566,7 +566,13 @@ def api_embedbuilder_send():
     # Voice/stage/forum/media parents and categories are rejected here
     # server-side (the picker filters them too, but the client is not
     # trusted); a Forum parent is never silently treated as a thread.
-    if dest_meta.get("raw_type") not in (0, 5, 10, 11, 12):
+    # Only a positively-identified unsupported type is rejected:
+    # _resolve_destination yields raw_type=None for payloads without a
+    # usable type field (real Discord channel objects always carry an
+    # int type, so voice/forum/etc. are always caught above; the None
+    # path preserves the pre-existing ordinary-channel contract).
+    _dest_type = dest_meta.get("raw_type")
+    if type(_dest_type) is int and _dest_type not in (0, 5, 10, 11, 12):
         _type_labels = {1: "a DM", 2: "a voice channel", 3: "a group DM",
                         4: "a category", 13: "a stage channel",
                         15: "a forum channel", 16: "a media channel"}

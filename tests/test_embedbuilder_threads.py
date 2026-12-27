@@ -448,6 +448,17 @@ class ThreadSendTests(unittest.TestCase):
             self.assertEqual(self._posts(calls), [], cid)
             self.assertFalse([c for c in calls if c[0] == "PATCH"], cid)
 
+    def test_typeless_channel_meta_still_sends(self):
+        # Regression: _resolve_destination tolerates payloads without a
+        # type field (raw_type=None) as ordinary channels — the send-type
+        # gate must only reject positively-identified unsupported types,
+        # or the cloud-uploads send path breaks wholesale.
+        meta = {PARENT: (200, {"id": PARENT, "name": "general", "guild_id": str(GUILD)})}
+        resp, calls = self._send(PARENT, meta)
+        data = resp.get_json()
+        self.assertTrue(data["success"], data)
+        self.assertEqual(len(self._posts(calls)), 1)
+
     def test_news_channel_send_unchanged(self):
         meta = {PARENT2: (200, {"id": PARENT2, "name": "news", "type": 5, "guild_id": str(GUILD)})}
         resp, calls = self._send(PARENT2, meta)
