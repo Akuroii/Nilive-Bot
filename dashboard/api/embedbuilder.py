@@ -93,13 +93,21 @@ def _footer_errors(embeds, files_by_name) -> str | None:
     return None
 
 
-def _verify_channel_in_guild(guild_id: int, channel_id: str, bot_token: str) -> tuple[bool, str | None, int]:
+THREAD_CHANNEL_TYPES = (10, 11, 12)  # announcement / public / private threads
+
+
+def _resolve_destination(guild_id: int, channel_id: str, bot_token: str):
     """
-    Verify via Discord REST that `channel_id` exists and belongs to `guild_id`.
-    Supports both guild channels and threads (both include `guild_id` in
-    GET /channels/{channel_id}), while rejecting DM channels, cross-guild
-    channels, and indeterminate upstream failures (fail-closed).
+    Resolve a saved destination ID against Discord at send time (never an
+    in-memory cached object). Returns (ok, error, status, meta) where meta is
+    {"is_thread", "raw_type", "archived", "locked", "name"} for threads and
+    channels alike. Fail-closed on DM/cross-guild/malformed/upstream errors.
+    Supports guild channels and threads (both carry guild_id in
+    GET /channels/{channel_id}); deleted destinations and threads the bot
+    cannot access surface as 404 from Discord.
     """
+    meta = {"is_thread": False, "raw_type": None, "archived": False,
+            "locked": False, "name": ""}
     try:
         ch_resp = _req.get(
             f"https://discord.com/api/v10/channels/{channel_id}",
@@ -107,25 +115,81 @@ def _verify_channel_in_guild(guild_id: int, channel_id: str, bot_token: str) -> 
             timeout=8,
         )
     except Exception as exc:
-        return False, f"Unable to verify target channel with Discord ({type(exc).__name__})", 502
+        return False, f"Unable to verify target channel with Discord ({type(exc).__name__})", 502, meta
 
     if ch_resp.status_code == 200:
         try:
             ch_data = ch_resp.json()
         except Exception:
-            return False, "Malformed channel metadata from Discord", 502
+            return False, "Malformed channel metadata from Discord", 502, meta
         if not isinstance(ch_data, dict):
-            return False, "Malformed channel metadata from Discord", 502
+            return False, "Malformed channel metadata from Discord", 502, meta
         ch_guild = str(ch_data.get("guild_id") or "").strip()
         if not ch_guild or ch_guild != str(guild_id):
-            return False, "Target channel does not belong to the selected server", 403
-        return True, None, 200
+            return False, "Target channel does not belong to the selected server", 403, meta
+        raw_type = ch_data.get("type")
+        meta["raw_type"] = raw_type if type(raw_type) is int else None
+        meta["name"] = str(ch_data.get("name") or "")
+        if meta["raw_type"] in THREAD_CHANNEL_TYPES:
+            tmeta = ch_data.get("thread_metadata") or {}
+            meta["is_thread"] = True
+            meta["archived"] = bool(tmeta.get("archived"))
+            meta["locked"] = bool(tmeta.get("locked"))
+        return True, None, 200, meta
 
     if ch_resp.status_code == 403:
-        return False, "Nero cannot access the selected channel in this server", 403
+        return False, "Nero cannot access the selected channel or thread in this server", 403, meta
     if ch_resp.status_code == 404:
-        return False, "Selected channel was not found in Discord", 404
-    return False, f"Unable to verify target channel ownership (Discord {ch_resp.status_code})", 502
+        return False, "Selected channel or thread was not found in Discord (it may have been deleted, or Nero cannot access it)", 404, meta
+    return False, f"Unable to verify target channel ownership (Discord {ch_resp.status_code})", 502, meta
+
+
+def _verify_channel_in_guild(guild_id: int, channel_id: str, bot_token: str) -> tuple[bool, str | None, int]:
+    ok, err, status, _meta = _resolve_destination(guild_id, channel_id, bot_token)
+    return ok, err, status
+
+
+def _prepare_thread_destination(channel_id: str, bot_token: str, meta: dict):
+    """
+    Make an archived thread deliverable, explicitly and only when allowed.
+    Returns (ok, error, status, unarchived).
+
+    Discord semantics (official docs): sending a message auto-unarchives an
+    unlocked thread; locked threads can only be unarchived with MANAGE_THREADS
+    (PATCH archived=false). We unarchive explicitly first so failures are
+    attributable: a locked thread we cannot unarchive is a hard, explicit
+    error — never a silent retry that Discord will reject, and never a
+    fallback to the parent channel. For unlocked archived threads, if the
+    explicit unarchive is refused we still attempt the send (Discord
+    auto-unarchives on send when the bot may send in threads) and let its
+    result decide. After a successful unarchive we best-effort extend
+    auto_archive_duration to the maximum (10080) so the thread does not
+    re-archive before the next delivery; failure there is ignored.
+    """
+    if not meta.get("is_thread") or not meta.get("archived"):
+        return True, None, 200, False
+    headers = {"Authorization": f"Bot {bot_token}", "Content-Type": "application/json"}
+    try:
+        resp = _req.patch(
+            f"https://discord.com/api/v10/channels/{channel_id}",
+            headers=headers, json={"archived": False}, timeout=10)
+    except Exception as exc:
+        if meta.get("locked"):
+            return False, f"Thread destination is locked and archived, and Nero could not unarchive it ({type(exc).__name__}). Give Nero the Manage Threads permission, or unlock the thread, then retry.", 502, False
+        return True, None, 200, False
+    if resp.status_code == 404:
+        return False, "Selected thread was not found in Discord (it may have been deleted)", 404, False
+    if not (200 <= resp.status_code < 300):
+        if meta.get("locked"):
+            return False, "Thread destination is locked and archived, and Nero cannot unarchive it. Give Nero the Manage Threads permission, or unlock the thread, then retry.", 403, False
+        return True, None, 200, False
+    try:
+        _req.patch(
+            f"https://discord.com/api/v10/channels/{channel_id}",
+            headers=headers, json={"auto_archive_duration": 10080}, timeout=10)
+    except Exception:
+        pass
+    return True, None, 200, True
 
 
 def _guild_upload_limit(guild_id, token):
@@ -273,7 +337,7 @@ def api_embedbuilder_send():
     channel_id = request.form.get("channel_id") or (request.json or {}).get("channel_id") if request.is_json else request.form.get("channel_id")
     payload_raw = request.form.get("payload_json")
     if not channel_id:
-        return jsonify({"success": False, "error": "Pick a channel to send to"})
+        return jsonify({"success": False, "error": "Pick a destination channel or thread to send to"})
     channel_id = str(channel_id).strip()
     if not channel_id.isascii() or not channel_id.isdigit() or len(channel_id) > 19 or not (0 < int(channel_id) <= 2**63 - 1):
         return jsonify({"success": False, "error": "Invalid Discord channel ID"}), 400
@@ -494,9 +558,19 @@ def api_embedbuilder_send():
     if action_rows:
         discord_payload["components"] = action_rows
 
-    ch_ok, ch_err, ch_status = _verify_channel_in_guild(guild_id, channel_id, bot_token)
+    ch_ok, ch_err, ch_status, dest_meta = _resolve_destination(guild_id, channel_id, bot_token)
     if not ch_ok:
         return jsonify({"success": False, "error": ch_err}), ch_status
+
+    # Thread destinations: resolve archived/locked state at send time and
+    # unarchive when necessary and permitted. No parent-channel fallback,
+    # no success reported unless Discord actually accepts the message below.
+    thread_unarchived = False
+    if dest_meta.get("is_thread"):
+        th_ok, th_err, th_status, thread_unarchived = _prepare_thread_destination(
+            channel_id, bot_token, dest_meta)
+        if not th_ok:
+            return jsonify({"success": False, "error": th_err}), th_status
 
     uploads = []
     use_multipart = False
@@ -576,8 +650,14 @@ def api_embedbuilder_send():
 
     if resp.status_code not in (200, 201):
         if resp.status_code == 403:
+            if dest_meta.get("is_thread") and dest_meta.get("locked"):
+                return jsonify({"success": False, "error": "Permission denied (403): this thread is locked and Nero lacks the Manage Threads permission needed to post in it. Unlock the thread or grant Nero Manage Threads, then retry."}), 403
+            if dest_meta.get("is_thread"):
+                return jsonify({"success": False, "error": f"Permission denied (403): Nero cannot post in this thread ({channel_id}). It may be a private thread Nero has not joined, or Nero lacks Send Messages in Threads here."}), 403
             return jsonify({"success": False, "error": f"Permission denied (403): Nero lacks permissions in channel {channel_id}"}), 403
         elif resp.status_code == 404:
+            if dest_meta.get("is_thread"):
+                return jsonify({"success": False, "error": f"Thread not found (404): thread {channel_id} does not exist or Nero cannot access it. It may have been deleted."}), 404
             return jsonify({"success": False, "error": f"Channel not found (404): Channel {channel_id} does not exist or bot cannot access it"}), 404
         elif resp.status_code == 429:
             retry_after = None
@@ -930,7 +1010,9 @@ def api_embedbuilder_send():
             }), 502
 
     log_action(guild_id, f"Sent embed builder message to channel {channel_id}", "embedbuilder")
-    return jsonify({"success": True, "message_id": msg_id})
+    return jsonify({"success": True, "message_id": msg_id,
+                    "destination_type": "thread" if dest_meta.get("is_thread") else "channel",
+                    "thread_unarchived": bool(thread_unarchived)})
 
 
 # ── Action Sets CRUD (guild-scoped, stored in guild_settings_kv) ────────

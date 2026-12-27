@@ -3,9 +3,9 @@ window.NeroSelect = (function () {
     const _inflight = {};
     const _OPTIONS_CACHE_TTL_MS = 20000;
 
-    async function fetchOptions(kind, forceRefresh = false) {
+    async function fetchOptions(kind, forceRefresh = false, threads = false) {
         const guild = String(window.__GUILD_ID__ || '');
-        const key = guild + ':' + kind;
+        const key = guild + ':' + kind + (threads ? ':threads' : '');
         const now = Date.now();
         const cached = _optionsCache[key];
         if (!forceRefresh && cached && cached.expiresAt > now) {
@@ -19,7 +19,10 @@ window.NeroSelect = (function () {
             await _inflight[key];
         }
         const baseUrl = kind === 'role' ? '/api/guild/roles' : '/api/guild/channels';
-        const url = forceRefresh ? `${baseUrl}?refresh=1` : baseUrl;
+        const _params = [];
+        if (forceRefresh) _params.push('refresh=1');
+        if (threads && kind === 'channel') _params.push('threads=1');
+        const url = _params.length ? `${baseUrl}?${_params.join('&')}` : baseUrl;
         _inflight[key] = (async () => {
             try {
                 const sharedRoles = kind === 'role' && window.NeroCommandGroups?.isActive();
@@ -137,7 +140,9 @@ window.NeroSelect = (function () {
     }
 
     function formatChannel(opt) {
-        const text = optText(opt);
+        // Option text already carries the "(archived) · locked" suffix for
+        // the native fallback; the badge below replaces it in select2 rows.
+        const text = optText(opt).replace(/ \(archived\)( · locked)?$/, '').replace(/ \(locked\)$/, '');
         if (!opt || opt.id == null || opt.id === '') return el('span', 'ns-ch-name', text);
         const iconKey = readField(opt, 'typeIcon', 'type_icon', 'type-icon') || '#';
         const root = el('span', 'ns-ch-option');
@@ -169,6 +174,15 @@ window.NeroSelect = (function () {
 
         root.appendChild(iconSpan);
         root.appendChild(el('span', 'ns-ch-name', text));
+        const threadState = readField(opt, 'threadState', 'thread_state', 'thread-state');
+        const locked = readField(opt, 'locked', 'locked', 'locked') === '1'
+            || readField(opt, 'locked', 'locked', 'locked') === true;
+        if (threadState || locked) {
+            const bits = [];
+            if (threadState) bits.push(threadState);
+            if (locked) bits.push('locked');
+            root.appendChild(el('span', 'ns-ch-badge', bits.join(' · ')));
+        }
         return $(root);
     }
 
@@ -194,9 +208,19 @@ window.NeroSelect = (function () {
         const disabledAttr = shouldDisable ? 'disabled="disabled"' : '';
         const unassignableAttr = isUnassignable ? 'data-unassignable="1"' : 'data-unassignable="0"';
         const reasonAttr = reason ? `data-reason="${esc(reason)}"` : '';
+        // Thread destinations carry their lifecycle state so the plain
+        // <select> fallback (and any non-select2 rendering) also shows it,
+        // not just the templated select2 rows.
+        const threadState = r.thread_state != null ? String(r.thread_state) : '';
+        const threadLocked = r.locked === true || r.locked === '1' || r.locked === 1;
+        const threadStateAttr = threadState ? `data-thread-state="${esc(threadState)}"` : '';
+        const lockedAttr = threadLocked ? 'data-locked="1"' : '';
+        let displayName = name;
+        if (threadState === 'archived') displayName += ' (archived)';
+        if (threadLocked) displayName += (threadState === 'archived' ? ' · locked' : ' (locked)');
 
         return `<option value="${esc(id)}" ${selected ? 'selected' : ''} ${disabledAttr} ` +
-            `data-color="${esc(color)}" data-type-icon="${esc(icon)}" ${unassignableAttr} ${reasonAttr}>${esc(name)}</option>`;
+            `data-color="${esc(color)}" data-type-icon="${esc(icon)}" ${unassignableAttr} ${reasonAttr} ${threadStateAttr} ${lockedAttr}>${esc(displayName)}</option>`;
     }
 
     // Populate <option> and <optgroup> tags into the select element. Channels
@@ -269,7 +293,8 @@ window.NeroSelect = (function () {
         if (!el || (el.dataset.nsInit === '1' && el.dataset.nsDegraded !== '1') || el.dataset.nsFetching === '1') return;
         const wasInit = el.dataset.nsInit === '1';
         el.dataset.nsFetching = '1';
-        let { results, ok, botStatus } = await fetchOptions(kind);
+        const wantThreads = kind === 'channel' && el.dataset.channelsThreads === '1';
+        let { results, ok, botStatus } = await fetchOptions(kind, false, wantThreads);
         delete el.dataset.nsFetching;
         if (!ok) return;
         el.dataset.nsInit = '1';
@@ -345,7 +370,8 @@ window.NeroSelect = (function () {
         if (!el || (el.dataset.nsInit === '1' && el.dataset.nsDegraded !== '1') || el.dataset.nsFetching === '1') return;
         const wasInit = el.dataset.nsInit === '1';
         el.dataset.nsFetching = '1';
-        const { results, ok, botStatus } = await fetchOptions(kind);
+        const wantThreads = kind === 'channel' && el.dataset.channelsThreads === '1';
+        const { results, ok, botStatus } = await fetchOptions(kind, false, wantThreads);
         delete el.dataset.nsFetching;
         if (!ok) return;
         el.dataset.nsInit = '1';
@@ -417,7 +443,8 @@ window.NeroSelect = (function () {
         }
         const key = String(window.__GUILD_ID__ || '') + ':' + kind;
         delete _optionsCache[key];
-        return fetchOptions(kind, true);
+        delete _optionsCache[key + ':threads'];
+        return fetchOptions(kind, true, false);
     }
 
     return {

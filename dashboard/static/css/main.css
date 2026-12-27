@@ -1250,6 +1250,18 @@ code {
     text-overflow: ellipsis;
     white-space: nowrap;
 }
+.ns-ch-badge {
+    font-size: 10px;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: rgba(245, 197, 66, .12);
+    color: var(--warning-text, #b7791f);
+    border: 1px solid rgba(245, 197, 66, .25);
+    margin-left: auto;
+    flex-shrink: 0;
+    white-space: nowrap;
+}
 .ns-role-badge {
     font-size: 10px;
     font-weight: 600;

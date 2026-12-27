@@ -214,8 +214,8 @@
             <div class="card-title"><svg class="card-title-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#nero-i-save"></use></svg> Save & Send Studio</div>
             <div class="form-row">
                 <div class="form-group">
-                    <label class="form-label">Send to channel</label>
-                    <select class="nero-channel-picker form-input" id="eb-send-channel"></select>
+                    <label class="form-label">Send to channel or thread</label>
+                    <select class="nero-channel-picker form-input" id="eb-send-channel" data-channels-threads="1"></select>
                 </div>
                 <div class="form-group">
                     <label class="form-label">Save as template</label>
@@ -347,7 +347,7 @@
         <div class="modal-body" style="margin-bottom:16px;">Mention a channel, role, or user in your message.</div>
 
         <div class="eb-mention-row">
-            <select class="nero-channel-picker form-input" id="eb-mention-channel"></select>
+            <select class="nero-channel-picker form-input" id="eb-mention-channel" data-channels-threads="1"></select>
             <button type="button" class="btn btn-primary" id="eb-mention-channel-btn">Mention Channel</button>
         </div>
         <div class="eb-mention-row">
@@ -2637,7 +2637,7 @@ document.getElementById('eb-send-btn').addEventListener('click', async () => {
         }
     }
 
-    showConfirm(`Send this message to the selected channel now? This cannot be undone.`, async () => {
+    showConfirm(`Send this message to the selected destination (channel or thread) now? This cannot be undone.`, async () => {
         const btn = document.getElementById('eb-send-btn');
         setLoading(btn, true, 'Sending…');
         try {

@@ -144,6 +144,131 @@ def get_guild_channels():
             "position":          ch.get("position", 0),
         })
 
+    # Opt-in thread destinations (?threads=1): GET /guilds/{id}/channels never
+    # returns threads (types 10/11/12), so pickers that may target threads ask
+    # for them explicitly. Active threads come from List Active Threads;
+    # archived public threads per text/news/forum parent; archived private
+    # threads only those the bot has joined (its own @me list). Private ACTIVE
+    # threads are membership-checked (GET .../members/@me) and excluded when
+    # the bot is not a member, so inaccessible private threads are never
+    # offered. Fetches are capped and cached separately (20s TTL cache).
+    thread_load_error = None
+    if request.args.get("threads") == "1":
+        _headers = {"Authorization": f"Bot {bot_token}"}
+        _by_id = {str(c.get("id")): c for c in channels if isinstance(c, dict) and c.get("id")}
+        _parent_ids = [
+            str(c.get("id")) for c in sorted(
+                (c for c in channels if isinstance(c, dict) and c.get("type") in (0, 5, 15)),
+                key=lambda c: c.get("position", 9999))
+        ][:50]
+
+        def load_threads():
+            seen = {}
+            active_ok = False
+            since = None
+            for _page in range(5):
+                url = f"https://discord.com/api/v10/guilds/{guild_id}/threads/active?limit=100"
+                if since:
+                    url += f"&since={since}"
+                try:
+                    resp = _req.get(url, headers=_headers, timeout=8)
+                except Exception:
+                    break
+                if resp.status_code != 200:
+                    break
+                active_ok = True
+                try:
+                    data = resp.json()
+                except Exception:
+                    break
+                threads = data.get("threads") if isinstance(data, dict) else None
+                if not isinstance(threads, list) or not threads:
+                    break
+                for t in threads:
+                    if isinstance(t, dict) and t.get("id"):
+                        seen[str(t.get("id"))] = t
+                if not data.get("has_more"):
+                    break
+                stamps = [
+                    (t.get("thread_metadata") or {}).get("archive_timestamp")
+                    for t in threads if isinstance(t, dict)
+                ]
+                stamps = [s for s in stamps if isinstance(s, str) and s]
+                if not stamps:
+                    break
+                since = min(stamps)
+            for pid in _parent_ids:
+                for suffix in ("threads/archived/public?limit=100",
+                               "users/@me/threads/archived/private?limit=100"):
+                    try:
+                        resp = _req.get(
+                            f"https://discord.com/api/v10/channels/{pid}/{suffix}",
+                            headers=_headers, timeout=8)
+                    except Exception:
+                        continue
+                    if resp.status_code != 200:
+                        continue
+                    try:
+                        data = resp.json()
+                    except Exception:
+                        continue
+                    threads = data.get("threads") if isinstance(data, dict) else None
+                    if not isinstance(threads, list):
+                        continue
+                    for t in threads:
+                        if isinstance(t, dict) and t.get("id"):
+                            seen.setdefault(str(t.get("id")), t)
+            # Private ACTIVE threads: only offer ones the bot has joined.
+            checks = 0
+            for tid, t in list(seen.items()):
+                if t.get("type") != 12 or checks >= 100:
+                    continue
+                meta = t.get("thread_metadata") or {}
+                if meta.get("archived"):
+                    continue  # came from the bot's own joined list
+                checks += 1
+                try:
+                    mresp = _req.get(
+                        f"https://discord.com/api/v10/channels/{tid}/members/@me",
+                        headers=_headers, timeout=8)
+                    if mresp.status_code != 200:
+                        seen.pop(tid, None)
+                except Exception:
+                    seen.pop(tid, None)
+            payload = list(seen.values())
+            if not active_ok and not payload:
+                return (None, "Discord threads unavailable"), False
+            return (payload, None), True
+
+        _thread_objs, thread_load_error = get_or_load(
+            "threads", guild_id, bot_token, load_threads,
+            refresh=request.args.get("refresh") == "1")
+        if thread_load_error is None and _thread_objs:
+            for t in _thread_objs:
+                if not isinstance(t, dict) or not t.get("id"):
+                    continue
+                meta = t.get("thread_metadata") or {}
+                parent = _by_id.get(str(t.get("parent_id") or ""), {})
+                p_parent_id = str(parent.get("parent_id")) if parent.get("parent_id") else None
+                archived = bool(meta.get("archived"))
+                results.append({
+                    "id": str(t.get("id")),
+                    "name": t.get("name", ""),
+                    "text": t.get("name", ""),
+                    "type_icon": "thread",
+                    "category": categories.get(p_parent_id, "") if p_parent_id else "",
+                    "category_id": p_parent_id,
+                    "category_position": cat_positions.get(p_parent_id, 9999) if p_parent_id else 9999,
+                    "type": "thread",
+                    "raw_type": t.get("type", 11),
+                    "position": parent.get("position", 9999),
+                    "is_thread": True,
+                    "thread_state": "archived" if archived else "active",
+                    "locked": bool(meta.get("locked")),
+                    "parent_id": str(t.get("parent_id")) if t.get("parent_id") else None,
+                    "parent_name": parent.get("name", "") if parent else "",
+                })
+
     # Sort channels by Discord category position, then channel position, then name
     results.sort(key=lambda c: (
         c["category_position"],
@@ -151,7 +276,10 @@ def get_guild_channels():
         c["position"],
         c["text"].lower()
     ))
-    return jsonify({"results": results})
+    payload = {"results": results}
+    if thread_load_error:
+        payload["threads_error"] = thread_load_error
+    return jsonify(payload)
 
 
 # ── Custom guild emojis (Embed Builder emoji picker) ────────────────────────
