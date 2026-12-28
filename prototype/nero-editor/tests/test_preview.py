@@ -38,6 +38,7 @@ import contextlib
 import os
 import socket
 import subprocess
+import tempfile
 import sys
 import time
 import urllib.parse
@@ -615,6 +616,16 @@ def parity_suite(browser) -> None:
     page.keyboard.press("Escape")
     page.wait_for_timeout(150)
     check("layout: Escape closes the menu", page.evaluate("window.NeroProto.menus()") == [])
+    page.click("#add-btn")
+    page.wait_for_timeout(200)
+    check("layout: the menu is a popover, not a modal",
+          page.evaluate("window.NeroProto.panel()") == "add-menu"
+          and page.evaluate("window.NeroProto.dialogOpen()") == [],
+          str(page.evaluate("window.NeroProto.dialogOpen()")))
+    page.mouse.click(700, 420)          # the preview pane: outside the panel
+    page.wait_for_timeout(250)
+    check("layout: an outside tap closes the menu", page.evaluate("window.NeroProto.panel()") is None,
+          str(page.evaluate("window.NeroProto.panel()")))
     check("layout: the payload is not on screen by default",
           page.evaluate("!document.getElementById('nero-editor').shadowRoot.getElementById('payload-json').getClientRects().length"))
     page.click("#more-btn")
@@ -748,17 +759,22 @@ def parity_suite(browser) -> None:
     area.fill("hello")
     area.evaluate("el => el.setSelectionRange(el.value.length, el.value.length)")
     page.click("#insert-emoji")
-    page.wait_for_selector("#emoji-dialog[open]")
+    page.wait_for_selector("#emoji-panel:not([hidden])")
     page.click("#emoji-grid button[data-emoji='🔥']")
     wait_expr(page, "window.NeroProto.doc().blocks[0].text.indexOf('🔥') !== -1")
     check("editing: the emoji picker inserts into the field", True)
-    page.click("#emoji-dialog button[value='close']")
+    page.click("#emoji-close")
+    page.wait_for_selector("#emoji-panel", state="hidden")
     page.click("#insert-mention")
-    page.wait_for_selector("#mention-dialog[open]")
+    page.wait_for_selector("#mention-panel:not([hidden])")
     page.click("#mention-everyone")
     wait_expr(page, "window.NeroProto.doc().blocks[0].text.indexOf('@everyone') !== -1")
     check("editing: the mention picker inserts into the field", True)
-    page.click("#mention-dialog button[value='close']")
+    # A mention is one pick, so the panel closes itself (the emoji one stays).
+    page.wait_for_selector("#mention-panel", state="hidden")
+    check("editing: the mention panel closes after one pick", True)
+    check("editing: the emoji panel stayed open for more picks",
+          page.evaluate("document.getElementById('nero-editor').shadowRoot.getElementById('emoji-panel').hidden"))
 
     # ── reset this draft (the old Clear button) ────────────────────
     blocks_before_reset = page.evaluate("window.NeroProto.doc().blocks.length")
@@ -847,15 +863,493 @@ def parity_suite(browser) -> None:
     context.close()
 
 
+
+# ═══════════════════════════════════════════════════════════════════════
+# Round 3 — space and interaction: nothing may hide what is being written
+# ═══════════════════════════════════════════════════════════════════════
+ROUND3_SIZES = [
+    (1440, 800, "1440x800"),
+    (390, 740, "390x740"),
+    (390, 420, "390x420"),
+    (320, 640, "320x640"),
+]
+
+# The pickers, in the order they are exercised.
+ROUND3_PICKERS = [
+    ("#insert-emoji", "emoji-panel", "emoji"),
+    ("#insert-mention", "mention-panel", "mention"),
+    ("#add-btn", "add-menu", "+ Add"),
+    ("#more-btn", "more-menu", "overflow menu"),
+]
+
+# A "text field type" is a distinct data-path shape in the editor.
+ROUND3_FIELD_KINDS = [
+    ('["text"]', "text block"),
+    ('["title"]', "embed title"),
+    ('["description"]', "embed description"),
+    ('["buttons"', "button label"),
+    ('["options"', "select option"),
+    ('["footer"]', "embed footer"),
+]
+
+PANEL_GEOMETRY = """
+(selector) => {
+  const host = document.getElementById('__HOST__');
+  const root = host.shadowRoot;
+  const field = root.querySelector(selector);
+  if (!field) return null;
+  const fr = field.getBoundingClientRect();
+  const panel = root.querySelector('[data-panel][data-open]');
+  const pr = panel ? panel.getBoundingClientRect() : null;
+  const line = window.NeroProto.caretLine(selector);
+  const bars = [];
+  root.querySelectorAll('.app-header, .mobile-tabs, .format-bar, .statusbar').forEach(node => {
+    const cs = getComputedStyle(node);
+    if (cs.display === 'none' || cs.visibility === 'hidden') return;
+    const r = node.getBoundingClientRect();
+    if (!r.height) return;
+    bars.push({ name: String(node.className), top: r.top, bottom: r.bottom, left: r.left, right: r.right });
+  });
+  return {
+    field: { top: fr.top, bottom: fr.bottom, left: fr.left, right: fr.right },
+    panel: pr ? { id: panel.id, top: pr.top, bottom: pr.bottom, left: pr.left, right: pr.right } : null,
+    line: line ? { top: line.top, bottom: line.bottom, left: line.left, right: line.right } : null,
+    bars: bars,
+    dialogs: Array.from(root.querySelectorAll('dialog[open]')).map(d => d.id),
+    writing: host.dataset.writing === '1',
+    active: root.activeElement ? (root.activeElement.id || root.activeElement.tagName) : null,
+    vh: window.innerHeight,
+    vw: window.innerWidth,
+  };
+}
+""".replace("__HOST__", HOST_ID)
+
+
+def overlaps(a, b) -> bool:
+    if not a or not b:
+        return False
+    return (a["left"] < b["right"] and a["right"] > b["left"]
+            and a["top"] < b["bottom"] and a["bottom"] > b["top"])
+
+
+def focus_field(page, selector: str) -> None:
+    page.evaluate(
+        """([hostId, sel]) => {
+            const root = document.getElementById(hostId).shadowRoot;
+            const el = root.querySelector(sel);
+            el.scrollIntoView({ block: 'center' });
+            el.focus();
+        }""",
+        [HOST_ID, selector],
+    )
+    page.wait_for_timeout(220)
+
+
+def round3_suite(browser) -> None:
+    for width, height, label in ROUND3_SIZES:
+        phone = width <= 980
+        context = new_context(browser, {"width": width, "height": height})
+        page = context.new_page()
+        errors = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        fresh(page)
+        load_fixture(page, "classic")
+        page.evaluate(
+            """(hostId) => {
+                const root = document.getElementById(hostId).shadowRoot;
+                root.querySelectorAll('.block-toggle').forEach(btn => {
+                    if (btn.getAttribute('aria-expanded') !== 'true') btn.click();
+                });
+            }""", HOST_ID)
+        page.wait_for_timeout(700)
+
+        fields = page.evaluate(
+            """(hostId) => {
+                const root = document.getElementById(hostId).shadowRoot;
+                const nodes = root.querySelectorAll('#blocks textarea, #blocks input');
+                const out = [];
+                for (let i = 0; i < nodes.length; i += 1) {
+                    const el = nodes[i];
+                    if (el.tagName !== 'TEXTAREA' && el.type && el.type !== 'text' && el.type !== '') continue;
+                    if (!el.getBoundingClientRect().height) continue;
+                    el.setAttribute('data-r3', 'f' + i);
+                    out.push({
+                        sel: '[data-r3="f' + i + '"]',
+                        tag: el.tagName,
+                        path: el.getAttribute('data-path') || '',
+                    });
+                }
+                return out;
+            }""", HOST_ID)
+
+        chosen = []
+        used = set()
+        for needle, kind in ROUND3_FIELD_KINDS:
+            for entry in fields:
+                if needle in entry["path"] and entry["sel"] not in used:
+                    used.add(entry["sel"])
+                    chosen.append(dict(entry, kind=kind))
+                    break
+        check(f"round 3 {label}: four text field types are on screen",
+              len(chosen) >= 4, str([c["kind"] for c in chosen]))
+
+        # Every picker, against every field type: no overlap, caret in view.
+        for button, panel_id, panel_name in ROUND3_PICKERS:
+            on_field, off_screen, over_caret, modal, panel_too_tall, missing = [], [], [], [], [], []
+            for entry in chosen:
+                focus_field(page, entry["sel"])
+                page.click(button)
+                page.wait_for_timeout(260)
+                geom = page.evaluate(PANEL_GEOMETRY, entry["sel"])
+                if not geom or not geom["panel"] or geom["panel"]["id"] != panel_id:
+                    missing.append(entry["kind"])
+                    page.keyboard.press("Escape")
+                    page.wait_for_timeout(120)
+                    continue
+                if overlaps(geom["field"], geom["panel"]):
+                    on_field.append(entry["kind"])
+                for bar in geom["bars"]:
+                    if overlaps(geom["field"], bar):
+                        on_field.append(entry["kind"] + " / " + bar["name"].split()[0])
+                if geom["line"]:
+                    if geom["line"]["bottom"] > geom["vh"] + 0.5 or geom["line"]["top"] < -0.5:
+                        off_screen.append(entry["kind"])
+                    if overlaps(geom["line"], geom["panel"]):
+                        over_caret.append(entry["kind"])
+                if geom["dialogs"]:
+                    modal.append(geom["dialogs"])
+                if phone and geom["panel"]["bottom"] - geom["panel"]["top"] > geom["vh"] * 0.5 + 4:
+                    panel_too_tall.append(round(geom["panel"]["bottom"] - geom["panel"]["top"]))
+                if phone and geom["writing"] is False:
+                    off_screen.append(entry["kind"] + " (writing mode off)")
+                page.keyboard.press("Escape")
+                page.wait_for_timeout(140)
+
+            check(f"round 3 {label}: {panel_name} opens over no field and no bar",
+                  not on_field and not missing, str(on_field + missing))
+            check(f"round 3 {label}: {panel_name} keeps the caret line on screen",
+                  not off_screen and not over_caret, str(off_screen + over_caret))
+            check(f"round 3 {label}: {panel_name} is not a modal with a backdrop",
+                  not modal, str(modal))
+            if phone:
+                check(f"round 3 {label}: {panel_name} sheet stays inside 45% of the screen",
+                      not panel_too_tall, str(panel_too_tall))
+
+        # Screenshots with the picker open, and the same frame with it closed.
+        text_entry = next((c for c in chosen if c["kind"] == "text block"), None)
+        if text_entry:
+            focus_field(page, text_entry["sel"])
+            shot(page, f"26-r3-{label}-field-focused.png")
+            page.click("#insert-emoji")
+            page.wait_for_timeout(320)
+            shot(page, f"27-r3-{label}-emoji-open.png")
+            state = page.evaluate(PANEL_GEOMETRY, text_entry["sel"])
+            check(f"round 3 {label}: the emoji picker leaves the field and caret in view",
+                  bool(state) and bool(state["panel"])
+                  and not overlaps(state["field"], state["panel"])
+                  and bool(state["line"]) and not overlaps(state["line"], state["panel"]),
+                  str(state))
+            if phone:
+                check(f"round 3 {label}: no keyboard-hungry search focus on a phone",
+                      state["active"] != "emoji-search", str(state["active"]))
+            else:
+                check("round 3 1440x800: the emoji search takes focus on a desktop",
+                      state["active"] == "emoji-search", str(state["active"]))
+            if label == "390x740":
+                # Several picks in a row, then Back closes the sheet.
+                page.click("#emoji-grid button[data-emoji='🔥']")
+                page.wait_for_timeout(250)
+                page.click("#emoji-grid button[data-emoji='✨']")
+                page.wait_for_timeout(350)
+                picks = page.evaluate(
+                    """() => ({
+                        text: window.NeroProto.doc().blocks[0].text,
+                        panel: window.NeroProto.panel(),
+                        dialogs: window.NeroProto.dialogOpen(),
+                    })""")
+                check("round 3 390x740: the emoji picker stays open for several picks",
+                      picks["panel"] == "emoji-panel" and "🔥" in picks["text"] and "✨" in picks["text"]
+                      and not picks["dialogs"], str(picks))
+                page.go_back()
+                page.wait_for_timeout(400)
+                check("round 3 390x740: Back closes the picker",
+                      page.evaluate("window.NeroProto.panel()") is None,
+                      str(page.evaluate("window.NeroProto.panel()")))
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(160)
+
+        # Typing: the field grows, the count rides along, the summary keeps
+        # its first line, and a long label never clips without a way to read it.
+        if text_entry:
+            page.evaluate(
+                """([hostId, sel]) => {
+                    const root = document.getElementById(hostId).shadowRoot;
+                    const el = root.querySelector(sel);
+                    el.focus();
+                    el.value = 'السطر الأول\\nالسطر الثاني\\nالسطر الثالث\\nالرابع\\nالخامس\\nالسادس';
+                    el.dispatchEvent(new Event('input', { bubbles: true }));
+                }""", [HOST_ID, text_entry["sel"]])
+            page.wait_for_timeout(400)
+            grown = page.evaluate(
+                """([hostId, sel]) => {
+                    const root = document.getElementById(hostId).shadowRoot;
+                    const el = root.querySelector(sel);
+                    const cs = getComputedStyle(el);
+                    return {
+                        scroll: el.scrollHeight, client: el.clientHeight,
+                        height: Math.round(el.getBoundingClientRect().height),
+                        overflow: cs.overflowY,
+                    };
+                }""", [HOST_ID, text_entry["sel"]])
+            check(f"round 3 {label}: a six-line message grows instead of scrolling inside",
+                  grown["scroll"] <= grown["client"] + 1 and grown["height"] > 90,
+                  str(grown))
+
+        summary = page.evaluate(
+            """(hostId) => {
+                const root = document.getElementById(hostId).shadowRoot;
+                const node = root.querySelector('.block-summary');
+                return node ? { text: node.textContent, dir: node.getAttribute('dir'),
+                                title: node.title, ellipsis: getComputedStyle(node).textOverflow } : null;
+            }""", HOST_ID)
+        check(f"round 3 {label}: a collapsed row summarises the first line",
+              bool(summary) and summary["text"].startswith("السطر الأول") and summary["dir"] == "auto",
+              str(summary))
+
+        # Writing mode on a phone.
+        if phone and text_entry:
+            focus_field(page, text_entry["sel"])
+            page.wait_for_timeout(320)
+            writing = page.evaluate(
+                """(hostId) => {
+                    const root = document.getElementById(hostId).shadowRoot;
+                    const host = document.getElementById(hostId);
+                    const shown = (sel) => {
+                        const node = root.querySelector(sel);
+                        if (!node) return 'missing';
+                        const cs = getComputedStyle(node);
+                        return (cs.display !== 'none' && cs.visibility !== 'hidden') ? 'shown' : 'hidden';
+                    };
+                    const bar = root.querySelector('.format-bar');
+                    const barRect = bar.getBoundingClientRect();
+                    const count = root.getElementById('writing-count');
+                    const field = root.querySelector('#blocks textarea');
+                    const own = field && field.closest('.block')
+                        ? field.closest('.block').querySelector('[data-counter-for]') : null;
+                    return {
+                        writing: host.dataset.writing === '1',
+                        head: shown('.pane-head'), tabs: shown('.mobile-tabs'), status: shown('.statusbar'),
+                        barPosition: getComputedStyle(bar).position,
+                        barTop: barRect.top, barBottom: barRect.bottom,
+                        countShown: count ? !count.hidden : false,
+                        countText: count ? count.textContent : '',
+                        blockCountShown: own ? !!own.getClientRects().length : false,
+                        blockCountText: own ? own.textContent : '',
+                        vh: window.innerHeight,
+                    };
+                }""", HOST_ID)
+            check(f"round 3 {label}: writing hides the heading, the counters and the tabs",
+                  writing["writing"] and writing["head"] == "hidden" and writing["tabs"] == "hidden"
+                  and writing["status"] == "hidden", str(writing))
+            check(f"round 3 {label}: a thin format bar sits at the bottom while writing",
+                  writing["barPosition"] == "fixed" and writing["barBottom"] > writing["vh"] - 90
+                  and writing["barBottom"] <= writing["vh"] + 1, str(writing))
+            check(f"round 3 {label}: a character count is visible beside the field",
+                  (writing["countShown"] and "/" in writing["countText"])
+                  or (writing["blockCountShown"] and "/" in writing["blockCountText"]),
+                  str((writing["countText"], writing["blockCountText"])))
+
+            before = page.evaluate(
+                """([hostId, sel]) => {
+                    const root = document.getElementById(hostId).shadowRoot;
+                    return root.querySelector(sel).getBoundingClientRect().top;
+                }""", [HOST_ID, text_entry["sel"]])
+            page.evaluate(
+                """(hostId) => {
+                    const root = document.getElementById(hostId).shadowRoot;
+                    if (root.activeElement) root.activeElement.blur();
+                }""", HOST_ID)
+            page.wait_for_timeout(500)
+            after = page.evaluate(
+                """([hostId, sel]) => {
+                    const root = document.getElementById(hostId).shadowRoot;
+                    const host = document.getElementById(hostId);
+                    return {
+                        top: root.querySelector(sel).getBoundingClientRect().top,
+                        writing: host.dataset.writing === '1',
+                    };
+                }""", [HOST_ID, text_entry["sel"]])
+            check(f"round 3 {label}: leaving the field restores the chrome in place",
+                  after["writing"] is False and abs(after["top"] - before) <= 6,
+                  f"before={before:.1f} after={after}")
+
+        # Long labels: reachable, never silently clipped.
+        label_text = "قناة الإعلانات الرسمية للسيرفر — اسم طويل جدا للاختبار"
+        page.evaluate(
+            """([hostId, text]) => {
+                const root = document.getElementById(hostId).shadowRoot;
+                const input = root.querySelector('#blocks [data-path*="label"]');
+                if (!input) return;
+                input.value = text;
+                input.dispatchEvent(new Event('input', { bubbles: true }));
+            }""", [HOST_ID, label_text])
+        page.wait_for_timeout(300)
+        if phone:
+            page.click("#tab-preview")
+            page.wait_for_timeout(400)
+        labels = page.evaluate(
+            """(hostId) => {
+                const root = document.getElementById(hostId).shadowRoot;
+                const out = { buttons: [], selects: [], docOverflow: document.documentElement.scrollWidth - window.innerWidth };
+                root.querySelectorAll('#preview .dc-button').forEach(node => {
+                    const cs = getComputedStyle(node);
+                    out.buttons.push({ text: node.textContent.trim(), title: node.title,
+                                       ellipsis: cs.textOverflow, overflow: node.scrollWidth - node.clientWidth });
+                });
+                root.querySelectorAll('#preview .dc-select').forEach(node => {
+                    out.selects.push({ text: node.textContent.trim(), title: node.title,
+                                       ellipsis: getComputedStyle(node.querySelector('.dc-select-placeholder')).textOverflow });
+                });
+                return out;
+            }""", HOST_ID)
+        long_buttons = [b for b in labels["buttons"] if len(b["text"]) > 20]
+        check(f"round 3 {label}: a long button label keeps its full text reachable",
+              bool(long_buttons) and all(b["ellipsis"] == "ellipsis" and b["title"] for b in long_buttons),
+              str(long_buttons[:2]))
+        check(f"round 3 {label}: no horizontal scroll with long Arabic labels",
+              labels["docOverflow"] <= 0, str(labels["docOverflow"]))
+        if phone:
+            page.click("#tab-edit")
+            page.wait_for_timeout(300)
+
+        check(f"round 3 {label}: no script errors during the round-3 pass", not errors,
+              "; ".join(errors)[:300])
+        page.close()
+        context.close()
+
+    # ── the caret a picker steals: insertion goes where it was ────────
+    context = new_context(browser, {"width": 1440, "height": 800})
+    page = context.new_page()
+    fresh(page)
+    add_block(page, "text")
+    page.evaluate(
+        """(hostId) => {
+            const root = document.getElementById(hostId).shadowRoot;
+            root.querySelectorAll('.block-toggle').forEach(btn => {
+                if (btn.getAttribute('aria-expanded') !== 'true') btn.click();
+            });
+        }""", HOST_ID)
+    page.wait_for_timeout(400)
+    page.locator("#blocks textarea").first.click()
+    page.locator("#blocks textarea").first.fill("hello world")
+    page.evaluate(
+        """(hostId) => {
+            const root = document.getElementById(hostId).shadowRoot;
+            const el = root.querySelector('#blocks textarea');
+            el.setSelectionRange(5, 5);
+            el.dispatchEvent(new Event('keyup', { bubbles: true }));
+        }""", HOST_ID)
+    page.click("#insert-emoji")
+    page.wait_for_selector("#emoji-panel:not([hidden])")
+    picked = page.evaluate(
+        """(hostId) => {
+            const root = document.getElementById(hostId).shadowRoot;
+            const button = root.querySelector('#emoji-grid button');
+            const emoji = button.dataset.emoji;
+            button.click();
+            return emoji;
+        }""", HOST_ID)
+    page.wait_for_timeout(300)
+    caret_state = page.evaluate(
+        """() => ({
+            text: window.NeroProto.doc().blocks[0].text,
+            panel: window.NeroProto.panel(),
+            caret: window.NeroProto.caret(),
+        })""")
+    check("round 3: a pick inserts at the caret the picker took",
+          caret_state["text"] == "hello" + picked + " world"
+          and caret_state["caret"]
+          and caret_state["caret"]["start"] == 5 + len(picked.encode("utf-16-le")) // 2,
+          f"picked={picked!r} state={caret_state}")
+    check("round 3: the field keeps focus and the picker stays open after a pick",
+          caret_state["panel"] == "emoji-panel"
+          and page.evaluate("document.getElementById('nero-editor').shadowRoot.activeElement.tagName")
+          == "TEXTAREA", str(caret_state))
+    page.close()
+    context.close()
+
+    # ── Action Sets: the server manager the old page has ──────────────
+    context = new_context(browser, {"width": 1440, "height": 800})
+    page = context.new_page()
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    fresh(page)
+    page.click("#more-btn")
+    page.wait_for_timeout(200)
+    page.click("#actionsets-btn")
+    page.wait_for_selector("#actionsets-dialog[open]")
+    check("round 3 action sets: the manager opens from the overflow menu", True)
+    set_name = "قناة الترحيب"
+    page.fill("#as-name", set_name)
+    page.evaluate(
+        """(hostId) => {
+            const root = document.getElementById(hostId).shadowRoot;
+            const area = root.querySelector('#as-actions textarea');
+            area.value = 'Welcome to the server';
+            area.dispatchEvent(new Event('input', { bubbles: true }));
+        }""", HOST_ID)
+    page.click("#as-save")
+    wait_expr(page, "window.NeroProto.actionSets().length === 1", timeout=15000)
+    created = page.evaluate("window.NeroProto.actionSets()")
+    check("round 3 action sets: creating a set writes a server row",
+          created and created[0]["name"] == set_name and created[0]["actions"] == 1, str(created))
+    check("round 3 action sets: the list shows the set and its usage",
+          "unused" in page.locator("#as-list").inner_text(), page.locator("#as-list").inner_text()[:160])
+
+    page.evaluate(
+        """(hostId) => {
+            const root = document.getElementById(hostId).shadowRoot;
+            const area = root.querySelector('#as-actions textarea');
+            area.value = 'Welcome back';
+            area.dispatchEvent(new Event('input', { bubbles: true }));
+        }""", HOST_ID)
+    page.click("#as-save")
+    page.wait_for_timeout(900)
+    check("round 3 action sets: editing updates the same row",
+          page.evaluate("window.NeroProto.actionSets().length") == 1
+          and "updated" in page.locator("#as-status").inner_text(),
+          page.locator("#as-status").inner_text())
+
+    page.click("#as-list .as-row [data-as-delete]")
+    page.wait_for_timeout(200)
+    check("round 3 action sets: delete asks once before removing",
+          page.evaluate("window.NeroProto.actionSets().length") == 1
+          and "Confirm" in page.locator("#as-list").inner_text(),
+          page.locator("#as-status").inner_text())
+    page.click("#as-list .as-row [data-as-delete]")
+    wait_expr(page, "window.NeroProto.actionSets().length === 0", timeout=15000)
+    check("round 3 action sets: the confirmed delete removes the row", True)
+    page.click("#actionsets-dialog button[value='close']")
+    check("round 3 action sets: no script errors in the manager", not errors, "; ".join(errors)[:300])
+    page.close()
+    context.close()
+
+
 def main() -> int:
     if not os.path.isfile(CHROMIUM):
         print(f"Chromium not found at {CHROMIUM}. Set CHROMIUM_EXECUTABLE.", file=sys.stderr)
         return 2
     os.makedirs(SHOTS, exist_ok=True)
 
+    # The dev server logs every request. A pipe nobody drains fills up and
+    # then the server blocks on write, which looks exactly like "the page will
+    # not load" halfway through the suite; a file has no such ceiling.
+    log_dir = tempfile.mkdtemp(prefix="nero_preview_log_")
+    server_log_path = os.path.join(log_dir, "server.log")
+    server_log = open(server_log_path, "w")
     server = subprocess.Popen(
         [sys.executable, SERVER, "--port", str(PORT), "--host", "127.0.0.1"],
-        cwd=REPO_ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        cwd=REPO_ROOT, stdout=server_log, stderr=subprocess.STDOUT)
     try:
         wait_for_port(PORT)
         with sync_playwright() as playwright:
@@ -866,6 +1360,7 @@ def main() -> int:
             shell_suite(browser)
             desktop_suite(browser)
             parity_suite(browser)
+            round3_suite(browser)
             small_screen_suite(browser, 390, 844, "390px", "08-390")
             small_screen_suite(browser, 320, 720, "320px", "09-320")
             browser.close()
@@ -873,6 +1368,13 @@ def main() -> int:
         server.terminate()
         with contextlib.suppress(subprocess.TimeoutExpired):
             server.wait(timeout=5)
+        server_log.close()
+        with contextlib.suppress(Exception):
+            with open(server_log_path) as handle:
+                tail = handle.read()[-1500:]
+            if "Traceback" in tail or " 500 " in tail:
+                print("[server log tail]")
+                print(tail)
 
     failed = [name for name, ok, _ in RESULTS if not ok]
     print()

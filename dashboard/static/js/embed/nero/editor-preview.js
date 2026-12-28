@@ -150,16 +150,24 @@
             emoji.textContent = comp.emoji.name || '';
             button.appendChild(emoji);
         }
-        button.appendChild(h('span', null, comp.label || 'Button'));
+        // The label may be a long Arabic channel name; ellipsis in CSS, the
+        // whole text in the title, and the browser picks the direction.
+        const label = h('span', null, comp.label || 'Button');
+        label.setAttribute('dir', 'auto');
+        button.title = comp.label || 'Button';
+        button.appendChild(label);
         return button;
     }
 
     function renderSelect(comp) {
         const select = h('div', 'dc-select');
-        select.appendChild(h('span', 'dc-select-placeholder', comp.placeholder || 'Make a selection'));
+        const placeholder = h('span', 'dc-select-placeholder', comp.placeholder || 'Make a selection');
+        placeholder.setAttribute('dir', 'auto');
+        select.appendChild(placeholder);
         select.appendChild(h('span', 'dc-select-caret', '▾'));
         const count = (comp.options || []).length;
-        select.title = count + ' option' + (count === 1 ? '' : 's');
+        const suffix = count + ' option' + (count === 1 ? '' : 's');
+        select.title = (comp.placeholder || 'Make a selection') + ' · ' + suffix;
         return select;
     }
 

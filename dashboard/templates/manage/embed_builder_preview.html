@@ -49,7 +49,7 @@
      data-page-module="nero-editor-preview"
      data-guild-id="{{ guild_id or '' }}"
      data-guild-name="{{ guild_name or '' }}"
-     data-page-script="{{ url_for('static', filename='js/embed/discord-markdown.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-doc.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-legacy.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-fixtures.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-preview.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-draft.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-app.js', v='20261228') }}}">
+     data-page-script="{{ url_for('static', filename='js/embed/discord-markdown.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-doc.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-legacy.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-fixtures.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-preview.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-panel.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-draft.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-app.js', v='20261228') }}}">
     <template id="nero-editor-shell">
         <link rel="stylesheet" href="{{ url_for('static', filename='css/nero-editor.css', v='20261228') }}">
 
@@ -76,14 +76,16 @@
                                 aria-haspopup="true" aria-expanded="false" aria-controls="add-menu">
                             <span aria-hidden="true">+</span> Add
                         </button>
-                        <div id="add-menu" class="menu add-menu" role="menu" aria-labelledby="add-btn" hidden></div>
+                        <div id="add-menu" class="menu add-menu ne-panel" role="menu"
+                             aria-labelledby="add-btn" data-panel="add" data-anchor="add-btn" hidden></div>
                     </div>
 
                     <div class="menu-wrap">
                         <button type="button" id="more-btn" class="btn ghost menu-dots"
                                 aria-haspopup="true" aria-expanded="false" aria-controls="more-menu"
                                 aria-label="More actions" title="More actions">⋯</button>
-                        <div id="more-menu" class="menu" role="menu" aria-label="More actions" hidden>
+                        <div id="more-menu" class="menu ne-panel" role="menu" aria-label="More actions"
+                             data-panel="more" data-anchor="more-btn" hidden>
                             <div class="menu-group">
                                 <label class="menu-field"><span>Server</span>
                                     <select id="guild-select" aria-label="Draft server"></select>
@@ -103,6 +105,7 @@
                             <div class="menu-group">
                                 <button type="button" class="menu-item" id="templates-btn">Templates…</button>
                                 <button type="button" class="menu-item" id="json-btn">JSON…</button>
+                                <button type="button" class="menu-item" id="actionsets-btn">Action Sets…</button>
                             </div>
                             <div class="menu-group">
                                 <button type="button" class="menu-item" id="copy-v2">Copy Classic to V2</button>
@@ -270,53 +273,82 @@
             </form>
         </dialog>
 
-        {# ── Mentions ────────────────────────────────────────────────────── #}
-        <dialog id="mention-dialog" aria-labelledby="mention-title">
-            <form method="dialog" class="dialog-card">
-                <h2 id="mention-title">Insert a mention</h2>
-                <label class="field">
-                    <span class="field-label">Channel</span>
-                    <select id="mention-channel" class="input"></select>
-                </label>
-                <div class="json-actions">
-                    <button type="button" class="btn secondary small" id="mention-channel-insert">Insert channel</button>
+        {# ── Mention picker: a popover on desktop, a sheet on a phone ────── #}
+        <section id="mention-panel" class="ne-panel picker-panel" data-panel="mention"
+                 data-anchor="insert-mention" role="dialog" aria-label="Insert a mention" hidden>
+            <div class="panel-head">
+                <strong>Mention</strong>
+                <button type="button" class="panel-close" id="mention-close" aria-label="Close">✕</button>
+            </div>
+            <div class="panel-scroll">
+                <div class="panel-grid">
+                    <label class="field">
+                        <span class="field-label">Channel</span>
+                        <select id="mention-channel" class="input"></select>
+                    </label>
+                    <button type="button" class="btn secondary small" id="mention-channel-insert">Insert</button>
                 </div>
-                <label class="field">
-                    <span class="field-label">Role</span>
-                    <select id="mention-role" class="input"></select>
-                </label>
-                <div class="json-actions">
-                    <button type="button" class="btn secondary small" id="mention-role-insert">Insert role</button>
+                <div class="panel-grid">
+                    <label class="field">
+                        <span class="field-label">Role</span>
+                        <select id="mention-role" class="input"></select>
+                    </label>
+                    <button type="button" class="btn secondary small" id="mention-role-insert">Insert</button>
                 </div>
-                <label class="field">
-                    <span class="field-label">User ID</span>
-                    <input id="mention-user" class="input" placeholder="17–20 digits" inputmode="numeric">
-                </label>
-                <div class="json-actions">
-                    <button type="button" class="btn secondary small" id="mention-user-insert">Insert user</button>
+                <div class="panel-grid">
+                    <label class="field">
+                        <span class="field-label">User ID</span>
+                        <input id="mention-user" class="input" placeholder="17–20 digits" inputmode="numeric">
+                    </label>
+                    <button type="button" class="btn secondary small" id="mention-user-insert">Insert</button>
+                </div>
+                <div class="panel-row">
                     <button type="button" class="btn ghost small" id="mention-everyone">@everyone</button>
                     <button type="button" class="btn ghost small" id="mention-here">@here</button>
                 </div>
                 <p class="dialog-status" id="mention-status" role="status" aria-live="polite"></p>
-                <div class="dialog-actions">
-                    <button class="btn ghost" value="close">Close</button>
-                </div>
-            </form>
-        </dialog>
+            </div>
+        </section>
 
-        {# ── Emoji ───────────────────────────────────────────────────────── #}
-        <dialog id="emoji-dialog" class="wide" aria-labelledby="emoji-title">
-            <form method="dialog" class="dialog-card wide">
-                <h2 id="emoji-title">Insert an emoji</h2>
-                <input id="emoji-search" class="input" placeholder="Search emoji" autocomplete="off">
+        {# ── Emoji picker: same panel, stays open for several picks ───────── #}
+        <section id="emoji-panel" class="ne-panel picker-panel" data-panel="emoji"
+                 data-anchor="insert-emoji" role="dialog" aria-label="Insert an emoji" hidden>
+            <div class="panel-head">
+                <input id="emoji-search" class="input" placeholder="Search emoji" autocomplete="off"
+                       aria-label="Search emoji">
+                <button type="button" class="panel-close" id="emoji-close" aria-label="Close">✕</button>
+            </div>
+            <div class="panel-scroll">
                 <div class="emoji-grid" id="emoji-grid" role="listbox" aria-label="Emoji"></div>
                 <p class="dialog-status" id="emoji-status" role="status" aria-live="polite"></p>
-                <label class="field">
-                    <span class="field-label">Paste an emoji ID or &lt;:name:id&gt;</span>
-                    <input id="emoji-raw" class="input" placeholder="<:name:123456789012345678>">
-                </label>
-                <div class="json-actions">
+                <div class="panel-row">
+                    <input id="emoji-raw" class="input" placeholder="<:name:123456789012345678>"
+                           aria-label="Emoji ID or markdown">
                     <button type="button" class="btn secondary small" id="emoji-raw-insert">Insert</button>
+                </div>
+            </div>
+        </section>
+
+        <div id="writing-count" class="writing-count" aria-live="polite" hidden></div>
+
+        {# ── Action Sets: the server-side manager the old page has ────────── #}
+        <dialog id="actionsets-dialog" class="wide" aria-labelledby="as-title">
+            <form method="dialog" class="dialog-card wide">
+                <h2 id="as-title">Action Sets</h2>
+                <p class="hint" id="as-note"></p>
+                <div id="as-list" class="as-list"></div>
+                <div class="as-form">
+                    <label class="field">
+                        <span class="field-label">Name</span>
+                        <input id="as-name" class="input" maxlength="80" autocomplete="off">
+                    </label>
+                    <div id="as-actions" class="as-actions"></div>
+                    <div class="json-actions">
+                        <button type="button" class="btn ghost small" id="as-add-action">Add action</button>
+                        <button type="button" class="btn primary small" id="as-save">Save</button>
+                        <button type="button" class="btn ghost small" id="as-new">New set</button>
+                    </div>
+                    <p class="dialog-status" id="as-status" role="status" aria-live="polite"></p>
                 </div>
                 <div class="dialog-actions">
                     <button class="btn ghost" value="close">Close</button>

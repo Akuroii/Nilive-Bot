@@ -62,6 +62,7 @@ adds are listed below.
 | Path | What it is |
 | --- | --- |
 | `docs/nero-editor/02-round2-parity.md` | Round 2: control-by-control parity table, round-trip proof, layout change, must-remove list |
+| `docs/nero-editor/03-round3-space.md` | Round 3: the one panel system, phone writing mode, autosizing, summaries, long labels, the Action Sets manager, geometry results |
 | `docs/nero-editor-audit/01-parity.md` | Old `/embed-builder` UI → API → Discord parity table |
 | `docs/nero-editor-audit/02-module-reuse.md` | Reuse/replace decision for every `dashboard/static/js/embed/*` module |
 | `docs/nero-editor-audit/03-document-model.md` | Classic vs Components V2, one envelope, extension of `model.js` |
@@ -79,6 +80,7 @@ standalone file:
 | `dashboard/static/js/embed/nero/editor-legacy.js` | The bridge between blocks and the old `embed_templates` document (templates, studio JSON, Discord payload import) |
 | `dashboard/static/js/embed/nero/editor-fixtures.js` | The mock fixtures (classic, role buttons, action menus, nested 40, …) |
 | `dashboard/static/js/embed/nero/editor-preview.js` | Renders **only** the serialized payload |
+| `dashboard/static/js/embed/nero/editor-panel.js` | The one floating-panel system: popovers on a desktop, sheets on a phone, geometry only |
 | `dashboard/static/js/embed/nero/editor-draft.js` | IndexedDB drafts: per (guild, format), attachment bytes included |
 | `dashboard/static/js/embed/nero/editor-app.js` | Page module: mounts the editor into a shadow root, `init`/`destroy` |
 | `dashboard/static/css/nero-editor.css` | The editor's own sheet, loaded **inside** that shadow root |
@@ -197,6 +199,25 @@ dashboard's own topbar, and the menus open above them.
 - **Undo/redo** (menu + `Ctrl+Z` / `Ctrl+Shift+Z`), **duplicate** for blocks and
   items, a **formatting toolbar** that acts on the focused field, and mention /
   emoji pickers (unicode, server emoji, app emoji, raw `<:name:id>`).
+- **One picker system** (`editor-panel.js`) for `+ Add`, `⋯`, emoji and mention:
+  a popover anchored to its button on a desktop (no backdrop, never over the
+  field being written), a bottom sheet capped at 45% of the *visual* viewport on
+  a phone, with the field scrolled clear of it. Closes on an outside tap,
+  Escape or Back. Insertion goes to the saved caret, the emoji picker stays
+  open for several picks, and a phone never raises the keyboard for its search
+  box.
+- **Writing mode on a phone:** while a field has focus the heading, the budget
+  counters, the status bar and the Edit/Preview tabs step aside, a thin format
+  bar sits at the keyboard edge, and a character count rides beside the field.
+  Leaving the field restores all of it without moving the text.
+- **Text areas grow with the message** (no inner scroll for short and medium
+  messages); **collapsed rows summarise the first line** with `dir="auto"`, so
+  an Arabic row is not truncated from the wrong side; long labels (selects,
+  role and channel names, buttons) wrap or ellipsise with the full text in a
+  `title`.
+- **Action Sets manager** against the old page's own API: create, edit and
+  delete server rows, with live usage counts and a two-tap delete that sends
+  `force` when a set is still referenced.
 
 ## Preview acceptance tests
 
@@ -236,12 +257,22 @@ check runs as a signed-out visitor. It checks, at 1440 / 390 / 320:
   per-file refusal; undo/redo, duplicate, reset (two-step), emoji and mention
   insertion; V2 refuses `embed_templates` with its storage reason; phone header
   is one row. Full table: `docs/nero-editor/02-round2-parity.md`.
+- **round 3 space and interaction:** at 1440x800, 390x740, 390x420 and
+  320x640, for each of the four pickers and each text field type, the focused
+  field's rectangle intersects neither the panel nor any fixed bar, and the
+  caret line is on screen and over no panel; the phone sheet never exceeds 45%
+  of the screen; no picker is a modal with a backdrop; emoji stays open for
+  several picks and Back closes it; writing mode hides the chrome and restores
+  it in place; six lines grow the field instead of scrolling it; a collapsed
+  row keeps its first line; long Arabic labels stay reachable with no
+  horizontal scroll; the Action Sets manager creates, edits and deletes through
+  the API. Full table and geometry results: `docs/nero-editor/03-round3-space.md`.
 
 Exact command used here (this sandbox has no browser; see the note below):
 
 ```bash
 LD_LIBRARY_PATH=/tmp/nssstub .venv/bin/python prototype/nero-editor/tests/test_preview.py
-# 125 passed, 0 failed   — exit 0, ~85 s
+# 244 passed, 0 failed   — exit 0, ~3 min (round 3 adds four viewports)
 ```
 
 One implementation detail the shell forced: Playwright's
@@ -329,6 +360,8 @@ All of them are the real page inside the dashboard shell (sidebar + topbar).
 | `23-round2-desktop-editor.png` | 1440: the round-2 layout (after) |
 | `24-round2-390-add-menu.png` | 390: the grouped `+ Add` menu |
 | `25-round2-390-editor.png` | 390: the compact bar (after) |
+| `26-r3-<size>-field-focused.png` | the field being written, picker still closed (before) |
+| `27-r3-<size>-emoji-open.png` | the same frame with the emoji picker open (after) |
 
 The headless container has **no emoji font**, so emoji glyphs render as
 boxes in the screenshots; the payload and layout are unaffected.
@@ -344,19 +377,24 @@ boxes in the screenshots; the payload and layout are unaffected.
    consulted; discord.py 2.7.1 has neither Collapsible nor Overflow).
 3. **Custom-id rewrite for V2** is designed (keep the post-send PATCH away
    from the tree) but not implemented — there is no send path.
-4. **Guild-level Action Set create/edit/delete** is not reimplemented. The new
-   editor imports the server's sets read-only ("Attach server Action Sets") and
-   keeps its own in the document; the old page's manager still lives at
-   `/embed-builder`. See `02-round2-parity.md` §7.
+4. **Action Sets linking to a menu option** is still a copy, not a reference:
+   round 3 rebuilds the manager (create/edit/delete with usage counts) but an
+   option's Action Set is snapshotted into the draft by "Attach server Action
+   Sets". Wiring `action_set_id` through the send path belongs to the send
+   stage. See `03-round3-space.md` §7.
 5. **V2 templates.** Nothing V2 is written to `embed_templates`; the dialog
    disables Save in V2 and names the storage it would need (new table, or a
    `format` column). Schema changes are out of scope for this stage.
 4. **Attachment upload to Discord** is not exercised; the preview only
    persists bytes locally.
-5. **Undo/redo, template CRUD, JSON import, emoji/mention pickers** are not in
-   the preview (listed as out of scope in the parity table).
+5. **The phone keyboard itself.** Headless Chromium has no on-screen keyboard,
+   so 390x420 is a *simulated* keyboard viewport. The layout is proven against
+   a 420 px tall visual viewport and against `visualViewport` events, but the
+   real keyboard, its animation and its effect on `visualViewport` on iOS and
+   Android are unverified until the owner opens the preview on a phone.
 6. **A11y and phone checks** are automated only for the tested paths
-   (tabs, scroll, overflow); no screen-reader or real-device pass was run.
+   (tabs, scroll, overflow, focus); no screen-reader or real-device pass was
+   run.
 7. **Real Discord guild data** is not used: role/channel lists are the mock
    fixtures, clearly labelled. Guild id/name are the session's when signed in,
    otherwise the fixed preview guild (`Nero Preview Server`).

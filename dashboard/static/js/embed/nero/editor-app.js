@@ -26,6 +26,7 @@
 
     const D = window.NeroDoc;
     const L = window.NeroLegacy;
+    const NP = window.NeroPanel;
     const F = window.NeroFixtures;
     const P = window.NeroPreview;
 
@@ -110,8 +111,13 @@
             verified: false,
         },
         focused: null,
+        caret: null,               // {el, start, end} — survives a picker stealing focus
+        writing: false,
         templates: [],
         jsonTab: 'import',
+        actionSets: [],            // server-side manager rows
+        asEditing: null,
+        asDraft: { name: '', actions: [] },
     };
 
     function resetState() {
@@ -137,8 +143,13 @@
             verified: false,
         };
         state.focused = null;
+        state.caret = null;
+        state.writing = false;
         state.templates = [];
         state.jsonTab = 'import';
+        state.actionSets = [];
+        state.asEditing = null;
+        state.asDraft = { name: '', actions: [] };
     }
 
     // ── small helpers ────────────────────────────────────────────
@@ -306,7 +317,11 @@
         button.dataset.arr = JSON.stringify(path);
         button.dataset.index = index;
         button.appendChild(h('span', 'caret', '▾'));
-        button.appendChild(h('span', 'item-title-text', label));
+        const text = h('span', 'item-title-text', label);
+        text.setAttribute('dir', 'auto');
+        text.title = label;
+        button.title = label;
+        button.appendChild(text);
         return button;
     }
 
@@ -820,8 +835,13 @@
         toggle.appendChild(h('span', 'caret', open ? '▾' : '▸'));
         const typeInfo = D.BLOCK_TYPES[block.type] || {};
         toggle.appendChild(h('span', 'type-chip', typeInfo.short || typeInfo.label || block.type));
-        const summary = h('span', 'block-summary', D.describe(block, state.doc));
+        // Summaries are the first line of the block, in its own direction:
+        // Arabic rows must not be truncated from the wrong side.
+        const summaryText = D.describe(block, state.doc);
+        const summary = h('span', 'block-summary', summaryText);
         summary.dataset.summaryFor = block.id;
+        summary.title = summaryText;
+        summary.setAttribute('dir', 'auto');
         toggle.appendChild(summary);
         head.appendChild(toggle);
 
@@ -854,12 +874,17 @@
             return;
         }
         state.doc.blocks.forEach(block => container.appendChild(renderBlock(block, 0)));
+        autosizeAll();
     }
 
     function updateSummaries() {
         root.querySelectorAll('[data-summary-for]').forEach(node => {
             const found = findBlock(node.dataset.summaryFor);
-            if (found) node.textContent = D.describe(found.block, state.doc);
+            if (found) {
+                const text = D.describe(found.block, state.doc);
+                node.textContent = text;
+                node.title = text;
+            }
         });
         root.querySelectorAll('[data-counter-for]').forEach(node => {
             if (typeof node.updateCount === 'function') node.updateCount();
@@ -1258,10 +1283,255 @@
         commit();
     }
 
+    // ── server Action Sets manager ───────────────────────────────
+    // Same rows, same limits and same API as the old page: name plus up to
+    // ten send_message actions of 2000 characters each. Usage counts come
+    // from the list endpoint; a set that is still referenced is deleted with
+    // force=1 exactly like the old manager does.
+    function actionDraftFrom(actions) {
+        return (actions || []).map(action => ({
+            type: 'send_message',
+            message: action.message || '',
+            public: action.public === true,
+            allowRoleMentions: action.allow_role_mentions === true,
+        }));
+    }
+
+    function newActionSetDraft() {
+        editActionSet(null);
+    }
+
+    function editActionSet(set) {
+        state.asEditing = set ? set.id : null;
+        state.asDraft = {
+            name: set ? set.name || '' : '',
+            actions: set && (set.actions || []).length
+                ? actionDraftFrom(set.actions)
+                : [{ type: 'send_message', message: '', public: false, allowRoleMentions: false }],
+        };
+        $('as-name').value = state.asDraft.name;
+        renderAsDraft();
+        $('as-status').textContent = set
+            ? 'Editing "' + (set.name || 'Action Set') + '"'
+            : 'New Action Set';
+    }
+
+    function renderAsDraft() {
+        const box = $('as-actions');
+        if (!box) return;
+        box.textContent = '';
+        state.asDraft.actions.forEach((action, index) => {
+            if (!action.allowRoleMentions) action.allowRoleMentions = false;
+            const card = h('div', 'as-action');
+            card.dataset.actionIndex = String(index);
+            const head = h('div', 'panel-row');
+            head.appendChild(h('span', 'hint', 'Action ' + (index + 1)));
+            const publicLabel = h('label', 'check-inline');
+            const publicBox = document.createElement('input');
+            publicBox.type = 'checkbox';
+            publicBox.checked = action.public === true;
+            publicBox.addEventListener('change', () => { action.public = publicBox.checked; });
+            publicLabel.appendChild(publicBox);
+            publicLabel.appendChild(document.createTextNode(' Public'));
+            head.appendChild(publicLabel);
+            const remove = h('button', 'btn ghost small', 'Remove');
+            remove.type = 'button';
+            remove.dataset.asRemove = String(index);
+            remove.addEventListener('click', () => {
+                state.asDraft.actions.splice(index, 1);
+                if (!state.asDraft.actions.length) {
+                    state.asDraft.actions.push({ type: 'send_message', message: '', public: false, allowRoleMentions: false });
+                }
+                renderAsDraft();
+            });
+            head.appendChild(remove);
+            const area = document.createElement('textarea');
+            area.className = 'input';
+            area.rows = 3;
+            area.maxLength = 2000;
+            area.value = action.message || '';
+            area.setAttribute('dir', 'auto');
+            area.setAttribute('aria-label', 'Action ' + (index + 1) + ' message');
+            area.dataset.asMessage = String(index);
+            const meta = h('span', 'hint', (action.message || '').length + ' / 2000');
+            area.addEventListener('input', () => {
+                action.message = area.value;
+                meta.textContent = area.value.length + ' / 2000';
+                autosize(area);
+            });
+            card.append(head, area, meta);
+            box.appendChild(card);
+            autosize(area);
+        });
+    }
+
+    function renderActionSetsList() {
+        const list = $('as-list');
+        if (!list) return;
+        list.textContent = '';
+        $('as-note').textContent = state.actionSets.length
+            ? state.actionSets.length + ' set' + (state.actionSets.length === 1 ? '' : 's') + ' on this server'
+            : 'No Action Sets on this server yet.';
+        if (!state.actionSets.length) {
+            list.appendChild(h('p', 'hint', 'Create one below; every menu option on this server can use it.'));
+            return;
+        }
+        state.actionSets.forEach(set => {
+            const row = h('div', 'as-row');
+            row.dataset.setId = set.id;
+            const name = h('strong', null, set.name || 'Action Set');
+            name.title = set.name || '';
+            name.setAttribute('dir', 'auto');
+            const count = (set.actions || []).length;
+            const used = Number(set.in_use_count) || 0;
+            const meta = h('span', 'hint',
+                count + ' msg' + (count === 1 ? '' : 's') +
+                (used ? ' · ' + used + ' live option' + (used === 1 ? '' : 's') : ' · unused'));
+            const refs = Array.isArray(set.referencing_message_ids) ? set.referencing_message_ids : [];
+            meta.title = used && refs.length
+                ? 'Referenced by message ' + refs.join(', ')
+                : (used ? 'Live in ' + used + ' option(s)' : 'Not used by any saved message');
+            const edit = h('button', 'btn ghost small', 'Edit');
+            edit.type = 'button';
+            edit.dataset.asEdit = set.id;
+            edit.addEventListener('click', () => editActionSet(set));
+            const remove = h('button', 'btn ghost small', 'Delete');
+            remove.type = 'button';
+            remove.dataset.asDelete = set.id;
+            remove.addEventListener('click', () => deleteActionSet(set, remove));
+            row.append(name, meta, edit, remove);
+            list.appendChild(row);
+        });
+    }
+
+    async function loadActionSets() {
+        const status = $('as-status');
+        try {
+            const data = await apiJson(API + '/action-sets');
+            state.actionSets = Array.isArray(data.action_sets) ? data.action_sets : [];
+            renderActionSetsList();
+            return true;
+        } catch (error) {
+            state.actionSets = [];
+            renderActionSetsList();
+            if (status) status.textContent = 'Could not load Action Sets: ' + error.message;
+            return false;
+        }
+    }
+
+    async function openActionSets() {
+        openDialog('actionsets-dialog');
+        $('as-status').textContent = '';
+        renderActionSetsList();
+        editActionSet(null);
+        await loadActionSets();
+    }
+
+    function collectActionDraft() {
+        const name = ($('as-name').value || '').trim();
+        if (!name) {
+            $('as-status').textContent = 'Name is required.';
+            $('as-name').focus();
+            return null;
+        }
+        const actions = state.asDraft.actions.map(action => ({
+            type: 'send_message',
+            message: action.message || '',
+            public: action.public === true,
+            allow_role_mentions: action.allowRoleMentions === true,
+        }));
+        if (!actions.length) {
+            $('as-status').textContent = 'Add at least one action.';
+            return null;
+        }
+        for (let i = 0; i < actions.length; i += 1) {
+            if (!actions[i].message.trim()) {
+                $('as-status').textContent = 'Action ' + (i + 1) + ' has no message.';
+                return null;
+            }
+            if (actions[i].message.length > 2000) {
+                $('as-status').textContent = 'Action ' + (i + 1) + ' is over 2000 characters.';
+                return null;
+            }
+        }
+        return { name: name, actions: actions };
+    }
+
+    async function saveActionSet() {
+        const body = collectActionDraft();
+        if (!body) return;
+        const editing = state.asEditing;
+        const button = $('as-save');
+        const status = $('as-status');
+        button.disabled = true;
+        status.textContent = 'Saving…';
+        try {
+            const url = API + '/action-sets' + (editing ? '/' + encodeURIComponent(editing) : '');
+            const data = await apiJson(url, {
+                method: editing ? 'PUT' : 'POST',
+                body: JSON.stringify(body),
+            });
+            if (data && data.action_set && data.action_set.id) state.asEditing = data.action_set.id;
+            await loadActionSets();
+            const saved = state.actionSets.find(set => set.id === state.asEditing);
+            editActionSet(saved || null);
+            status.textContent = editing ? 'Action Set updated.' : 'Action Set created.';
+        } catch (error) {
+            status.textContent = 'Save failed: ' + error.message;
+        } finally {
+            button.disabled = false;
+        }
+    }
+
+    async function deleteActionSet(set, button) {
+        const status = $('as-status');
+        // Two taps, no modal: the first only arms the button.
+        if (!button.dataset.armed) {
+            button.dataset.armed = '1';
+            button.textContent = 'Confirm';
+            setTimeout(() => {
+                if (!button.isConnected) return;
+                delete button.dataset.armed;
+                button.textContent = 'Delete';
+            }, 4000);
+            const used = Number(set.in_use_count) || 0;
+            status.textContent = used
+                ? 'Tap Confirm to delete "' + (set.name || '') + '" and clear ' + used + ' live reference(s).'
+                : 'Tap Confirm to delete "' + (set.name || '') + '".';
+            return;
+        }
+        delete button.dataset.armed;
+        button.disabled = true;
+        status.textContent = 'Deleting…';
+        const force = (Number(set.in_use_count) || 0) > 0;
+        try {
+            await apiJson(API + '/action-sets/' + encodeURIComponent(set.id) + (force ? '?force=1' : ''), {
+                method: 'DELETE',
+            });
+            if (state.asEditing === set.id) state.asEditing = null;
+            await loadActionSets();
+            if (!state.asEditing) editActionSet(null);
+            status.textContent = 'Deleted "' + (set.name || '') + '"' +
+                (force ? ' and cleared its references.' : '.');
+        } catch (error) {
+            status.textContent = 'Delete failed: ' + error.message;
+            button.disabled = false;
+            button.textContent = 'Delete';
+        }
+    }
+
+    function addActionDraft() {
+        if (state.asDraft.actions.length >= 10) {
+            $('as-status').textContent = 'An Action Set holds at most 10 actions.';
+            return;
+        }
+        state.asDraft.actions.push({ type: 'send_message', message: '', public: false, allowRoleMentions: false });
+        renderAsDraft();
+    }
+
     // The old page keeps Action Sets server-side and snapshots the ones a
-    // template needs. The new editor keeps them in the document; this copies
-    // the server's sets in (read-only) so a menu can point at one without
-    // this stage writing to the action_sets table.
+    // template needs. This copies the server's sets into the draft so a menu
+    // can point at one; the manager above writes the server rows.
     async function attachGuildActionSets() {
         let data;
         try {
@@ -1666,23 +1936,66 @@
         toast('V2 draft created from Classic — the Classic draft is unchanged');
     }
 
-    // ── menus ────────────────────────────────────────────────────
+    // ── floating panels (menus + pickers) ────────────────────────
+    // One system for + Add, ⋯, emoji and mention (editor-panel.js owns the
+    // geometry). Menus became popovers/sheets like the pickers, so nothing
+    // opens a backdrop over the message any more.
+    const PANEL_ANCHORS = { 'add-menu': 'add-btn', 'more-menu': 'more-btn' };
+
+    function focusedFieldRect() {
+        const el = focusedField();
+        return el ? el.getBoundingClientRect() : null;
+    }
+
+    function openPanel(id, anchorId, options) {
+        options = options || {};
+        if ($('developer-menu')) $('developer-menu').hidden = true;
+        const el = NP.show(id, {
+            anchor: anchorId ? $(anchorId) : null,
+            fieldRect: options.fieldRect || focusedFieldRect,
+        });
+        // The sheet takes the bottom of a phone screen. Move the field being
+        // written into the free band above it before anything is inserted.
+        const field = focusedField() || (state.caret && state.caret.el);
+        if (el && field) {
+            requestAnimationFrame(() => { NP.layout(); settleField(field); });
+        }
+        return el;
+    }
+
+    function panelOpen(id) {
+        if (id === 'developer-menu') {
+            const node = $('developer-menu');
+            return !!(node && !node.hidden);
+        }
+        return NP.current() === id;
+    }
+
     function setMenu(id, open) {
-        const menu = $(id);
-        if (!menu) return;
-        menu.hidden = !open;
-        const trigger = $(MENUS[id]);
-        if (trigger) trigger.setAttribute('aria-expanded', String(open));
+        if (id === 'developer-menu') {
+            const node = $(id);
+            if (node) node.hidden = !open;
+            const trigger = $('developer-btn');
+            if (trigger) trigger.setAttribute('aria-expanded', String(open));
+            return;
+        }
+        if (open) openPanel(id, PANEL_ANCHORS[id]);
+        else if (NP.current() === id) NP.close();
     }
 
     function closeMenus(exceptId) {
-        Object.keys(MENUS).forEach(id => {
-            if (id !== exceptId) setMenu(id, false);
+        if (NP.current() && NP.current() !== exceptId) NP.close();
+        if (exceptId !== 'developer-menu' && $('developer-menu')) $('developer-menu').hidden = true;
+        Object.keys(PANEL_ANCHORS).forEach(id => {
+            if (id === exceptId) return;
+            const trigger = $(PANEL_ANCHORS[id]);
+            if (trigger) trigger.setAttribute('aria-expanded', 'false');
         });
     }
 
     function openDialog(id) {
         closeMenus();
+        NP.close();
         const dialog = $(id);
         if (!dialog) return null;
         if (!dialog.open) dialog.showModal();
@@ -2000,49 +2313,317 @@
         openDialog('developer-dialog');
     }
 
-    // ── formatting, mentions, emoji ──────────────────────────────
+    // ── writing mode, caret visibility, autosize ─────────────────
+    function isTextField(el) {
+        if (!el) return false;
+        if (el.tagName === 'TEXTAREA') return true;
+        if (el.tagName !== 'INPUT') return false;
+        return ['text', 'url', ''].includes(el.type);
+    }
+
     function focusedField() {
+        const live = root.activeElement;
+        if (fieldInBlocks(live)) return live;
         const el = state.focused;
-        if (!el || !root.contains(el)) return null;
-        if (el.tagName !== 'TEXTAREA' && el.tagName !== 'INPUT') return null;
-        if (el.tagName === 'INPUT' && !['text', 'url', ''].includes(el.type)) return null;
+        if (!el || !root.contains(el) || !isTextField(el)) return null;
         return el;
     }
 
+    // Only the message body is an insert target. The pickers have their own
+    // search boxes and the Action Sets dialog its own textareas; typing in
+    // those must never capture the caret.
+    function fieldInBlocks(el) {
+        const blocks = $('blocks');
+        return !!(el && blocks && blocks.contains(el) && isTextField(el));
+    }
+
+    // The field a snippet belongs to: the focused one, or the last one the
+    // caret sat in. Picking an emoji moves focus to a button, not the intent.
+    function caretField() {
+        const live = root.activeElement;
+        if (fieldInBlocks(live)) return live;
+        const saved = state.caret && state.caret.el;
+        if (saved && fieldInBlocks(saved)) return saved;
+        return focusedField();
+    }
+
+    function rememberCaret(el) {
+        if (!fieldInBlocks(el)) return;
+        let start = null;
+        let end = null;
+        try {
+            start = el.selectionStart;
+            end = el.selectionEnd;
+        } catch (error) {
+            /* input type without selection support */
+        }
+        state.caret = { el: el, start: start, end: end };
+    }
+
+    function caretRange(el) {
+        const value = el.value || '';
+        const live = root.activeElement === el;
+        const saved = state.caret && state.caret.el === el ? state.caret : null;
+        let start = live ? el.selectionStart : (saved ? saved.start : null);
+        let end = live ? el.selectionEnd : (saved ? saved.end : null);
+        if (typeof start !== 'number') start = value.length;
+        if (typeof end !== 'number') end = start;
+        return {
+            start: Math.min(start, value.length),
+            end: Math.min(Math.max(end, start), value.length),
+        };
+    }
+
+    // Grows a textarea with its content so short and medium messages never
+    // scroll inside the field.
+    function autosize(el) {
+        if (!el || el.tagName !== 'TEXTAREA' || !root.contains(el)) return;
+        el.style.height = 'auto';
+        const cap = Math.max(140, Math.round(window.innerHeight * 0.6));
+        const wanted = Math.max(el.scrollHeight + 2, 68);
+        el.style.height = Math.min(wanted, cap) + 'px';
+        el.style.overflowY = wanted > cap ? 'auto' : 'hidden';
+    }
+
+    function autosizeAll() {
+        root.querySelectorAll('#blocks textarea').forEach(autosize);
+    }
+
+    // Where the caret line actually is, measured with an invisible mirror so
+    // it works for wrapped Arabic too.
+    function fieldCaretRect(el, offset) {
+        const rect = el.getBoundingClientRect();
+        if (!rect.width) {
+            return { top: rect.top, bottom: rect.bottom, left: rect.left, right: rect.right };
+        }
+        const style = getComputedStyle(el);
+        const value = el.value || '';
+        const at = typeof offset === 'number' ? Math.max(0, Math.min(offset, value.length)) : value.length;
+        const mirror = document.createElement('div');
+        mirror.setAttribute('aria-hidden', 'true');
+        mirror.style.cssText = 'position:fixed;left:0;top:0;visibility:hidden;pointer-events:none;' +
+            'white-space:pre-wrap;overflow-wrap:break-word;word-break:break-word;box-sizing:border-box;' +
+            'width:' + rect.width + 'px;font:' + style.font + ';letter-spacing:' + style.letterSpacing +
+            ';line-height:' + style.lineHeight + ';padding:' + style.padding + ';border:' + style.border + ';';
+        mirror.dir = style.direction || 'auto';
+        mirror.textContent = value.slice(0, at);
+        const marker = document.createElement('span');
+        marker.textContent = '\u200b';
+        mirror.appendChild(marker);
+        document.body.appendChild(mirror);
+        const mirrorRect = mirror.getBoundingClientRect();
+        const markerRect = marker.getBoundingClientRect();
+        document.body.removeChild(mirror);
+        const lineHeight = parseFloat(style.lineHeight) || 20;
+        const top = rect.top + (markerRect.top - mirrorRect.top) - el.scrollTop;
+        return { top: top, bottom: top + lineHeight, left: rect.left, right: rect.right, lineHeight: lineHeight };
+    }
+
+    function panelHeight() {
+        const css = getComputedStyle(host);
+        const sheet = parseFloat(css.getPropertyValue('--ne-sheet-h')) || 0;
+        const pop = parseFloat(css.getPropertyValue('--ne-panel-h')) || 0;
+        return NP.isPhone() ? sheet : 0;
+    }
+
+    // Nothing pinned to the top of the screen may sit on the caret either.
+    function topGuard() {
+        let guard = 10;
+        const header = root.querySelector('.app-header');
+        if (header) {
+            const cs = getComputedStyle(header);
+            if (cs.display !== 'none' && cs.visibility !== 'hidden') {
+                guard = Math.max(guard, Math.round(header.getBoundingClientRect().bottom) + 6);
+            }
+        }
+        const bar = root.querySelector('.format-bar');
+        if (bar && !state.writing) {
+            const cs = getComputedStyle(bar);
+            if (cs.display !== 'none' && cs.position !== 'fixed') {
+                guard = Math.max(guard, Math.round(bar.getBoundingClientRect().bottom) + 6);
+            }
+        }
+        return guard;
+    }
+
+    // How much of the bottom of the screen is covered by chrome that stays put:
+    // the status bar, the writing toolbar, the open sheet.
+    function bottomReserve() {
+        let reserve = 0;
+        ['.statusbar', '.format-bar'].forEach(selector => {
+            const node = root.querySelector(selector);
+            if (!node) return;
+            const cs = getComputedStyle(node);
+            if (cs.display === 'none' || cs.visibility === 'hidden') return;
+            if (cs.position !== 'fixed' && cs.position !== 'sticky') return;
+            reserve = Math.max(reserve, window.innerHeight - Math.round(node.getBoundingClientRect().top));
+        });
+        return reserve;
+    }
+
+    // Scroll only as far as needed to keep the field and its caret clear of
+    // every fixed bar and of the open panel.
+    function keepFieldVisible(el, offset) {
+        if (!el) return;
+        let line = null;
+        try {
+            line = fieldCaretRect(el, typeof offset === 'number' ? offset : (el.value || '').length);
+        } catch (error) {
+            line = el.getBoundingClientRect();
+        }
+        const box = el.getBoundingClientRect();
+        const toolbar = (state.writing && !(NP && NP.current())) ? 56 : 0;
+        const reserve = Math.max(bottomReserve(), panelHeight() + toolbar);
+        const room = window.innerHeight - reserve - 10;
+        const guard = topGuard();
+        if (box.height <= room - guard && box.bottom > room) {
+            window.scrollBy(0, Math.ceil(box.bottom - room));
+        } else if (line.bottom > room) {
+            window.scrollBy(0, Math.ceil(line.bottom - room));
+        } else if (box.top < guard) {
+            window.scrollBy(0, Math.floor(box.top - guard));
+        } else if (line.top < guard) {
+            window.scrollBy(0, Math.floor(line.top - guard));
+        }
+        layoutWritingCount();
+    }
+
+    function layoutWritingCount() {
+        const badge = $('writing-count');
+        if (!badge) return;
+        const el = state.writing ? caretField() : null;
+        if (!el) {
+            badge.hidden = true;
+            return;
+        }
+        // A block textarea already prints its own "56 / 2000" under the field;
+        // floating a second one over the block header is only clutter.
+        const block = el.closest ? el.closest('.block') : null;
+        const own = block ? block.querySelector('[data-counter-for]') : null;
+        if (own && own.textContent.trim()) {
+            badge.hidden = true;
+            return;
+        }
+        const value = el.value || '';
+        const limit = el.maxLength > 0 ? el.maxLength : 2000;
+        badge.textContent = value.length + ' / ' + limit;
+        badge.classList.toggle('over', limit > 0 && value.length > limit);
+        const rect = el.getBoundingClientRect();
+        const width = badge.offsetWidth || 64;
+        const left = Math.max(6, Math.min(rect.right - width, window.innerWidth - width - 6));
+        const above = rect.top - 24;
+        badge.hidden = false;
+        badge.style.left = Math.round(left) + 'px';
+        badge.style.top = Math.round(above > 4 ? above : rect.top + 4) + 'px';
+    }
+
+    // Layout moves in more than one frame (chrome hides, the sheet measures,
+    // the toolbar steps aside), so the scroll is settled over a few passes
+    // instead of hoping one is enough.
+    function settleField(el) {
+        if (!el) return;
+        let pass = 0;
+        const step = () => {
+            keepFieldVisible(el);
+            pass += 1;
+            if (pass < 3) requestAnimationFrame(step);
+        };
+        requestAnimationFrame(step);
+        setTimeout(() => keepFieldVisible(el), 280);
+    }
+
+    function enterWriting(el) {
+        if (!NP.isPhone() || state.writing) return;
+        const before = el.getBoundingClientRect().top;
+        state.writing = true;
+        host.dataset.writing = '1';
+        layoutWritingCount();
+        requestAnimationFrame(() => {
+            const after = el.getBoundingClientRect().top;
+            if (Math.abs(after - before) > 1) window.scrollBy(0, Math.round(after - before));
+            settleField(el);
+        });
+    }
+
+    function exitWriting() {
+        if (!state.writing) return;
+        const el = caretField();
+        const before = el ? el.getBoundingClientRect().top : 0;
+        state.writing = false;
+        delete host.dataset.writing;
+        const badge = $('writing-count');
+        if (badge) badge.hidden = true;
+        requestAnimationFrame(() => {
+            if (!el) return;
+            const after = el.getBoundingClientRect().top;
+            if (Math.abs(after - before) > 1) window.scrollBy(0, Math.round(after - before));
+        });
+    }
+
+    // Writing mode ends when the writing session does: a dialog opened, or the
+    // owner tapped something that is not the field, the toolbar or a picker.
+    function keepsWriting(el) {
+        if (!el || !root.contains(el)) return false;
+        if (fieldInBlocks(el)) return true;
+        if (!el.closest) return false;
+        return !!(el.closest('.format-bar') || el.closest('[data-panel]') || el.closest('.app-header')
+            || el.closest('.mobile-tabs') || el.closest('.statusbar'));
+    }
+
+    function maybeExitWriting() {
+        if (!state.writing) return;
+        if (root.querySelector('dialog[open]')) { exitWriting(); return; }
+        if (keepsWriting(root.activeElement)) return;
+        if (NP.current()) return;      // a picker is open: stay in writing layout
+        exitWriting();
+    }
+
+    function onCaretMove(event) {
+        const el = event.target;
+        if (!fieldInBlocks(el)) return;
+        rememberCaret(el);
+        if (state.writing) layoutWritingCount();
+    }
+
+    // ── formatting, mentions, emoji ──────────────────────────────
     function insertSnippet(text, selectFrom, selectTo) {
-        const el = focusedField();
+        const el = caretField();
         if (!el) {
             toast('Open a block and put the cursor in a text field first');
             return false;
         }
         const value = el.value || '';
-        const start = typeof el.selectionStart === 'number' ? el.selectionStart : value.length;
-        const end = typeof el.selectionEnd === 'number' ? el.selectionEnd : start;
-        el.value = value.slice(0, start) + text + value.slice(end);
+        const range = caretRange(el);
+        el.value = value.slice(0, range.start) + text + value.slice(range.end);
         el.dispatchEvent(new Event('input', { bubbles: true }));
-        el.focus();
-        const from = start + (selectFrom === undefined ? text.length : selectFrom);
-        const to = start + (selectTo === undefined ? text.length : selectTo);
+        try {
+            el.focus({ preventScroll: true });
+        } catch (error) {
+            el.focus();
+        }
+        const from = range.start + (selectFrom === undefined ? text.length : selectFrom);
+        const to = range.start + (selectTo === undefined ? text.length : selectTo);
         try {
             el.setSelectionRange(from, to);
         } catch (error) {
             /* input type without selection support */
         }
+        rememberCaret(el);
+        autosize(el);
+        settleField(el);
         return true;
     }
 
     function applyFormat(kind) {
         const markers = FORMATS[kind];
         if (!markers) return;
-        const el = focusedField();
+        const el = caretField();
         if (!el) {
             toast('Open a block and put the cursor in a text field first');
             return;
         }
-        const value = el.value || '';
-        const start = typeof el.selectionStart === 'number' ? el.selectionStart : value.length;
-        const end = typeof el.selectionEnd === 'number' ? el.selectionEnd : start;
-        const selected = value.slice(start, end);
+        const range = caretRange(el);
+        const selected = (el.value || '').slice(range.start, range.end);
         const open = markers[0];
         const close = markers[1];
         insertSnippet(open + selected + close,
@@ -2050,9 +2631,9 @@
     }
 
     async function openMention() {
-        closeMenus();
-        const dialog = openDialog('mention-dialog');
-        if (!dialog) return;
+        if (panelOpen('mention-panel')) { NP.close(); return; }
+        const panel = openPanel('mention-panel', 'insert-mention');
+        if (!panel) return;
         $('mention-status').textContent = '';
         const channelSelect = $('mention-channel');
         const roleSelect = $('mention-role');
@@ -2095,33 +2676,36 @@
                 });
             }
         }
+        NP.layout();
     }
 
     function mentionInsert(kind) {
-        if (kind === 'everyone') return insertSnippet('@everyone');
-        if (kind === 'here') return insertSnippet('@here');
-        if (kind === 'channel') {
+        let text = null;
+        if (kind === 'everyone') text = '@everyone';
+        else if (kind === 'here') text = '@here';
+        else if (kind === 'channel') {
             const id = $('mention-channel').value;
             if (!id) {
                 $('mention-status').textContent = 'No channel to mention.';
                 return;
             }
-            return insertSnippet('<#' + id + '>');
-        }
-        if (kind === 'role') {
+            text = '<#' + id + '>';
+        } else if (kind === 'role') {
             const id = $('mention-role').value;
             if (!id) {
                 $('mention-status').textContent = 'No role to mention.';
                 return;
             }
-            return insertSnippet('<@&' + id + '>');
+            text = '<@&' + id + '>';
+        } else {
+            const id = ($('mention-user').value || '').trim();
+            if (!/^\d{5,25}$/.test(id)) {
+                $('mention-status').textContent = 'That is not a user ID.';
+                return;
+            }
+            text = '<@' + id + '>';
         }
-        const id = ($('mention-user').value || '').trim();
-        if (!/^\d{5,25}$/.test(id)) {
-            $('mention-status').textContent = 'That is not a user ID.';
-            return;
-        }
-        return insertSnippet('<@' + id + '>');
+        if (insertSnippet(text)) NP.close();
     }
 
     function renderEmojiGrid(filter) {
@@ -2155,14 +2739,17 @@
     }
 
     async function openEmoji() {
-        closeMenus();
-        const dialog = openDialog('emoji-dialog');
-        if (!dialog) return;
+        if (panelOpen('emoji-panel')) { NP.close(); return; }
+        const panel = openPanel('emoji-panel', 'insert-emoji');
+        if (!panel) return;
         $('emoji-search').value = '';
         $('emoji-status').textContent = '';
         $('emoji-raw').value = '';
         renderEmojiGrid('');
-        $('emoji-search').focus();
+        NP.layout();
+        // Never raise the keyboard just to search emoji on a phone: the field
+        // being written stays focused and visible.
+        if (!NP.isPhone()) $('emoji-search').focus();
         if (state.customEmoji) return;
         const status = $('emoji-status');
         status.textContent = 'Loading server emoji…';
@@ -2247,6 +2834,9 @@
                 if (option) option.roleName = role ? role.name : '';
             }
         }
+        rememberCaret(target);
+        autosize(target);
+        if (state.writing) layoutWritingCount();
         commit();
     }
 
@@ -2339,8 +2929,49 @@
             // A dialog has its own inputs (search, template name…). Typing
             // there must not steal the "where does this insert go" target.
             const blocks = $('blocks');
-            if (blocks && blocks.contains(target)) state.focused = target;
+            if (!blocks || !blocks.contains(target)) return;
+            state.focused = target;
+            rememberCaret(target);
+            enterWriting(target);
         });
+
+        // the caret moves without an input event (arrows, taps, selection)
+        ['keyup', 'mouseup', 'select', 'click'].forEach(type => {
+            listen($('blocks'), type, onCaretMove);
+        });
+        listen(document, 'selectionchange', () => {
+            const el = root && root.activeElement;
+            if (fieldInBlocks(el)) {
+                rememberCaret(el);
+                if (state.writing) layoutWritingCount();
+            }
+        });
+        listen(root, 'focusout', event => {
+            const next = event.relatedTarget;
+            if (next && root.contains(next) && keepsWriting(next)) return;
+            setTimeout(maybeExitWriting, 180);
+        });
+        listen(document, 'click', () => setTimeout(maybeExitWriting, 0), true);
+        listen(window, 'resize', () => {
+            autosizeAll();
+            if (state.writing) layoutWritingCount();
+        });
+        listen(window, 'scroll', () => {
+            if (state.writing) layoutWritingCount();
+        }, { passive: true });
+        if (window.visualViewport) {
+            ['resize', 'scroll'].forEach(type => {
+                window.visualViewport.addEventListener(type, () => {
+                    NP.publishViewport();
+                    NP.layout();
+                    if (state.writing) {
+                        layoutWritingCount();
+                        const field = caretField();
+                        if (field) settleField(field);
+                    }
+                }, { passive: true });
+            });
+        }
 
         listen($('blocks'), 'input', onFieldInput);
         listen($('blocks'), 'change', onFieldInput);
@@ -2359,19 +2990,19 @@
 
         listen($('add-btn'), 'click', event => {
             event.stopPropagation();
-            const open = $('add-menu').hidden;
-            closeMenus(open ? 'add-menu' : null);
-            setMenu('add-menu', open);
+            if (panelOpen('add-menu')) { NP.close(); return; }
+            closeMenus();
+            openPanel('add-menu', 'add-btn');
         });
         listen($('more-btn'), 'click', event => {
             event.stopPropagation();
-            const open = $('more-menu').hidden;
-            closeMenus(open ? 'more-menu' : null);
-            setMenu('more-menu', open);
+            if (panelOpen('more-menu')) { NP.close(); return; }
+            closeMenus();
+            openPanel('more-menu', 'more-btn');
         });
         listen($('developer-btn'), 'click', event => {
             event.stopPropagation();
-            setMenu('developer-menu', $('developer-menu').hidden);
+            setMenu('developer-menu', !panelOpen('developer-menu'));
         });
 
         listen($('tab-edit'), 'click', () => setTab('edit'));
@@ -2392,6 +3023,10 @@
         listen($('payload-btn'), 'click', () => { closeMenus(); openDeveloper(); });
         listen($('reset-draft'), 'click', () => { closeMenus(); resetDraft(); });
         listen($('copy-v2'), 'click', () => { closeMenus(); openLossDialog(); });
+        listen($('actionsets-btn'), 'click', () => { closeMenus(); openActionSets(); });
+        listen($('as-add-action'), 'click', addActionDraft);
+        listen($('as-save'), 'click', saveActionSet);
+        listen($('as-new'), 'click', () => { editActionSet(null); $('as-status').textContent = 'New Action Set'; $('as-name').focus(); });
         listen($('fixtures-menu'), 'click', event => {
             const button = event.target.closest('[data-fixture]');
             if (button) loadFixture(button.dataset.fixture);
@@ -2431,6 +3066,8 @@
             const button = event.target.closest('[data-format]');
             if (button) applyFormat(button.dataset.format);
         });
+        listen($('mention-close'), 'click', () => { NP.close(); maybeExitWriting(); });
+        listen($('emoji-close'), 'click', () => { NP.close(); maybeExitWriting(); });
         listen($('insert-mention'), 'click', openMention);
         listen($('insert-emoji'), 'click', openEmoji);
         listen($('mention-channel-insert'), 'click', () => mentionInsert('channel'));
@@ -2543,6 +3180,7 @@
         delete host.dataset.pane;
         measureTopbar();
 
+        if (NP) NP.mount(root, host);
         window.NeroProto = debugSurface();
         boot();
         refreshUploadLimits();
@@ -2554,6 +3192,13 @@
             try { entry[0].removeEventListener(entry[1], entry[2], entry[3]); } catch (error) { /* detached */ }
         });
         bound = [];
+        if (NP) NP.close({ history: false });
+        try { document.documentElement.style.removeProperty('overflow-anchor'); } catch (error) { /* older engine */ }
+        if (host) {
+            delete host.dataset.writing;
+            host.style.removeProperty('--ne-sheet-h');
+            host.style.removeProperty('--ne-panel-h');
+        }
         clearTimeout(state.saveTimer);
         clearTimeout(toastTimer);
         state.urls.forEach(url => {
@@ -2625,7 +3270,37 @@
                 }
                 return !!el;
             },
-            menus: () => Object.keys(MENUS).filter(id => $(id) && !$(id).hidden),
+            menus: () => Object.keys(MENUS).filter(id => panelOpen(id)),
+            panel: () => (NP ? NP.current() : null),
+            panelRect: () => {
+                const id = NP ? NP.current() : null;
+                const node = id ? $('' + id) : null;
+                if (!node) return null;
+                const rect = node.getBoundingClientRect();
+                return { id: id, top: rect.top, bottom: rect.bottom, left: rect.left, right: rect.right, height: rect.height };
+            },
+            caret: () => (state.caret && state.caret.el ? {
+                path: state.caret.el.dataset ? state.caret.el.dataset.path : null,
+                start: state.caret.start,
+                end: state.caret.end,
+            } : null),
+            writing: () => ({ on: state.writing, attr: host ? host.dataset.writing === '1' : false }),
+            fieldRect: (selector) => {
+                const el = root.querySelector(selector);
+                if (!el) return null;
+                const rect = el.getBoundingClientRect();
+                return { top: rect.top, bottom: rect.bottom, left: rect.left, right: rect.right, height: rect.height };
+            },
+            caretLine: (selector) => {
+                const el = root.querySelector(selector);
+                if (!el) return null;
+                try { return fieldCaretRect(el, el.value.length); } catch (error) { return null; }
+            },
+            actionSets: () => state.actionSets.map(set => ({
+                id: set.id, name: set.name, actions: (set.actions || []).length,
+                inUse: Number(set.in_use_count) || 0,
+            })),
+            openActionSets: () => openActionSets(),
             dialogOpen: () => Array.from(root.querySelectorAll('dialog')).filter(d => d.open).map(d => d.id),
             previewSourceHash: () => $('preview').dataset.payloadHash,
             payloadHash: () => P.hash(JSON.stringify(D.toPayload(state.doc))),

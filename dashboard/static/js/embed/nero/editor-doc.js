@@ -234,8 +234,19 @@
     }
 
     // ── summaries (collapsed rows) ───────────────────────────────
+    // A collapsed row shows the first line of what the block says. Line one
+    // is what the owner recognises; a joined blob loses it.
+    function firstLine(s) {
+        const raw = String(s == null ? '' : s).replace(/\r\n?/g, '\n').split('\n');
+        for (let i = 0; i < raw.length; i += 1) {
+            const line = raw[i].trim();
+            if (line) return line;
+        }
+        return '';
+    }
+
     function clip(s, n) {
-        s = String(s == null ? '' : s)
+        s = firstLine(s)
             .replace(/\*\*|__|##+|-#|`/g, '')
             .replace(/\s+/g, ' ')
             .trim();
@@ -270,7 +281,7 @@
             case 'container':
                 return (block.children.length ? block.children.length + ' child' + (block.children.length === 1 ? '' : 'ren') : 'Empty container');
             case 'section':
-                return clip(block.children.map(c => c.text).join(' '), 48) || 'Empty section';
+                return clip(block.children.map(c => c.text).join('\n'), 48) || 'Empty section';
             case 'media':
                 return block.items.length + ' media item' + (block.items.length === 1 ? '' : 's');
             case 'separator':
