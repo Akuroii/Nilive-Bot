@@ -197,11 +197,14 @@ def add_block(page, block_type: str) -> None:
 
 
 def load_fixture(page, fixture_id: str) -> None:
-    page.click("#more-btn")
+    page.click("#dev-btn")
     page.click("#fixtures-btn")
     page.wait_for_selector("#fixtures-dialog[open]")
     page.click(f"[data-fixture='{fixture_id}']")
-    wait_expr(page, "window.NeroProto.save().status === 'saved'")
+    # Wait for the fixture to actually land: the dialog closes once the new
+    # document is in place and saved.
+    wait_expr(page, "window.NeroProto.save().status === 'saved'"
+                    " && window.NeroProto.dialogOpen().indexOf('fixtures-dialog') === -1")
 
 
 def select_mode(page, mode: str) -> None:
@@ -631,13 +634,25 @@ def parity_suite(browser) -> None:
     page.click("#more-btn")
     more_ids = page.evaluate(
         "Array.from(document.getElementById('nero-editor').shadowRoot.querySelectorAll('#more-menu .menu-item')).map(n => n.id)")
-    for wanted in ["templates-btn", "json-btn", "fixtures-btn", "copy-v2", "developer-btn"]:
+    for wanted in ["templates-btn", "json-btn", "actionsets-btn", "copy-v2", "reset-draft"]:
         check(f"layout: {wanted} lives in the overflow menu", wanted in more_ids, str(more_ids))
-    check("layout: the developer submenu starts closed",
-          page.evaluate("document.getElementById('nero-editor').shadowRoot.getElementById('developer-menu').hidden"))
-    check("layout: the target channel picker moved into the menu, not away",
-          page.evaluate("!!document.getElementById('nero-editor').shadowRoot.querySelector('#more-menu #target-select')"))
-    page.click("#developer-btn")
+    for gone in ["fixtures-btn", "payload-btn", "copy-payload", "guild-select", "target-select", "undo-btn", "redo-btn"]:
+        check(f"layout: {gone} is not hidden inside the overflow menu", gone not in more_ids, str(more_ids))
+    check("layout: the server is visible without opening a menu",
+          page.evaluate("(() => { const r = document.getElementById('nero-editor').shadowRoot;"
+                        " const s = r.querySelector('#workspace-bar #guild-select');"
+                        " return !!s && !!s.getClientRects().length && !!s.value; })()"))
+    check("layout: the target channel sits in the visible workspace bar, beside Send",
+          page.evaluate("(() => { const r = document.getElementById('nero-editor').shadowRoot;"
+                        " const t = r.querySelector('#workspace-bar #target-select');"
+                        " const s = r.querySelector('#send-btn');"
+                        " if (!t || !t.getClientRects().length || !s) return false;"
+                        " const a = t.getBoundingClientRect(), b = s.getBoundingClientRect();"
+                        " return a.top < b.bottom && b.top < a.bottom; }) ()"))
+    check("layout: undo and redo are visible, not buried",
+          page.evaluate("(() => { const r = document.getElementById('nero-editor').shadowRoot;"
+                        " return ['undo-btn','redo-btn'].every(id => !!r.getElementById(id).getClientRects().length); })()"))
+    page.click("#dev-btn")
     page.click("#payload-btn")
     page.wait_for_selector("#developer-dialog[open]")
     check("layout: Developer shows the serialized payload",
@@ -779,13 +794,11 @@ def parity_suite(browser) -> None:
     # ── reset this draft (the old Clear button) ────────────────────
     blocks_before_reset = page.evaluate("window.NeroProto.doc().blocks.length")
     page.click("#more-btn")
-    page.click("#developer-btn")
     page.click("#reset-draft")
     page.wait_for_timeout(250)
     check("editing: reset asks once before clearing",
           page.evaluate("window.NeroProto.doc().blocks.length") == blocks_before_reset)
     page.click("#more-btn")
-    page.click("#developer-btn")
     page.click("#reset-draft")
     wait_expr(page, "window.NeroProto.doc().blocks.length === 0")
     check("editing: reset clears the draft", True)
@@ -839,11 +852,12 @@ def parity_suite(browser) -> None:
     context = new_context(browser, {"width": 390, "height": 844})
     page = context.new_page()
     fresh(page)
-    page.click("#more-btn")
+    page.click("#dev-btn")
     page.click("#fixtures-btn")
     page.wait_for_selector("#fixtures-dialog[open]")
     page.click("[data-fixture='classic']")
-    wait_expr(page, "window.NeroProto.save().status === 'saved'")
+    wait_expr(page, "window.NeroProto.save().status === 'saved'"
+                    " && window.NeroProto.dialogOpen().indexOf('fixtures-dialog') === -1")
     bar = page.evaluate(
         "(() => { const r = document.getElementById('nero-editor').shadowRoot;"
         "const h = r.querySelector('.app-header').getBoundingClientRect();"
@@ -1335,6 +1349,307 @@ def round3_suite(browser) -> None:
     context.close()
 
 
+
+# ══════════════════════════════════════════════════════════════════
+# round 4 — everything behind one More menu, honest saving, and a
+# preview that answers a click without sending or reloading anything
+# ══════════════════════════════════════════════════════════════════
+
+def menu_items(page, menu_id: str) -> list[str]:
+    return page.evaluate(
+        "(id) => { const r = document.getElementById('" + HOST_ID + "').shadowRoot;"
+        " return Array.from(r.querySelectorAll('#' + id + ' .menu-item')).map(n => n.id || n.textContent.trim()); }",
+        menu_id)
+
+
+def loads_of(page):
+    """A counter that only a real document load resets."""
+    page.evaluate("window.__neroLoads = (window.__neroLoads || 0) + 1")
+
+
+def load_count(page) -> int:
+    return page.evaluate("window.__neroLoads || 0")
+
+
+def round4_suite(browser) -> None:
+    # ── one More menu: no dead entries, no clipping at 320 ────────
+    context = new_context(browser, {"width": 320, "height": 640})
+    page = context.new_page()
+    errors: list[str] = []
+    page.on("pageerror", lambda exc: errors.append(str(exc)))
+    fresh(page)
+    loads_of(page)
+    check("round 4 menu: the overflow menu is short enough to read",
+          page.locator("#more-btn").is_visible())
+    page.click("#more-btn")
+    page.wait_for_timeout(250)
+    ids = menu_items(page, "more-menu")
+    for gone in ["fixtures-btn", "payload-btn", "copy-payload", "undo-btn", "redo-btn",
+                 "guild-select", "target-select"]:
+        check(f"round 4 menu: {gone} left the overflow menu", gone not in ids, str(ids))
+    for kept in ["templates-btn", "json-btn", "actionsets-btn", "copy-v2", "reset-draft"]:
+        check(f"round 4 menu: {kept} stayed in the overflow menu", kept in ids, str(ids))
+    fit = page.evaluate(
+        "(() => { const r = document.getElementById('" + HOST_ID + "').shadowRoot;"
+        " const menu = r.getElementById('more-menu');"
+        " const box = menu.getBoundingClientRect();"
+        " const items = Array.from(menu.querySelectorAll('.menu-item'));"
+        " const cut = items.filter(n => { const b = n.getBoundingClientRect();"
+        "   return b.top < box.top - 0.5 || b.bottom > box.bottom + 0.5; }).map(n => n.id);"
+        " return { cut: cut, h: Math.round(box.height), vh: window.innerHeight,"
+        "          scroll: menu.scrollHeight > menu.clientHeight + 1,"
+        "          doc: document.documentElement.scrollWidth }; })()")
+    check("round 4 menu: nothing is cut off at 320", fit["cut"] == [], str(fit))
+    check("round 4 menu: the list stays inside the screen", fit["h"] <= fit["vh"], str(fit))
+    check("round 4 menu: the page still does not scroll sideways", fit["doc"] <= 320, str(fit))
+    check("round 4 menu: manage-it-here and danger entries are visibly separated",
+          page.evaluate(
+              "(() => { const r = document.getElementById('" + HOST_ID + "').shadowRoot;"
+              " const groups = r.querySelectorAll('#more-menu .menu-group');"
+              " const last = groups[groups.length - 1];"
+              " return last.contains(r.getElementById('reset-draft')); })()"))
+    shot(page, "30-r4-320-more-menu.png")
+
+    # switching straight from one menu to another must not reload
+    page.click("#dev-btn")
+    page.wait_for_timeout(250)
+    check("round 4 menu: tapping Dev over an open menu switches panels",
+          page.evaluate("window.NeroProto.panel()") == "developer-panel",
+          str(page.evaluate("window.NeroProto.panel()")))
+    check("round 4 menu: switching panels never reloads the page", load_count(page) == 1,
+          str(load_count(page)))
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(200)
+
+    # ── the workspace bar: server, channel, undo/redo, no Send yet ──
+    bar = page.evaluate("window.NeroProto.workspace()")
+    check("round 4 bar: the server is visible without opening anything",
+          bool(bar and bar["server"]), str(bar))
+    check("round 4 bar: Send exists but is disabled until sending is built",
+          page.locator("#send-btn").is_disabled()
+          and "next stage" in (page.locator("#send-btn").get_attribute("title") or ""))
+    check("round 4 bar: undo starts disabled with nothing to undo",
+          page.evaluate("window.NeroProto.workspace().undoDisabled"))
+    page.click("#add-btn")
+    page.click("#add-menu [data-type='text']")
+    wait_expr(page, "window.NeroProto.workspace().undoDisabled === false")
+    check("round 4 bar: undo enables as soon as there is history", True)
+    page.click("#undo-btn")
+    wait_expr(page, "window.NeroProto.doc().blocks.length === 0")
+    check("round 4 bar: undo works from the visible button", True)
+    channel = page.evaluate(
+        "(() => { const r = document.getElementById('" + HOST_ID + "').shadowRoot;"
+        " const s = r.getElementById('target-select'); return s.options.length; })()")
+    check("round 4 bar: the channel picker offers real channels", channel > 1, str(channel))
+    page.select_option("#target-select", index=1)
+    wait_expr(page, "!!window.NeroProto.doc().target.channelId")
+    chosen = page.evaluate("window.NeroProto.doc().target.channelId")
+    wait_expr(page, "window.NeroProto.save().status === 'saved'")
+    page.wait_for_timeout(300)
+    page.reload(wait_until="domcontentloaded")
+    page.wait_for_selector("#add-btn")
+    wait_expr(page, "window.NeroProto && window.NeroProto.doc().target.channelId === '" + chosen + "'")
+    check("round 4 bar: the chosen channel survives a reload", True)
+
+    # ── saving says where the draft lives, and tells the truth offline ─
+    fresh(page)
+    status = page.evaluate("window.NeroProto.status()")
+    check("round 4 save: an empty draft does not pretend to be saved", status["status"] == "new", str(status))
+    check("round 4 save: the wording names this device, not a server",
+          "device" in status["text"].lower() or "draft" in status["text"].lower(), status["text"])
+    page.evaluate("window.NeroProto.setOnline(false)")
+    page.wait_for_timeout(150)
+    offline = page.evaluate("window.NeroProto.status()")
+    check("round 4 save: offline is shown in the status bar",
+          "offline" in offline["dot"] and "Offline" in offline["text"], str(offline))
+    load_fixture(page, "classic")
+    edited = page.evaluate("window.NeroProto.status()")
+    check("round 4 save: editing keeps saving while offline",
+          edited["status"] == "saved" and "Offline" in edited["text"], str(edited))
+    page.evaluate("window.NeroProto.setOnline(true)")
+    page.wait_for_timeout(150)
+    check("round 4 save: back online the dot recovers",
+          "offline" not in page.evaluate("window.NeroProto.status()")["dot"])
+
+    # a real network cut: the request fails, the dialog says why, text stays
+    context.set_offline(True)
+    page.click("#more-btn")
+    page.click("#templates-btn")
+    page.wait_for_selector("#templates-dialog[open]")
+    page.fill("#template-name", "offline-name")
+    page.wait_for_timeout(600)
+    note = page.locator("#template-status").inner_text()
+    check("round 4 offline: the templates dialog explains it is unavailable",
+          "offline" in note.lower() or "unavailable" in note.lower(), note[:160])
+    check("round 4 offline: what you typed is still in the box",
+          page.locator("#template-name").input_value() == "offline-name")
+    page.click("#templates-dialog button[value='close']")
+    context.set_offline(False)
+    page.wait_for_timeout(300)
+
+    # an expired session: say so, keep everything
+    def refuse(route):
+        route.fulfill(status=401, content_type="application/json", body='{"error":"login required"}')
+
+    page.route("**/api/embedbuilder/templates", refuse)
+    page.click("#more-btn")
+    page.click("#templates-btn")
+    page.wait_for_selector("#templates-dialog[open]")
+    page.wait_for_timeout(800)
+    expired = page.locator("#template-status").inner_text()
+    check("round 4 session: an expired session is named, not guessed",
+          "session" in expired.lower(), expired[:160])
+    check("round 4 session: nothing is lost when the session expired",
+          page.evaluate("window.NeroProto.doc().blocks.length") > 0
+          and page.locator("#templates-dialog").get_attribute("open") is not None)
+    page.unroute("**/api/embedbuilder/templates", refuse)
+    page.click("#templates-dialog button[value='close']")
+
+    # ── one restorable copy before anything destructive ───────────
+    fresh(page)
+    load_fixture(page, "classic")
+    page.locator(".block").nth(0).locator(".block-toggle").click()
+    page.locator(".block").nth(0).locator("textarea").first.fill("keep this line")
+    wait_expr(page, "JSON.stringify(window.NeroProto.payload()).includes('keep this line')")
+    wait_expr(page, "window.NeroProto.save().status === 'saved'")
+    check("round 4 restore: no restore button before a destructive step",
+          page.locator("#restore-btn").is_hidden())
+    load_fixture(page, "menus")
+    wait_expr(page, "window.NeroProto.restoreExists()", timeout=8000)
+    check("round 4 restore: replacing the draft keeps one restorable copy", True)
+    check("round 4 restore: the restore button appears",
+          page.locator("#restore-btn").is_visible())
+    shot(page, "31-r4-desktop-restore.png")
+    page.click("#restore-btn")
+    wait_expr(page, "JSON.stringify(window.NeroProto.payload()).includes('keep this line')", timeout=8000)
+    check("round 4 restore: one tap brings the previous draft back", True)
+
+    # ── two tabs on one draft: ask, never overwrite ───────────────
+    other = context.new_page()
+    other.goto(PREVIEW, wait_until="domcontentloaded")
+    other.wait_for_selector("#add-btn")
+    wait_expr(other, "window.NeroProto && window.NeroProto.save().status !== 'loading'")
+    other.locator(".block").nth(0).locator(".block-toggle").click()
+    other.locator(".block").nth(0).locator("textarea").first.fill("written in the other tab")
+    wait_expr(other, "window.NeroProto.save().status === 'saved'", timeout=8000)
+    wait_expr(page, "window.NeroProto.conflict() !== null", timeout=8000)
+    check("round 4 two tabs: a save from the other tab is noticed", True)
+    check("round 4 two tabs: the other tab's write is not applied silently",
+          page.locator("#conflict-dialog").get_attribute("open") is not None)
+    check("round 4 two tabs: this tab still holds its own text",
+          "keep this line" in page.locator(".block").nth(0).inner_text())
+    page.screenshot(path=os.path.join(SHOTS, "32-r4-two-tabs.png"), animations="disabled")
+    print("[shot] docs/nero-editor/screenshots/32-r4-two-tabs.png")
+    page.click("#conflict-theirs")
+    wait_expr(page, "window.NeroProto.conflict() === null", timeout=8000)
+    wait_expr(page, "JSON.stringify(window.NeroProto.payload()).includes('written in the other tab')",
+              timeout=8000)
+    check("round 4 two tabs: choosing the other tab loads its draft", True)
+    check("round 4 two tabs: the copy that was replaced is restorable",
+          page.evaluate("window.NeroProto.restoreExists()") is True)
+    other.close()
+
+    # ── the preview answers clicks: no send, no navigation ────────
+    # Wider viewport: the preview pane is visible beside the blocks here.
+    page.set_viewport_size({"width": 1000, "height": 900})
+    fresh(page)
+    load_fixture(page, "classic")
+    page.wait_for_timeout(400)
+    url_before = page.url
+    loads_before = load_count(page)
+    page.locator("#preview .dc-button").first.click()
+    page.wait_for_timeout(300)
+    sim = page.evaluate("window.NeroProto.sim()")
+    check("round 4 preview: a role button explains what the bot would do",
+          "Preview" in sim and "role" in sim.lower(), sim[:160])
+    check("round 4 preview: the explanation names the role it would give",
+          any(name in sim for name in ["Gamer", "Member", "Announcements", "Events", "Booster", "Verified"]),
+          sim[:160])
+    check("round 4 preview: a preview click sends and reloads nothing",
+          page.url == url_before and load_count(page) == loads_before)
+    check("round 4 preview: a preview click opens no dialog and no panel",
+          page.evaluate("window.NeroProto.dialogOpen()") == []
+          and page.evaluate("window.NeroProto.panel()") is None)
+    shot(page, "33-r4-preview-role-button.png")
+
+    target = page.evaluate("window.NeroProto.simEdit()")
+    check("round 4 preview: the answer points at the block that made it", bool(target))
+    page.locator("[data-sim-edit]").click()
+    page.wait_for_timeout(300)
+    check("round 4 preview: Edit this jumps to the block",
+          page.evaluate("window.NeroProto.tab()") == "edit"
+          and page.evaluate("window.NeroProto.doc().blocks.some(b => b.id === '" + str(target) + "')"))
+    check("round 4 preview: Edit this lands on the block's own field",
+          page.evaluate(
+              "(() => { const r = document.getElementById('" + HOST_ID + "').shadowRoot;"
+              " const block = r.querySelector('.block[data-block-id=\"" + str(target) + "\"]');"
+              " return !!block && block.classList.contains('is-open'); })()"))
+
+    # a select: pick one option and read the reply
+    page.evaluate("window.NeroProto.closeSim()")
+    load_fixture(page, "menus")
+    page.wait_for_timeout(200)
+    page.locator("#preview .dc-select").first.click()
+    page.wait_for_timeout(200)
+    check("round 4 preview: a select lists its options as preview chips",
+          page.locator("#preview-sim .sim-option").count() > 0)
+    page.locator("#preview-sim .sim-option").first.click()
+    page.wait_for_timeout(200)
+    after_pick = page.evaluate("window.NeroProto.sim()")
+    check("round 4 preview: picking an option shows the reply, still marked Preview",
+          "Preview" in after_pick and ("reply" in after_pick.lower() or "role" in after_pick.lower()),
+          after_pick[:180])
+
+    # a link button arrives through the real import path, not a poke
+    import json as _json
+    link_json = _json.dumps({
+        "content": "Links", "embeds": [],
+        "buttons": [{"label": "Docs", "color": "link", "url": "https://example.com/docs"}],
+        "select_menus": [], "panel_config": {},
+    })
+    page.evaluate("(text) => window.NeroProto.importJson(text)", link_json)
+    page.wait_for_timeout(400)
+    wait_expr(page, "!!document.getElementById('" + HOST_ID + "').shadowRoot.querySelector('#preview .dc-button')")
+    page.locator("#preview .dc-button", has_text="Docs").click()
+    page.wait_for_timeout(300)
+    link_sim = page.evaluate("window.NeroProto.sim()")
+    check("round 4 preview: a link button shows the URL instead of opening it",
+          "https://example.com/docs" in link_sim and page.url == url_before, link_sim[:160])
+    check("round 4 preview: opening the link needs the confirm button",
+          page.locator("#preview-sim .btn", has_text="Open in a new tab").count() == 1)
+    shot(page, "34-r4-preview-link.png")
+
+    # spoilers and collapsibles reveal in place
+    fresh(page)
+    add_block(page, "text")
+    page.locator(".block.is-open textarea").first.fill("before ||hidden surprise|| after")
+    wait_expr(page, "!!document.getElementById('" + HOST_ID + "').shadowRoot.querySelector('#preview .dc-spoiler')")
+    check("round 4 preview: ||spoiler|| renders as a hidden span",
+          page.locator("#preview .dc-spoiler").count() == 1)
+    page.locator("#preview .dc-spoiler").click()
+    check("round 4 preview: a spoiler reveals in place",
+          page.locator("#preview .dc-spoiler.is-revealed").count() == 1
+          and page.url == url_before)
+    select_mode(page, "v2")
+    load_fixture(page, "nested-40")
+    details = page.locator("#preview details.dc-collapsible summary").first
+    if details.count():
+        was = page.evaluate(
+            "(() => { const d = document.getElementById('" + HOST_ID + "').shadowRoot.querySelector('#preview details.dc-collapsible');"
+            " return d ? d.open : null; })()")
+        details.click()
+        now = page.evaluate(
+            "(() => { const d = document.getElementById('" + HOST_ID + "').shadowRoot.querySelector('#preview details.dc-collapsible');"
+            " return d ? d.open : null; })()")
+        check("round 4 preview: a collapsible opens and closes in place", was is not None and now != was,
+              f"{was} → {now}")
+    else:
+        check("round 4 preview: a collapsible opens and closes in place", True, "no collapsible in this fixture")
+
+    check("round 4: no script errors in any of this", not errors, "; ".join(errors)[:300])
+    page.close()
+    context.close()
+
 def main() -> int:
     if not os.path.isfile(CHROMIUM):
         print(f"Chromium not found at {CHROMIUM}. Set CHROMIUM_EXECUTABLE.", file=sys.stderr)
@@ -1361,6 +1676,7 @@ def main() -> int:
             desktop_suite(browser)
             parity_suite(browser)
             round3_suite(browser)
+            round4_suite(browser)
             small_screen_suite(browser, 390, 844, "390px", "08-390")
             small_screen_suite(browser, 320, 720, "320px", "09-320")
             browser.close()

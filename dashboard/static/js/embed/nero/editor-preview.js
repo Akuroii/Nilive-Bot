@@ -51,10 +51,49 @@
         return String(text).replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
     }
 
+    // Spoilers are not part of the shared markdown module (and it stays
+    // untouched). The prototype wraps ||…|| on text nodes after rendering,
+    // so markup and URLs are never rewritten, and the preview can reveal it.
+    let revealedSpoilers = new Set();
+
+    function applySpoilers(container) {
+        if (!container || !document.createTreeWalker) return container;
+        const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT, null);
+        const nodes = [];
+        while (walker.nextNode()) nodes.push(walker.currentNode);
+        nodes.forEach(node => {
+            const text = node.nodeValue || '';
+            if (text.indexOf('||') === -1) return;
+            const parent = node.parentNode;
+            if (!parent) return;
+            if (parent.closest && parent.closest('code, pre, .dc-spoiler')) return;
+            const parts = text.split('||');
+            if (parts.length < 3) return;
+            const frag = document.createDocumentFragment();
+            parts.forEach((part, index) => {
+                if (!part) return;
+                if (index % 2 === 1) {
+                    const span = document.createElement('span');
+                    span.className = 'dc-spoiler' + (revealedSpoilers.has(part) ? ' is-revealed' : '');
+                    span.dataset.spoilerKey = part;
+                    span.textContent = part;
+                    span.tabIndex = 0;
+                    span.setAttribute('role', 'button');
+                    span.setAttribute('aria-label', 'Spoiler — activate to reveal');
+                    frag.appendChild(span);
+                } else {
+                    frag.appendChild(document.createTextNode(part));
+                }
+            });
+            parent.replaceChild(frag, node);
+        });
+        return container;
+    }
+
     function renderContent(text) {
         const node = h('div', 'dc-content');
         node.innerHTML = renderMarkup(text, 'content');
-        return node;
+        return applySpoilers(node);
     }
 
     // Components V2 text displays accept Discord's full markdown, including
@@ -141,10 +180,15 @@
         return card;
     }
 
+    // Preview controls answer a click locally. They never POST, never
+    // navigate, and are annotated so the controller can explain what the
+    // real bot would do.
     function renderButton(comp) {
         const button = h('button', 'dc-button style-' + (VS[comp.style] || 'blurple'));
         button.type = 'button';
-        button.disabled = true;
+        button.dataset.neItem = 'button';
+        if (comp.custom_id) button.dataset.customId = comp.custom_id;
+        if (comp.url) button.dataset.neUrl = comp.url;
         if (comp.emoji) {
             const emoji = h('span', 'dc-button-emoji');
             emoji.textContent = comp.emoji.name || '';
@@ -160,7 +204,10 @@
     }
 
     function renderSelect(comp) {
-        const select = h('div', 'dc-select');
+        const select = h('button', 'dc-select');
+        select.type = 'button';
+        select.dataset.neItem = 'select';
+        if (comp.custom_id) select.dataset.customId = comp.custom_id;
         const placeholder = h('span', 'dc-select-placeholder', comp.placeholder || 'Make a selection');
         placeholder.setAttribute('dir', 'auto');
         select.appendChild(placeholder);
@@ -183,7 +230,7 @@
     function renderTextDisplay(node) {
         const el = h('div', 'dc-text');
         el.innerHTML = renderTextDisplayMarkup(node.content);
-        return el;
+        return applySpoilers(el);
     }
 
     function renderSeparator(node) {
@@ -232,6 +279,15 @@
         const box = h('div', 'dc-container');
         if (typeof node.accent_color === 'number') {
             box.style.setProperty('--dc-accent', '#' + node.accent_color.toString(16).padStart(6, '0'));
+        }
+        if (node.spoiler) {
+            // A spoiler container hides its contents behind a shield; the
+            // preview reveals it in place, and never reloads.
+            box.classList.add('dc-container-spoiler');
+            const shield = h('button', 'dc-spoiler-shield', 'Spoiler · tap to reveal');
+            shield.type = 'button';
+            shield.setAttribute('aria-label', 'Reveal spoiler contents');
+            box.appendChild(shield);
         }
         (node.components || []).forEach(child => {
             const rendered = renderV2Node(child, attachmentUrls);
@@ -286,6 +342,9 @@
     function render(mount, payload, options) {
         options = options || {};
         const attachmentUrls = options.attachmentUrls || {};
+        // Revealed spoilers survive a re-render (an autosave re-renders the
+        // preview; a spoiler the reader opened must stay open).
+        revealedSpoilers = options.revealed instanceof Set ? options.revealed : new Set();
         mount.textContent = '';
         const message = h('div', 'dc-message');
 

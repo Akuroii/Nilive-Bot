@@ -63,6 +63,7 @@ adds are listed below.
 | --- | --- |
 | `docs/nero-editor/02-round2-parity.md` | Round 2: control-by-control parity table, round-trip proof, layout change, must-remove list |
 | `docs/nero-editor/03-round3-space.md` | Round 3: the one panel system, phone writing mode, autosizing, summaries, long labels, the Action Sets manager, geometry results |
+| `docs/nero-editor/04-round4-safety.md` | Round 4: the five-entry menu + Dev panel, the workspace bar, honest save/offline/session wording, two-tab conflict, the restorable copy, preview interactions, the three bugs found on the way |
 | `docs/nero-editor-audit/01-parity.md` | Old `/embed-builder` UI → API → Discord parity table |
 | `docs/nero-editor-audit/02-module-reuse.md` | Reuse/replace decision for every `dashboard/static/js/embed/*` module |
 | `docs/nero-editor-audit/03-document-model.md` | Classic vs Components V2, one envelope, extension of `model.js` |
@@ -267,12 +268,24 @@ check runs as a signed-out visitor. It checks, at 1440 / 390 / 320:
   row keeps its first line; long Arabic labels stay reachable with no
   horizontal scroll; the Action Sets manager creates, edits and deletes through
   the API. Full table and geometry results: `docs/nero-editor/03-round3-space.md`.
+* **Round 4** — the `⋯` menu holds five entries (templates, import/export,
+  server-wide Action Sets, Copy Classic to V2, Reset last and two-tap), the
+  developer tools moved behind `Dev`, and the server/channel/undo/redo line is
+  visible above the blocks next to a disabled `Send`. The footer says
+  `Saved on this device`, shows `Offline` when the network is gone, names an
+  expired session and never claims a server write; a second tab on the same
+  draft raises a dialog instead of overwriting; one restorable copy survives a
+  fixture swap or Reset. Preview buttons answer with a `Preview` card (role,
+  select, action menu, link, collapsible, spoiler) and an `Edit this` jump —
+  no click sends, navigates or reloads. Details and the three bugs found on the
+  way: `docs/nero-editor/04-round4-safety.md`.
 
 Exact command used here (this sandbox has no browser; see the note below):
 
 ```bash
 LD_LIBRARY_PATH=/tmp/nssstub .venv/bin/python prototype/nero-editor/tests/test_preview.py
-# 244 passed, 0 failed   — exit 0, ~3 min (round 3 adds four viewports)
+# 311 passed, 0 failed   — exit 0, ~3.5 min (rounds 3–4 add four viewports
+#                          and the preview-interaction checks)
 ```
 
 One implementation detail the shell forced: Playwright's
@@ -362,6 +375,11 @@ All of them are the real page inside the dashboard shell (sidebar + topbar).
 | `25-round2-390-editor.png` | 390: the compact bar (after) |
 | `26-r3-<size>-field-focused.png` | the field being written, picker still closed (before) |
 | `27-r3-<size>-emoji-open.png` | the same frame with the emoji picker open (after) |
+| `30-r4-320-more-menu.png` | 320: the five-entry `⋯` menu, danger entry last, nothing clipped |
+| `31-r4-desktop-restore.png` | 1440: `Restore previous draft` after the draft was replaced |
+| `32-r4-two-tabs.png` | 1440: the two-tab conflict dialog — neither copy was overwritten |
+| `33-r4-preview-role-button.png` | 1440: a preview click answering with the simulated role + `Edit this` |
+| `34-r4-preview-link.png` | 1440: a link button showing its URL instead of opening it |
 
 The headless container has **no emoji font**, so emoji glyphs render as
 boxes in the screenshots; the payload and layout are unaffected.
@@ -400,7 +418,13 @@ boxes in the screenshots; the payload and layout are unaffected.
    otherwise the fixed preview guild (`Nero Preview Server`).
 8. **The old editor's phone defect** is verified by code inspection at HEAD;
    the originally cited commit `c8afe31` is not present in this clone.
-9. **htmx navigation** into and out of the page is exercised only by the page
+9. **Two tabs are proven in one browser context** (`BroadcastChannel`); two
+   devices, or Safari, were not exercised, and a browser may still evict the
+   IndexedDB copy under storage pressure.
+10. **The preview's simulation is not Discord.** It reads this draft's panel
+   rules and Action Set snapshots; the bot's own hierarchy and permission
+   checks are not modelled, and the card says so.
+11. **htmx navigation** into and out of the page is exercised only by the page
    module lifecycle (`init`/`destroy` are wired through `nav-lifecycle.js`);
    the click-through path was not scripted.
 

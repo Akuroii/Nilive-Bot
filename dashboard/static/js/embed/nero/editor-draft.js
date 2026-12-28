@@ -124,6 +124,46 @@
         return { updatedAt: new Date().toISOString() };
     }
 
+    // ONE restorable copy of the draft that was on screen before a
+    // destructive step (import, template load, Reset, fixture). Same store,
+    // separate key, overwritten by the next destructive step.
+    async function saveRestore(guildId, format, doc, label) {
+        const db = await openDb();
+        const transaction = tx(db, [DRAFTS], 'readwrite');
+        transaction.objectStore(DRAFTS).put({
+            key: draftKey(guildId, format) + ':restore',
+            guildId: String(guildId),
+            format: format === 'v2' ? 'v2' : 'classic',
+            docId: doc.id,
+            label: String(label || 'previous draft'),
+            updatedAt: new Date().toISOString(),
+            doc: JSON.parse(JSON.stringify(doc)),
+        });
+        await new Promise((resolve, reject) => {
+            transaction.oncomplete = resolve;
+            transaction.onerror = () => reject(transaction.error || new Error('Restore copy failed.'));
+        });
+        return { label: String(label || 'previous draft'), updatedAt: new Date().toISOString() };
+    }
+
+    async function loadRestore(guildId, format) {
+        const db = await openDb();
+        const store = tx(db, [DRAFTS], 'readonly').objectStore(DRAFTS);
+        const record = await requestToPromise(store.get(draftKey(guildId, format) + ':restore'));
+        if (!record || !record.doc) return null;
+        return { doc: record.doc, label: record.label, updatedAt: record.updatedAt };
+    }
+
+    async function removeRestore(guildId, format) {
+        const db = await openDb();
+        const transaction = tx(db, [DRAFTS], 'readwrite');
+        transaction.objectStore(DRAFTS).delete(draftKey(guildId, format) + ':restore');
+        await new Promise((resolve, reject) => {
+            transaction.oncomplete = resolve;
+            transaction.onerror = () => reject(transaction.error || new Error('Restore delete failed.'));
+        });
+    }
+
     async function removeDraft(guildId, format) {
         const db = await openDb();
         const transaction = tx(db, [DRAFTS], 'readwrite');
@@ -137,6 +177,9 @@
     root.NeroDraft = {
         loadDraft: loadDraft,
         saveDraft: saveDraft,
+        saveRestore: saveRestore,
+        loadRestore: loadRestore,
+        removeRestore: removeRestore,
         removeDraft: removeDraft,
         draftKey: draftKey,
         forcedFailure: () => forcedRemaining > 0,

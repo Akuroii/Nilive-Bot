@@ -28,6 +28,7 @@
     let portal = null;      // where panels actually live
     let observer = null;
     let tracked = false;
+    let ignorePop = false;   // one popstate caused by close(), not by Back
 
     const open = {
         id: null,
@@ -110,7 +111,11 @@
         }
         if (wasPushed && !popped && options.history !== false) {
             // Remove the entry we added, so Back does not need two presses.
-            try { history.back(); } catch (error) { /* ignore */ }
+            // The resulting popstate belongs to THIS close: without the flag
+            // it would arrive after the next panel opened and shut it again
+            // (open one menu while another is open and it flashed closed).
+            ignorePop = true;
+            try { history.back(); } catch (error) { ignorePop = false; }
         }
     }
 
@@ -235,6 +240,11 @@
             layout();
             return el;
         }
+        // Switching straight from one panel to another keeps the single
+        // history entry that was pushed for the first one: pushing a second
+        // entry (or popping the first) is what used to send Back past the
+        // page, or close the panel that had just opened.
+        const wasPushed = !!open.id && open.pushed;
         if (open.id) close({ history: false });
 
         hideAll();
@@ -261,6 +271,7 @@
             observer = new ResizeObserver(() => layout());
             observer.observe(el);
         }
+        open.pushed = wasPushed;
         if (!open.pushed) {
             try {
                 history.pushState({ neroPanel: id }, '');
@@ -292,6 +303,10 @@
             window.visualViewport.addEventListener('scroll', relayout);
         }
         window.addEventListener('popstate', () => {
+            if (ignorePop) {
+                ignorePop = false;
+                return;
+            }
             if (open.id) {
                 open.popped = true;
                 close({ history: false });
@@ -302,6 +317,12 @@
             const path = event.composedPath ? event.composedPath() : [];
             if (path.indexOf(open.el) !== -1) return;
             if (open.anchor && path.indexOf(open.anchor) !== -1) return;
+            // Another menu trigger: let its click switch panels. Closing here
+            // would spend the one history entry on a press that then opens
+            // a second panel, and Back would leave the page.
+            const trigger = path.find(node => node && node.getAttribute &&
+                node.getAttribute('aria-haspopup') === 'true');
+            if (trigger) return;
             close();
         }, true);
         document.addEventListener('keydown', event => {

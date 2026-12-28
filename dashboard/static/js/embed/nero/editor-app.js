@@ -44,7 +44,7 @@
         { title: 'Layout', types: ['container', 'section', 'media', 'separator', 'collapsible'], v2: true },
     ];
 
-    const MENUS = { 'add-menu': 'add-btn', 'more-menu': 'more-btn', 'developer-menu': 'developer-btn' };
+    const MENUS = { 'add-menu': 'add-btn', 'more-menu': 'more-btn', 'developer-panel': 'dev-btn' };
 
     const FORMATS = {
         bold: ['**', '**'],
@@ -118,6 +118,13 @@
         actionSets: [],            // server-side manager rows
         asEditing: null,
         asDraft: { name: '', actions: [] },
+        asError: null,             // why the last Action Sets read failed
+        templatesError: null,
+        net: { online: true },     // navigator.onLine, kept live
+        conflict: null,            // {tabId, at, hash} from another tab
+        restorable: null,          // {label, at} of the one kept copy
+        restoreBusy: false,
+        revealed: new Set(),       // spoiler keys the reader has opened
     };
 
     function resetState() {
@@ -150,6 +157,13 @@
         state.actionSets = [];
         state.asEditing = null;
         state.asDraft = { name: '', actions: [] };
+        state.asError = null;
+        state.templatesError = null;
+        state.net = { online: navigator.onLine !== false };
+        state.conflict = null;
+        state.restorable = null;
+        state.restoreBusy = false;
+        state.revealed = new Set();
     }
 
     // ── small helpers ────────────────────────────────────────────
@@ -974,10 +988,282 @@
         return map;
     }
 
+    // ── preview: answer clicks locally ───────────────────────────
+    // Nothing here sends, edits the server, or navigates the page. A click
+    // explains what the real bot would do, and offers to open the block that
+    // produced it.
+    function docBlocksFlat() {
+        const out = [];
+        const walk = list => {
+            (list || []).forEach(block => {
+                out.push(block);
+                if (block.children) walk(block.children);
+            });
+        };
+        walk(state.doc && state.doc.blocks);
+        return out;
+    }
+
+    function previewNodes() {
+        const mount = $('preview');
+        return mount ? Array.from(mount.querySelectorAll('[data-ne-item]')) : [];
+    }
+
+    function resolvePreviewNode(node) {
+        const blocks = docBlocksFlat();
+        const nodes = previewNodes();
+        const customId = node.dataset.customId || '';
+        if (node.dataset.neItem === 'select') {
+            const isAction = customId.indexOf('act_sel') === 0;
+            const kind = isAction ? 'action_menu' : 'role_select';
+            const sameKind = blocks.filter(b => b.type === kind && (b.options || []).length);
+            const domKind = nodes.filter(n => n.dataset.neItem === 'select' &&
+                (n.dataset.customId || '').indexOf(isAction ? 'act_sel' : 'rr_sel') === 0);
+            const index = domKind.indexOf(node);
+            const block = sameKind[index];
+            return block ? { blockId: block.id, block: block, kind: kind } : null;
+        }
+        // Buttons: match the role the payload names, newest-render-order first.
+        const roleId = (customId.match(/^rr_(\d+)_draft$/) || [])[1];
+        const url = node.dataset.neUrl || '';
+        for (const block of blocks) {
+            if (block.type !== 'role_buttons') continue;
+            for (let i = 0; i < (block.buttons || []).length; i += 1) {
+                const btn = block.buttons[i];
+                const claimed = '$' + block.id + ':' + i;
+                if (state.simClaimed && state.simClaimed.has(claimed)) continue;
+                const matches = url
+                    ? (btn.style === 'link' && btn.url === url)
+                    : (roleId ? String(btn.roleId || '') === roleId : false);
+                if (!matches) continue;
+                if (!state.simClaimed) state.simClaimed = new Set();
+                state.simClaimed.add(claimed);
+                return { blockId: block.id, block: block, kind: 'role_buttons', button: btn, buttonIndex: i };
+            }
+        }
+        return null;
+    }
+
+    function roleName(roleId) {
+        const role = D.guildById(state.guildId).roles.find(r => r.id === String(roleId));
+        return role ? role.name : 'an unknown role';
+    }
+
+    function panelRestriction(block) {
+        if (!block || !block.panel) return '';
+        const panel = block.panel;
+        const parts = [];
+        if (Number(panel.exclusive)) parts.push('one role at a time');
+        if (Number(panel.maxRoles)) parts.push('up to ' + panel.maxRoles + ' role(s)');
+        if (panel.requireConfirmation) parts.push('asks for confirmation first');
+        return parts.join(' · ');
+    }
+
+    function simCard(spec) {
+        const box = $('preview-sim');
+        if (!box) return;
+        box.textContent = '';
+        box.hidden = false;
+        const head = h('div', 'sim-head');
+        head.appendChild(h('span', 'sim-badge', 'Preview'));
+        head.appendChild(h('span', 'sim-title', spec.title || 'Simulated'));
+        box.appendChild(head);
+        if (spec.body) {
+            const body = h('p', 'sim-body', spec.body);
+            body.setAttribute('dir', 'auto');
+            box.appendChild(body);
+        }
+        if (spec.restriction) box.appendChild(h('p', 'sim-restriction', spec.restriction));
+        if (spec.note) box.appendChild(h('p', 'sim-restriction', spec.note));
+        if ((spec.options || []).length) {
+            const list = h('div', 'sim-actions');
+            spec.options.forEach(option => {
+                const button = h('button', 'sim-option', option.label);
+                button.type = 'button';
+                button.title = option.label;
+                button.addEventListener('click', option.onClick);
+                list.appendChild(button);
+            });
+            box.appendChild(list);
+        }
+        const actions = h('div', 'sim-actions');
+        (spec.actions || []).forEach(action => {
+            const button = h('button', 'btn ghost small', action.label);
+            button.type = 'button';
+            button.addEventListener('click', action.onClick);
+            actions.appendChild(button);
+        });
+        if (spec.blockId) {
+            const edit = h('button', 'btn secondary small', 'Edit this');
+            edit.type = 'button';
+            edit.dataset.simEdit = spec.blockId;
+            edit.addEventListener('click', () => editBlockFromPreview(spec.blockId));
+            actions.appendChild(edit);
+        }
+        if (actions.childNodes.length) box.appendChild(actions);
+        if (box.scrollIntoView) box.scrollIntoView({ block: 'nearest' });
+    }
+
+    function hideSimCard() {
+        const box = $('preview-sim');
+        if (!box) return;
+        box.hidden = true;
+        box.textContent = '';
+    }
+
+    function editBlockFromPreview(blockId) {
+        if (!blockId) return;
+        state.open.add(blockId);
+        renderBlocks();
+        setTab('edit');
+        const node = root.querySelector('.block[data-block-id="' + blockId + '"]');
+        if (!node) return;
+        node.classList.add('is-highlighted');
+        if (node.scrollIntoView) node.scrollIntoView({ block: 'center', behavior: 'smooth' });
+        const focusable = node.querySelector('textarea, input, select, button');
+        if (focusable) focusable.focus({ preventScroll: true });
+        setTimeout(() => node.classList.remove('is-highlighted'), 1400);
+    }
+
+    function onPreviewClick(event) {
+        const spoiler = event.target.closest('.dc-spoiler');
+        if (spoiler) {
+            event.preventDefault();
+            const key = spoiler.dataset.spoilerKey || spoiler.textContent;
+            if (state.revealed.has(key)) state.revealed.delete(key);
+            else state.revealed.add(key);
+            spoiler.classList.toggle('is-revealed');
+            return;
+        }
+        const shield = event.target.closest('.dc-spoiler-shield');
+        if (shield) {
+            event.preventDefault();
+            const box = shield.closest('.dc-container');
+            if (box) box.classList.remove('dc-container-spoiler');
+            shield.remove();
+            return;
+        }
+        const node = event.target.closest('[data-ne-item]');
+        if (!node) return;
+        // A preview click is never a navigation.
+        if (node.tagName === 'A') event.preventDefault();
+        state.simClaimed = new Set();
+        const item = resolvePreviewNode(node);
+
+        if (node.dataset.neUrl) {
+            const url = node.dataset.neUrl;
+            simCard({
+                title: 'Link button',
+                body: 'This would open ' + url,
+                restriction: 'Nothing is sent; the link opens only if you confirm.',
+                actions: [{
+                    label: 'Open in a new tab',
+                    onClick: () => {
+                        try {
+                            window.open(url, '_blank', 'noopener,noreferrer');
+                        } catch (error) {
+                            /* popup blocked: the URL is still shown above */
+                        }
+                    },
+                }],
+                blockId: item ? item.blockId : null,
+            });
+            return;
+        }
+
+        if (node.dataset.neItem === 'select') {
+            return simulateSelect(node, item);
+        }
+
+        if (!item) {
+            simCard({ title: 'Button', body: 'This control is part of a component this draft does not describe.' });
+            return;
+        }
+        const block = item.block;
+        const btn = item.button || {};
+        const target = btn.roleId ? roleName(btn.roleId) : (btn.roleName || 'no role');
+        const rule = btn.roleId
+            ? 'The bot would add or remove the role “' + target + '”, depending on whether you already have it.'
+            : 'This button has no role attached yet.';
+        const restriction = panelRestriction(block);
+        simCard({
+            title: btn.label || 'Role button',
+            body: rule,
+            restriction: restriction
+                ? 'This draft’s rule: ' + restriction + '. Server-side hierarchy checks are not simulated.'
+                : 'No panel rule is configured in this draft. Server-side hierarchy checks are not simulated.',
+            blockId: block.id,
+        });
+    }
+
+    function simulateSelect(node, item) {
+        if (!item) {
+            simCard({ title: 'Select menu', body: 'This menu could not be matched to a block in the draft.' });
+            return;
+        }
+        const block = item.block;
+        const options = block.options || [];
+        const isAction = item.kind === 'action_menu';
+        simCard({
+            title: block.placeholder || (isAction ? 'Action menu' : 'Role select'),
+            body: isAction
+                ? 'Choosing an option would run its Action Set reply. Pick one to preview the text.'
+                : 'Choosing a role would give or take that role. Pick one to preview.',
+            restriction: 'Range: ' + (block.minValues || 1) + '–' + (block.maxValues || 1) + ' choice(s).',
+            options: options.map(option => ({
+                label: (option.emoji ? option.emoji + ' ' : '') + (option.label || option.roleName || 'Option'),
+                onClick: () => showOptionSimulation(block, option, isAction, item),
+            })),
+            blockId: block.id,
+        });
+    }
+
+    function showOptionSimulation(block, option, isAction, item) {
+        const label = option.label || option.roleName || 'Option';
+        if (!isAction) {
+            simCard({
+                title: label,
+                body: option.roleId
+                    ? 'The bot would add or remove the role “' + roleName(option.roleId) + '”.'
+                    : 'This option has no role attached yet.',
+                restriction: panelRestriction(block)
+                    ? 'This draft’s rule: ' + panelRestriction(block) + '.'
+                    : 'No restriction is configured in this draft.',
+                options: (block.options || []).map(next => ({
+                    label: (next.emoji ? next.emoji + ' ' : '') + (next.label || next.roleName || 'Option'),
+                    onClick: () => showOptionSimulation(block, next, isAction, item),
+                })),
+                blockId: block.id,
+            });
+            return;
+        }
+        const set = (state.doc.actionSets || []).find(entry => entry.id === option.actionSetId);
+        const action = set && (set.actions || [])[0];
+        simCard({
+            title: label,
+            body: action && action.message
+                ? 'The bot would reply: “' + action.message + '”'
+                : (set ? 'This Action Set has no message yet.' : 'No Action Set is attached to this option yet.'),
+            restriction: set
+                ? 'Action Set “' + (set.name || 'unnamed') + '”' + (action && action.public ? ' · posted publicly' : ' · posted privately') + '. Simulated only.'
+                : 'Nothing is sent from this page.',
+            options: (block.options || []).map(next => ({
+                label: (next.emoji ? next.emoji + ' ' : '') + (next.label || 'Option'),
+                onClick: () => showOptionSimulation(block, next, isAction, item),
+            })),
+            blockId: block.id,
+        });
+    }
+
     function renderPreview() {
         const payload = D.toPayload(state.doc);
         state.payload = payload;
-        P.render($('preview'), payload, { attachmentUrls: attachmentUrlMap() });
+        P.render($('preview'), payload, {
+            attachmentUrls: attachmentUrlMap(),
+            revealed: state.revealed,
+        });
+        hideSimCard();
+        state.simClaimed = new Set();
         $('payload-json').textContent = JSON.stringify(payload, null, 2);
         $('payload-meta').textContent = payload.components
             ? D.v2Budget(payload).components + ' components · ' + D.v2Budget(payload).textChars + ' text characters'
@@ -1046,22 +1332,32 @@
         const status = state.save;
         const text = $('save-status');
         const dot = $('save-dot');
-        dot.className = 'dot ' + status.status;
+        const online = state.net.online;
+        dot.className = 'dot ' + (online ? status.status : 'offline');
         const retry = $('retry-save');
-        retry.hidden = status.status !== 'error';
-        if (status.status === 'error') {
-            text.textContent = 'Draft not saved — ' + status.error;
+        const review = $('conflict-btn');
+        const restore = $('restore-btn');
+        retry.hidden = status.status !== 'error' || Boolean(state.conflict);
+        review.hidden = !state.conflict;
+        if (restore) restore.hidden = !state.restorable;
+        const clock = time => new Date(time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+        if (state.conflict) {
+            text.textContent = 'Another tab saved this draft · nothing was overwritten';
+        } else if (status.status === 'error') {
+            text.textContent = 'Save failed: ' + status.error + ' (your edits are still here)';
         } else if (status.status === 'saving') {
-            text.textContent = 'Saving draft…';
+            text.textContent = online ? 'Saving…' : 'Offline · saving on this device…';
         } else if (status.status === 'dirty') {
-            text.textContent = 'Unsaved changes…';
+            text.textContent = online ? 'Unsaved changes…' : 'Offline · unsaved changes…';
         } else if (status.status === 'saved') {
-            const time = status.at ? new Date(status.at) : new Date();
-            text.textContent = 'Draft saved · ' + time.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+            const at = status.at ? clock(status.at) : '';
+            text.textContent = (online ? 'Saved on this device' : 'Offline · saved on this device') +
+                (at ? ' · ' + at : '');
         } else if (status.status === 'loading') {
             text.textContent = 'Loading draft…';
         } else {
-            text.textContent = 'New draft';
+            text.textContent = online ? 'New draft · nothing saved yet' : 'Offline · new draft';
         }
         renderDraftMeta();
     }
@@ -1087,6 +1383,12 @@
     async function saveNow() {
         clearTimeout(state.saveTimer);
         if (!state.doc) return;
+        if (state.conflict) {
+            // Another tab holds a newer copy. Ask first; never overwrite.
+            state.save = { status: 'dirty', error: null, at: state.save.at };
+            renderSave();
+            return;
+        }
         const seq = ++state.saveSeq;
         const guild = state.guildId;
         const format = state.format;
@@ -1098,11 +1400,153 @@
             const result = await window.NeroDraft.saveDraft(guild, format, snapshot, assets);
             if (seq !== state.saveSeq) return;
             state.save = { status: 'saved', error: null, at: result.updatedAt };
+            announceDraft(savedKey(guild, format), P.hash(JSON.stringify(snapshot)), result.updatedAt);
         } catch (error) {
             if (seq !== state.saveSeq) return;
             state.save = { status: 'error', error: error.message || String(error), at: null };
         }
         renderSave();
+    }
+
+    // ── two tabs, one draft ──────────────────────────────────────
+    // Each tab says when it saved. A tab that hears about a save it did not
+    // make asks which copy to keep instead of writing over it.
+    const TAB_ID = 'tab-' + Math.random().toString(36).slice(2, 10);
+    let draftChannel = null;
+
+    function savedKey(guildId, format) {
+        return String(guildId) + ':' + (format === 'v2' ? 'v2' : 'classic');
+    }
+
+    function openDraftChannel() {
+        if (draftChannel || typeof window.BroadcastChannel !== 'function') return;
+        try {
+            draftChannel = new window.BroadcastChannel('nero-draft');
+        } catch (error) {
+            draftChannel = null;
+            return;
+        }
+        draftChannel.onmessage = event => {
+            const data = event.data || {};
+            if (!data || data.tabId === TAB_ID) return;
+            if (data.key !== savedKey(state.guildId, state.format)) return;
+            if (!state.doc) return;
+            if (data.hash === P.hash(JSON.stringify(state.doc))) return;
+            state.conflict = { tabId: data.tabId, at: data.at, hash: data.hash };
+            renderSave();
+            openConflict();
+        };
+    }
+
+    function announceDraft(key, hash, at) {
+        openDraftChannel();
+        if (!draftChannel) return;
+        try {
+            draftChannel.postMessage({ tabId: TAB_ID, key: key, hash: hash, at: at });
+        } catch (error) {
+            /* channel closed */
+        }
+    }
+
+    function openConflict() {
+        if (!state.conflict) return;
+        const when = $('conflict-when');
+        if (when) {
+            when.textContent = state.conflict.at
+                ? 'at ' + new Date(state.conflict.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+                : 'just now';
+        }
+        openDialog('conflict-dialog');
+    }
+
+    function resolveConflict(choice) {
+        closeDialog('conflict-dialog');
+        if (choice === 'later') {
+            renderSave();
+            return;
+        }
+        if (choice === 'mine') {
+            state.conflict = null;
+            renderSave();
+            saveNow();
+            toast('Keeping this tab’s copy');
+            return;
+        }
+        if (choice === 'theirs') {
+            // The local copy is not thrown away: it becomes the restorable one.
+            keepRestorable('this tab before loading the other tab')
+                .catch(() => {})
+                .then(async () => {
+                    state.conflict = null;
+                    const loaded = await window.NeroDraft.loadDraft(state.guildId, state.format).catch(() => null);
+                    if (loaded && loaded.doc) {
+                        pushHistory('other-tab');
+                        state.doc = normalizeDoc(loaded.doc);
+                        state.assets = loaded.assets || new Map();
+                        rebuildUrls();
+                        renderBlocks();
+                        renderAddMenu();
+                        renderTargets();
+                        commit({ save: false });
+                        state.save = { status: 'saved', error: null, at: loaded.updatedAt || null };
+                    }
+                    renderSave();
+                    toast('Loaded the other tab’s draft');
+                });
+        }
+    }
+
+    // ── the one restorable copy ──────────────────────────────────
+    async function keepRestorable(label) {
+        if (!state.doc) return null;
+        try {
+            const saved = await window.NeroDraft.saveRestore(
+                state.guildId, state.format, D.cloneDoc(state.doc), label);
+            state.restorable = { label: saved.label, at: saved.updatedAt };
+            renderSave();
+            return saved;
+        } catch (error) {
+            return null;
+        }
+    }
+
+    async function restorePrevious() {
+        if (state.restoreBusy) return;
+        state.restoreBusy = true;
+        const restore = $('restore-btn');
+        if (restore) restore.disabled = true;
+        try {
+            const stored = await window.NeroDraft.loadRestore(state.guildId, state.format);
+            if (!stored || !stored.doc) {
+                toast('No restorable copy on this device');
+                return;
+            }
+            const current = D.cloneDoc(state.doc);
+            pushHistory('restore');
+            state.doc = normalizeDoc(stored.doc);
+            state.assets = new Map();
+            state.open = new Set();
+            rebuildUrls();
+            renderBlocks();
+            renderAddMenu();
+            renderTargets();
+            commit({ save: false });
+            await saveNow();
+            // Restoring is itself reversible: keep the copy it replaced.
+            try {
+                await window.NeroDraft.saveRestore(state.guildId, state.format, current, 'before restore');
+                state.restorable = { label: 'before restore', at: new Date().toISOString() };
+            } catch (error) {
+                state.restorable = null;
+            }
+            renderSave();
+            toast('Previous draft restored');
+        } catch (error) {
+            toast('Could not restore: ' + (error.message || error));
+        } finally {
+            state.restoreBusy = false;
+            if (restore) restore.disabled = false;
+        }
     }
 
     async function flushSave() {
@@ -1371,7 +1815,10 @@
         list.textContent = '';
         $('as-note').textContent = state.actionSets.length
             ? state.actionSets.length + ' set' + (state.actionSets.length === 1 ? '' : 's') + ' on this server'
-            : 'No Action Sets on this server yet.';
+            : (state.asError ? 'Action Sets could not be read' : 'No Action Sets on this server yet.');
+        if (state.asError) {
+            list.appendChild(h('p', 'hint', 'List not refreshed: ' + state.asError));
+        }
         if (!state.actionSets.length) {
             list.appendChild(h('p', 'hint', 'Create one below; every menu option on this server can use it.'));
             return;
@@ -1409,12 +1856,15 @@
         try {
             const data = await apiJson(API + '/action-sets');
             state.actionSets = Array.isArray(data.action_sets) ? data.action_sets : [];
+            state.asError = null;
             renderActionSetsList();
             return true;
         } catch (error) {
-            state.actionSets = [];
+            // Keep whatever rows the dialog already had, and keep the form
+            // exactly as typed; say why the list is stale.
+            state.asError = apiErrorText(error);
             renderActionSetsList();
-            if (status) status.textContent = 'Could not load Action Sets: ' + error.message;
+            if (status) status.textContent = 'Could not load Action Sets: ' + state.asError;
             return false;
         }
     }
@@ -1744,13 +2194,15 @@
             // session). The fake second server from the prototype is not
             // offered, and the picker is hidden rather than faked.
             state.guildId = String(host.dataset.guildId);
-            const control = $('guild-select').closest('.control');
-            if (control) control.hidden = true;
+            // One real server: the picker shows it and stays shut.
+            $('guild-select').disabled = true;
         } else {
             state.guildId = readPref('guild') || D.GUILDS[0].id;
         }
         state.format = readPref('format') === 'v2' ? 'v2' : 'classic';
         $('guild-select').value = state.guildId;
+        // Two tabs can be open; listen before the first save can happen.
+        openDraftChannel();
         markModeButtons();
         await loadCurrent();
         state.booted = true;
@@ -1799,6 +2251,18 @@
         }
         renderSave();
         renderTargets();
+        refreshRestorable();
+    }
+
+    // Show the Restore button when a kept copy exists for this draft.
+    async function refreshRestorable() {
+        try {
+            const stored = await window.NeroDraft.loadRestore(state.guildId, state.format);
+            state.restorable = stored ? { label: stored.label, at: stored.updatedAt } : null;
+        } catch (error) {
+            state.restorable = null;
+        }
+        renderSave();
     }
 
     function normalizeDoc(doc) {
@@ -1846,7 +2310,8 @@
             button.setAttribute('aria-selected', String(active));
             button.classList.toggle('is-active', active);
         });
-        $('copy-v2').disabled = state.format !== 'classic';
+        const copyGroup = $('copy-v2-group');
+        if (copyGroup) copyGroup.hidden = state.format !== 'classic';
         renderAddMenu();
         if ($('templates-dialog') && $('templates-dialog').open) templatesNote();
     }
@@ -1871,6 +2336,7 @@
     async function loadFixture(id) {
         const doc = F.load(id, state.guildId, state.format);
         if (!doc) return;
+        await keepRestorable('before the fixture');
         state.doc = normalizeDoc(doc);
         state.assets = new Map();
         state.open = new Set();
@@ -1940,7 +2406,7 @@
     // One system for + Add, ⋯, emoji and mention (editor-panel.js owns the
     // geometry). Menus became popovers/sheets like the pickers, so nothing
     // opens a backdrop over the message any more.
-    const PANEL_ANCHORS = { 'add-menu': 'add-btn', 'more-menu': 'more-btn' };
+    const PANEL_ANCHORS = { 'add-menu': 'add-btn', 'more-menu': 'more-btn', 'developer-panel': 'dev-btn' };
 
     function focusedFieldRect() {
         const el = focusedField();
@@ -1949,7 +2415,6 @@
 
     function openPanel(id, anchorId, options) {
         options = options || {};
-        if ($('developer-menu')) $('developer-menu').hidden = true;
         const el = NP.show(id, {
             anchor: anchorId ? $(anchorId) : null,
             fieldRect: options.fieldRect || focusedFieldRect,
@@ -1964,28 +2429,16 @@
     }
 
     function panelOpen(id) {
-        if (id === 'developer-menu') {
-            const node = $('developer-menu');
-            return !!(node && !node.hidden);
-        }
         return NP.current() === id;
     }
 
     function setMenu(id, open) {
-        if (id === 'developer-menu') {
-            const node = $(id);
-            if (node) node.hidden = !open;
-            const trigger = $('developer-btn');
-            if (trigger) trigger.setAttribute('aria-expanded', String(open));
-            return;
-        }
         if (open) openPanel(id, PANEL_ANCHORS[id]);
         else if (NP.current() === id) NP.close();
     }
 
     function closeMenus(exceptId) {
         if (NP.current() && NP.current() !== exceptId) NP.close();
-        if (exceptId !== 'developer-menu' && $('developer-menu')) $('developer-menu').hidden = true;
         Object.keys(PANEL_ANCHORS).forEach(id => {
             if (id === exceptId) return;
             const trigger = $(PANEL_ANCHORS[id]);
@@ -2010,6 +2463,11 @@
     // ── HTTP ─────────────────────────────────────────────────────
     async function apiJson(url, options) {
         options = options || {};
+        if (navigator.onLine === false) {
+            const offline = new Error('Unavailable offline');
+            offline.offline = true;
+            throw offline;
+        }
         const response = await fetch(url, Object.assign({
             credentials: 'same-origin',
             headers: {
@@ -2027,7 +2485,10 @@
             data = null;
         }
         if (!response.ok) {
-            throw new Error((data && (data.error || data.message)) || ('HTTP ' + response.status));
+            const error = new Error((data && (data.error || data.message)) || ('HTTP ' + response.status));
+            error.status = response.status;
+            error.auth = response.status === 401 || response.status === 403;
+            throw error;
         }
         return data || {};
     }
@@ -2078,19 +2539,31 @@
         }
     }
 
+    // One place that turns a failed request into a sentence that keeps the
+    // writer calm: the text is still here, and what to do next.
+    function apiErrorText(error) {
+        if (!error) return 'Unknown error';
+        if (error.offline) return 'Unavailable offline — your text is still here.';
+        if (error.auth) return 'Session expired — sign in again, then retry. Nothing was lost.';
+        return error.message || String(error);
+    }
+
     async function refreshTemplates() {
         const select = $('template-select');
         templatesNote();
+        state.templatesError = null;
         try {
             const data = await apiJson(API + '/templates');
             state.templates = Array.isArray(data.templates) ? data.templates : [];
         } catch (error) {
-            state.templates = [];
-            templateStatus('Could not list templates: ' + error.message, 'error');
+            // Keep the list the dialog already showed instead of claiming
+            // the server has no templates.
+            state.templatesError = apiErrorText(error);
+            templateStatus('Could not list templates: ' + state.templatesError, 'error');
         }
         select.textContent = '';
         if (!state.templates.length) {
-            const option = h('option', null, 'No saved templates');
+            const option = h('option', null, state.templatesError ? 'Templates unavailable' : 'No saved templates');
             option.value = '';
             select.appendChild(option);
         }
@@ -2129,7 +2602,7 @@
             $('template-select').value = name.toLowerCase();
             $('template-name').value = name.toLowerCase();
         } catch (error) {
-            templateStatus('Not saved: ' + error.message, 'error');
+            templateStatus('Not saved: ' + apiErrorText(error), 'error');
         }
     }
 
@@ -2144,7 +2617,7 @@
         try {
             data = await apiJson(API + '/template/' + encodeURIComponent(name));
         } catch (error) {
-            templateStatus('Could not load: ' + error.message, 'error');
+            templateStatus('Could not load: ' + apiErrorText(error), 'error');
             return;
         }
         if (!data.template) {
@@ -2185,13 +2658,15 @@
             templateStatus('Deleted “' + name + '”.', 'ok');
             await refreshTemplates();
         } catch (error) {
-            templateStatus('Not deleted: ' + error.message, 'error');
+            templateStatus('Not deleted: ' + apiErrorText(error), 'error');
         }
     }
 
     // Replacing the document is one undo step, always.
     async function adoptDocument(doc, label) {
         await flushSave();
+        // One restorable copy of what was on screen before the replace.
+        await keepRestorable('before ' + (label || 'import'));
         pushHistory('adopt');
         if (doc.format !== state.format) {
             state.format = doc.format === 'v2' ? 'v2' : 'classic';
@@ -2782,6 +3257,7 @@
             return;
         }
         state.resetArmed = 0;
+        keepRestorable('before Reset').catch(() => {});
         pushHistory('reset');
         state.doc = D.newDocument(state.guildId, state.format);
         state.assets = new Map();
@@ -2796,6 +3272,13 @@
     function onFieldInput(event) {
         const target = event.target;
         if (!target.dataset || !target.dataset.path) return;
+        // Text fields already commit on `input`. Their `change` (fired when
+        // the field loses focus) would re-render the block list and the
+        // preview mid-click, which used to swallow the tap that opened a
+        // select in the preview: the press landed, the element was gone
+        // before mouseup, and no click event followed.
+        if (event.type === 'change' &&
+            (target.tagName === 'TEXTAREA' || target.tagName === 'INPUT')) return;
         let path;
         try {
             path = JSON.parse(target.dataset.path);
@@ -2976,6 +3459,7 @@
         listen($('blocks'), 'input', onFieldInput);
         listen($('blocks'), 'change', onFieldInput);
         listen($('blocks'), 'click', onClick);
+        listen($('workspace-bar'), 'click', onClick);   // undo / redo live here now
         listen($('blocks'), 'change', event => {
             const target = event.target;
             if (target.dataset && target.dataset.fileInputFor) {
@@ -2988,23 +3472,42 @@
         listen($('add-menu'), 'click', onClick);
         listen($('more-menu'), 'click', onClick);
 
+        // A trigger either opens its panel or closes it. Switching from one
+        // trigger to another is handled inside the panel module, which keeps
+        // the single history entry; closing here first would spend that
+        // entry and send Back past the page.
         listen($('add-btn'), 'click', event => {
             event.stopPropagation();
             if (panelOpen('add-menu')) { NP.close(); return; }
-            closeMenus();
             openPanel('add-menu', 'add-btn');
         });
         listen($('more-btn'), 'click', event => {
             event.stopPropagation();
             if (panelOpen('more-menu')) { NP.close(); return; }
-            closeMenus();
             openPanel('more-menu', 'more-btn');
         });
-        listen($('developer-btn'), 'click', event => {
+        listen($('conflict-btn'), 'click', openConflict);
+        listen($('conflict-mine'), 'click', () => resolveConflict('mine'));
+        listen($('conflict-theirs'), 'click', () => resolveConflict('theirs'));
+        listen($('conflict-cancel'), 'click', () => resolveConflict('later'));
+        listen($('restore-btn'), 'click', restorePrevious);
+        listen(window, 'online', () => {
+            state.net.online = true;
+            renderSave();
+            toast('Back online · saving again');
+        });
+        listen(window, 'offline', () => {
+            state.net.online = false;
+            renderSave();
+            toast('Offline · edits keep saving on this device');
+        });
+        listen($('dev-btn'), 'click', event => {
             event.stopPropagation();
-            setMenu('developer-menu', !panelOpen('developer-menu'));
+            if (panelOpen('developer-panel')) { NP.close(); return; }
+            openPanel('developer-panel', 'dev-btn');
         });
 
+        listen($('preview'), 'click', onPreviewClick);
         listen($('tab-edit'), 'click', () => setTab('edit'));
         listen($('tab-preview'), 'click', () => setTab('preview'));
 
@@ -3271,6 +3774,44 @@
                 return !!el;
             },
             menus: () => Object.keys(MENUS).filter(id => panelOpen(id)),
+            status: () => ({ status: state.save.status, error: state.save.error,
+                dot: $('save-dot') ? $('save-dot').className : '',
+                text: $('save-status') ? $('save-status').textContent : '' }),
+            net: () => ({ online: state.net.online }),
+            setOnline: (value) => {
+                state.net.online = !!value;
+                renderSave();
+            },
+            conflict: () => state.conflict,
+            resolveConflict: (choice) => resolveConflict(choice),
+            restorable: () => state.restorable,
+            keepRestorable: (label) => keepRestorable(label),
+            restore: () => restorePrevious(),
+            restoreExists: () => window.NeroDraft.loadRestore(state.guildId, state.format)
+                .then(v => !!v).catch(() => false),
+            sim: () => {
+                const box = $('preview-sim');
+                return box && !box.hidden ? box.textContent : '';
+            },
+            simEdit: () => (root.querySelector('[data-sim-edit]') || {}).dataset
+                ? root.querySelector('[data-sim-edit]').dataset.simEdit : null,
+            closeSim: () => hideSimCard(),
+            editBlockFromPreview: (id) => editBlockFromPreview(id),
+            previewItems: () => previewNodes().map(n => n.dataset.neItem + ':' + (n.dataset.customId || '')),
+            workspace: () => {
+                const bar = $('workspace-bar');
+                if (!bar) return null;
+                const guild = $('guild-select');
+                return {
+                    visible: !bar.hidden,
+                    server: guild ? guild.options[guild.selectedIndex] && guild.options[guild.selectedIndex].text : '',
+                    target: ($('target-select') || {}).value || '',
+                    undoDisabled: $('undo-btn').disabled,
+                    redoDisabled: $('redo-btn').disabled,
+                };
+            },
+            actionSetRows: () => state.actionSets.length,
+            menusOpen: () => (NP ? NP.current() : null),
             panel: () => (NP ? NP.current() : null),
             panelRect: () => {
                 const id = NP ? NP.current() : null;

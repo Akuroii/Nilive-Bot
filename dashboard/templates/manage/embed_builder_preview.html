@@ -80,6 +80,20 @@
                              aria-labelledby="add-btn" data-panel="add" data-anchor="add-btn" hidden></div>
                     </div>
 
+                        <div class="menu-wrap">
+                        {# Developer tools exist only in the preview build. #}
+                        <button type="button" id="dev-btn" class="btn ghost dev-trigger"
+                                aria-haspopup="true" aria-expanded="false" aria-controls="developer-panel"
+                                title="Developer tools (preview build only)">Dev</button>
+                        <div id="developer-panel" class="menu ne-panel dev-menu" role="menu"
+                             aria-label="Developer tools" data-panel="developer" data-anchor="dev-btn" hidden>
+                            <p class="menu-title">Preview build only</p>
+                            <button type="button" class="menu-item" id="fixtures-btn">Fixtures…</button>
+                            <button type="button" class="menu-item" id="payload-btn">Serialized payload…</button>
+                            <button type="button" class="menu-item" id="copy-payload">Copy payload JSON</button>
+                        </div>
+                    </div>
+
                     <div class="menu-wrap">
                         <button type="button" id="more-btn" class="btn ghost menu-dots"
                                 aria-haspopup="true" aria-expanded="false" aria-controls="more-menu"
@@ -87,44 +101,22 @@
                         <div id="more-menu" class="menu ne-panel" role="menu" aria-label="More actions"
                              data-panel="more" data-anchor="more-btn" hidden>
                             <div class="menu-group">
-                                <label class="menu-field"><span>Server</span>
-                                    <select id="guild-select" aria-label="Draft server"></select>
-                                </label>
-                                <label class="menu-field"><span>Send to</span>
-                                    <select id="target-select" aria-label="Target channel"></select>
-                                </label>
-                            </div>
-                            <div class="menu-group">
-                                <button type="button" class="menu-item" id="undo-btn" data-action="undo" disabled>
-                                    Undo <kbd>Ctrl Z</kbd>
-                                </button>
-                                <button type="button" class="menu-item" id="redo-btn" data-action="redo" disabled>
-                                    Redo <kbd>Ctrl ⇧ Z</kbd>
-                                </button>
-                            </div>
-                            <div class="menu-group">
                                 <button type="button" class="menu-item" id="templates-btn">Templates…</button>
-                                <button type="button" class="menu-item" id="json-btn">JSON…</button>
-                                <button type="button" class="menu-item" id="actionsets-btn">Action Sets…</button>
-                            </div>
-                            <div class="menu-group">
-                                <button type="button" class="menu-item" id="copy-v2">Copy Classic to V2</button>
-                                <button type="button" class="menu-item" id="fixtures-btn">Fixtures…</button>
-                            </div>
-                            <div class="menu-group">
-                                <button type="button" class="menu-item" id="developer-btn"
-                                        aria-expanded="false" aria-controls="developer-menu">
-                                    Developer <span class="menu-caret" aria-hidden="true">▾</span>
+                                <button type="button" class="menu-item" id="json-btn">Import / Export…</button>
+                                <button type="button" class="menu-item" id="actionsets-btn">
+                                    Action Sets… <span class="menu-note">server-wide</span>
                                 </button>
-                                <div class="menu-sub" id="developer-menu" hidden>
-                                    <button type="button" class="menu-item" id="payload-btn">Serialized payload…</button>
-                                    <button type="button" class="menu-item" id="copy-payload">Copy payload JSON</button>
-                                    <button type="button" class="menu-item" id="reset-draft">Reset this draft</button>
-                                </div>
+                            </div>
+                            <div class="menu-group" id="copy-v2-group">
+                                <button type="button" class="menu-item" id="copy-v2">Copy Classic to V2</button>
+                            </div>
+                            <div class="menu-group menu-group-end">
+                                <button type="button" class="menu-item danger" id="reset-draft">Reset this draft</button>
                             </div>
                         </div>
                     </div>
                 </div>
+            </div>
             </div>
         </header>
 
@@ -135,6 +127,28 @@
 
         <main class="layout">
             <section class="pane pane-edit is-active" id="pane-edit" role="tabpanel" aria-labelledby="tab-edit">
+                {# Where this message would go. It left the overflow menu: the
+                   server must always be visible, and the channel sits beside
+                   the Send button that arrives with the send stage. #}
+                <div class="workspace-bar" id="workspace-bar">
+                    <label class="ws-field">
+                        <span class="ws-label">Server</span>
+                        <select id="guild-select" class="input ws-input" aria-label="Draft server"></select>
+                    </label>
+                    <label class="ws-field">
+                        <span class="ws-label">Send to</span>
+                        <select id="target-select" class="input ws-input" aria-label="Target channel"></select>
+                    </label>
+                    <span class="ws-actions">
+                        <button type="button" class="btn ghost small" id="undo-btn" data-action="undo"
+                                disabled title="Undo (Ctrl Z)">Undo</button>
+                        <button type="button" class="btn ghost small" id="redo-btn" data-action="redo"
+                                disabled title="Redo (Ctrl Shift Z)">Redo</button>
+                        <button type="button" class="btn primary small" id="send-btn" disabled
+                                title="Sending arrives in the next stage">Send</button>
+                    </span>
+                </div>
+
                 <div class="pane-head">
                     <h2>Blocks</h2>
                     <p class="budget" id="budget"></p>
@@ -166,6 +180,7 @@
                 </div>
 
                 <div class="preview-mount" id="preview"></div>
+                <div class="preview-sim" id="preview-sim" hidden aria-live="polite"></div>
             </aside>
         </main>
 
@@ -173,6 +188,8 @@
             <span class="dot" id="save-dot" aria-hidden="true"></span>
             <span id="save-status" role="status" aria-live="polite">Loading draft…</span>
             <button type="button" class="btn small secondary" id="retry-save" hidden>Retry save</button>
+            <button type="button" class="btn small secondary" id="conflict-btn" hidden>Review</button>
+            <button type="button" class="btn small ghost" id="restore-btn" hidden>Restore previous draft</button>
             <span class="statusbar-right" id="draft-meta"></span>
         </footer>
 
@@ -352,6 +369,20 @@
                 </div>
                 <div class="dialog-actions">
                     <button class="btn ghost" value="close">Close</button>
+                </div>
+            </form>
+        </dialog>
+
+        {# Two tabs, one draft: never overwrite silently. #}
+        <dialog id="conflict-dialog" aria-labelledby="conflict-title">
+            <form method="dialog" class="dialog-card">
+                <h2 id="conflict-title">This draft changed in another tab</h2>
+                <p>Another tab saved this draft <span id="conflict-when"></span>. Nothing has been overwritten; pick the copy to keep.</p>
+                <p class="hint">The copy you do not keep is stored as the restorable copy.</p>
+                <div class="dialog-actions">
+                    <button value="cancel" class="btn ghost" id="conflict-cancel">Decide later</button>
+                    <button value="theirs" class="btn secondary" id="conflict-theirs">Load the other tab</button>
+                    <button value="mine" class="btn primary" id="conflict-mine">Keep mine</button>
                 </div>
             </form>
         </dialog>

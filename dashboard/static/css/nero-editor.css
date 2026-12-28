@@ -1352,3 +1352,172 @@ textarea.input {
     .panel-grid .btn { justify-self: start; }
     .emoji-grid { grid-template-columns: repeat(auto-fill, minmax(42px, 1fr)); }
 }
+
+/* ═══════════════════════════════════════════════════════════════
+   Round 4 — where the message goes, a menu that fits, and a preview
+   that answers. Nothing here sends anything or navigates.
+   ═══════════════════════════════════════════════════════════════ */
+
+/* server + channel + undo/redo + the future Send button */
+.workspace-bar {
+    position: sticky;
+    top: calc(var(--ne-topbar-h, 66px) + 0px);
+    z-index: 22;
+    display: flex;
+    align-items: flex-end;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 8px 2px;
+    margin-bottom: 4px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border-soft);
+}
+.ws-field { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1 1 130px; }
+.ws-label {
+    font-size: 10.5px;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--muted);
+}
+.ws-input {
+    width: 100%;
+    min-width: 0;
+    max-width: 100%;
+    padding: 6px 8px;
+    font-size: 13px;
+}
+.ws-field + .ws-field { flex: 1 1 200px; }
+.ws-actions { display: flex; gap: 4px; flex: none; margin-left: auto; }
+.ws-actions .btn { padding: 6px 9px; }
+
+/* a wide menu item with a quiet note on the right */
+.menu-note {
+    margin-left: auto;
+    font-size: 11px;
+    color: var(--muted);
+    background: var(--surface-3);
+    border-radius: 999px;
+    padding: 1px 7px;
+}
+.menu-item.danger { color: var(--danger); }
+.menu-item.danger:hover { background: rgba(239, 68, 68, 0.12); }
+.menu-group-end { margin-top: 2px; border-top: 1px solid var(--border); padding-top: 6px; }
+.dev-menu { min-width: 200px; }
+.dev-menu .menu-title { color: var(--muted); }
+
+/* the local answer to a preview click */
+.preview-sim {
+    margin-top: 10px;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    background: var(--surface-2);
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+.preview-sim[hidden] { display: none; }
+.sim-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.sim-badge {
+    font-size: 10px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: #fbbf24;
+    background: rgba(251, 191, 36, 0.14);
+    border-radius: 5px;
+    padding: 2px 6px;
+    flex: none;
+}
+.sim-title { font-size: 13px; color: var(--text); flex: 1 1 auto; min-width: 0; }
+.sim-body { font-size: 13.5px; color: var(--text); overflow-wrap: anywhere; }
+.sim-restriction { font-size: 12px; color: var(--muted); }
+.sim-url {
+    font-family: var(--mono);
+    font-size: 12px;
+    overflow-wrap: anywhere;
+    color: var(--accent);
+}
+.sim-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.sim-option {
+    text-align: left;
+    border: 1px solid var(--border);
+    background: var(--surface-3);
+    color: var(--text);
+    border-radius: 8px;
+    padding: 6px 9px;
+    font-size: 12.5px;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+/* a preview control that answers */
+.dc-button { cursor: pointer; }
+.dc-select { cursor: pointer; }
+.dc-button:hover { filter: brightness(1.1); }
+.dc-spoiler {
+    background: #232428;
+    color: transparent;
+    border-radius: 4px;
+    cursor: pointer;
+    padding: 0 3px;
+}
+.dc-spoiler.is-revealed { background: var(--surface-3); color: inherit; }
+.dc-collapsible { cursor: pointer; }
+button.dc-select { font: inherit; text-align: left; color: #949ba4; }
+.dc-container-spoiler { position: relative; }
+.dc-container-spoiler > *:not(.dc-spoiler-shield) { filter: blur(6px); opacity: 0.55; user-select: none; }
+.dc-spoiler-shield {
+    position: absolute;
+    inset: 0;
+    z-index: 2;
+    border: 1px dashed var(--border);
+    border-radius: 8px;
+    background: rgba(30, 31, 34, 0.72);
+    color: #dbdee1;
+    font: inherit;
+    font-size: 12px;
+    cursor: pointer;
+}
+.dc-spoiler:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+/* the block the preview sent you to */
+.block.is-highlighted {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+    transition: outline-color 160ms ease;
+}
+
+/* 320 px with the dev trigger added: the header must still fit in one row.
+   The dashboard topbar already names the page, so the brand mark goes. */
+@media (max-width: 420px) {
+    .app-header .brand { display: none; }
+    .app-header .mode-switch button { padding: 5px 8px; font-size: 12px; }
+    .app-header #add-btn, .app-header #more-btn { padding: 6px 9px; }
+    .app-header #dev-btn { padding: 5px 6px; font-size: 10px; letter-spacing: 0.04em; }
+    .app-header .bar-actions { gap: 4px; min-width: 0; }
+    .app-header .bar { gap: 6px; }
+}
+
+/* Narrow phones: the server gets a full line of its own (its name is the
+   thing you must be able to read), then channel + the three buttons. */
+@media (max-width: 560px) {
+    .workspace-bar { gap: 6px 8px; }
+    .workspace-bar .ws-field:first-of-type { flex: 1 1 100%; }
+    .workspace-bar .ws-field + .ws-field { flex: 1 1 96px; }
+    .ws-actions { gap: 4px; }
+    .ws-actions .btn { padding: 5px 7px; font-size: 12px; }
+    .btn.primary:disabled { filter: saturate(0.5); }
+}
+
+@media (max-width: 980px) {
+    .workspace-bar {
+        position: static;
+        padding: 6px 2px;
+        gap: 6px;
+    }
+    .ws-field { flex: 1 1 110px; }
+    .ws-actions .btn { padding: 6px 8px; font-size: 12px; }
+    :host([data-writing]) .workspace-bar { display: none; }
+}
