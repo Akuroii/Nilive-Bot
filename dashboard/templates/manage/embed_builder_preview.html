@@ -17,18 +17,22 @@
        css/nero-editor.css, so the editor's own tokens and element rules
        (`*`, `h1`, `.btn`, `.field`) cannot restyle the dashboard around it.
        A preview must not change the shell it is previewed in.
-     * the guild the draft namespace is keyed by, server-rendered from the
-       session — the same value the two existing builder routes use.
+     * the guild the draft namespace is keyed by, server-rendered: the real
+       session guild when signed in (the same value the two existing builder
+       routes use), otherwise a fixed preview guild, so nothing real is read.
 
-   Access: same permission key as /embed-builder ("embedbuilder"), so the
-   preview never widens who can open the real editor. There is no separate
-   login path: the normal dashboard session is the only way in, exactly like
-   every other page.
+   Access: PUBLIC ON PURPOSE, and this is the only page in the app that is.
+   The route exists so the editor can be opened by URL and reviewed without a
+   Discord OAuth round-trip; it reads no database row without a session, sends
+   nothing and stores nothing. When the editor replaces /embed-builder, the
+   route must be moved behind require_page("embedbuilder") again — see the
+   route comment in dashboard/app.py and docs/nero-editor/README.md.
    ═══════════════════════════════════════════════════════════════════════ #}
 
 {% block title %}Embed Builder{% endblock %}
 
 {% block extra_head %}
+<meta name="robots" content="noindex">
 <style>
     /* The editor owns the whole content area, edge to edge: its sticky header
        sits directly under the dashboard topbar instead of a page padding

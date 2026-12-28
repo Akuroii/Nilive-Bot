@@ -7,6 +7,21 @@ the login page and every production route are **unchanged** too. The new page
 is reachable by URL only (it is not in the navigation), it sends nothing and
 it writes no database rows.
 
+Access is deliberately different from every other page, in two steps:
+
+- the route is **only registered when `NERO_PREVIEW_BUILD=1`** — the launcher
+  sets it. Without the flag `/embed-builder/preview` does not exist at all, so
+  the dashboard keeps its "every page is behind a permission check" invariant
+  (the route audit in `tests/test_dashboard_developer_gate.py` walks `url_map`
+  and is right to demand it — that test passes unchanged);
+- when registered it has **no `@require_page`**, so it opens by URL with no
+  account and no Discord OAuth round-trip. Every other page keeps its gate
+  (asserted in the suite: `/`, `/embed-builder` and `/members` still redirect
+  to `/login`).
+
+Before this editor becomes the real `/embed-builder`, that route goes back
+behind `require_page("embedbuilder")` or is removed — see "Next step".
+
 Recorded tree: `main` at `3426c8fa2c76b075e86a48455ae0651514666a05`
 (branch `arena/c13682d3-nilive-bot`, branched from that commit), plus
 `b9ce969` (audit + standalone prototype) and the commit that follows it
@@ -42,23 +57,27 @@ standalone file:
 
 ```bash
 python scripts/run_preview_server.py --port 8111
-# 1) http://127.0.0.1:8111/demo-login            <- creates the review session
-# 2) http://127.0.0.1:8111/embed-builder/preview <- the editor
+# → http://127.0.0.1:8111/embed-builder/preview
 ```
 
-The launcher does three things and nothing else: it points `DATABASE_PATH` at
-a **temp** SQLite file, seeds one guild plus one manual `owner` grant for a
-fixed demo reviewer, and starts the real Flask app. It sets
-`DASHBOARD_DEMO_LOGIN=1`, which is the dashboard's **existing** env-gated
-local review login (`/demo-login` is a 404 unless that flag is set; the same
-route `scripts/preview_minigames_dashboard.py` uses). That is a dev-script
-flag, not a new login page and not an auth bypass in the product.
+No login step, no account, no Discord OAuth. The launcher only gives the app
+the environment it refuses to boot without: `DATABASE_PATH` pointing at a
+**temp** SQLite file, `SECRET_KEY`/`OWNER_ID`, real credentials stripped, then
+`init_db()` and the unmodified Flask app. It also sets `NERO_PREVIEW_BUILD=1`,
+which registers the preview route (off by default; see the access note above).
+It deliberately does **not** enable the dashboard's local review login
+(`DASHBOARD_DEMO_LOGIN` stays off, so `/demo-login` is a 404).
 
-The page itself is a normal dashboard page: it sits behind the normal session
-and `@require_page("embedbuilder")` — the same permission key as
-`/embed-builder` and `/embed-builder/v2`. An anonymous visit redirects to the
-real login page (asserted in the suite). The route reads no query string and
-writes nothing.
+Running the page inside your own dashboard instead: start it with
+`NERO_PREVIEW_BUILD=1` in the environment and open
+`/embed-builder/preview` — signed in, it then uses your real guild id and name.
+
+Without a session the page renders a fixed preview guild
+(`Nero Preview Server`, id `900000000000000003`) and a "Preview reviewer /
+Guest" identity so the real sidebar, topbar and draft namespace still work;
+it reads no database row in that case. If you do visit it inside a normal
+signed-in dashboard session, it uses your guild id and name instead. The route
+reads no query string and writes nothing.
 
 ### Open it on your phone
 
@@ -66,13 +85,12 @@ Same Wi-Fi:
 
 1. `python scripts/run_preview_server.py --port 8111 --host 0.0.0.0`
 2. Find the computer's LAN address (`ip addr` / `ipconfig`).
-3. On the phone: `http://<that-ip>:8111/demo-login`, then
-   `http://<that-ip>:8111/embed-builder/preview`.
+3. On the phone: `http://<that-ip>:8111/embed-builder/preview` — that is it.
 
 Arena live preview: the server started for this session is bound to
 `0.0.0.0:8111`, so the session's preview URL serves the same page
-(`https://8111-<sandbox>.e2b.app/embed-builder/preview`). Use `/demo-login`
-first — the session cookie is per browser, so it must be created there.
+(`https://8111-<sandbox>.e2b.app/embed-builder/preview`). No cookie, no
+`/demo-login`, nothing to sign in to.
 
 Phone behaviour to look for: **Edit/Preview** tabs under the topbar (one pane
 at a time), the tab's scroll position is restored when you come back, and the
@@ -124,7 +142,8 @@ tabs stick directly under the dashboard's own topbar.
 - **Limits enforced**: 40 components, 4000 text characters, 10 top-level
   components, legal nesting, plus the classic limits (2000 content, 10 embeds,
   6000 embed characters, 5 rows, 25 buttons, 25 options, 10 attachments).
-- **Draft autosave per (session guild, format)**, including attachment bytes;
+- **Draft autosave per (guild, format)** — your session guild when signed in,
+  the fixed preview guild otherwise — including attachment bytes;
   the status bar names the failure and offers **Retry save**.
 - **Copy Classic to V2** creates a *new* draft and lists what changes and what
   is lost; the Classic draft is untouched (asserted).
@@ -141,14 +160,15 @@ CHROMIUM_EXECUTABLE=/path/to/chromium \
 ```
 
 The suite starts `scripts/run_preview_server.py` itself on
-`NERO_PREVIEW_PORT` (default 8137), logs in through `/demo-login`, and reuses
-that cookie for every context. It checks, at 1440 / 390 / 320:
+`NERO_PREVIEW_PORT` (default 8137) with no cookies in any context, so every
+check runs as a signed-out visitor. It checks, at 1440 / 390 / 320:
 
-- **shell:** anonymous visit → `/login`; 200 in place; topbar title; sidebar
-  present; editor mounted with no `data-page-error`; shadow root present; the
-  editor sheet absent from `document.styleSheets`; published topbar height
-  matches the real one; no script errors; the draft is keyed by the session
-  guild;
+- **shell:** opens with **no session at all** (no redirect); `/`,
+  `/embed-builder` and `/members` still redirect to `/login`; `/demo-login`
+  404; topbar title; sidebar present; editor mounted with no
+  `data-page-error`; shadow root present; the editor sheet absent from
+  `document.styleSheets`; published topbar height matches the real one; no
+  script errors; the draft is keyed by the preview guild;
 - **desktop:** load, inline edit → payload, move up/down, Action Menu
   settings, 40-component V2 fixture (40/40 components, 0 issues, `flags`
   32768, blocks collapsed), nested edit, validation over 40, Classic → V2 copy
@@ -160,7 +180,7 @@ Exact command used here (this sandbox has no browser; see the note below):
 
 ```bash
 LD_LIBRARY_PATH=/tmp/nssstub .venv/bin/python prototype/nero-editor/tests/test_preview.py
-# 66 passed, 0 failed   — exit 0, ~53 s
+# 71 passed, 0 failed   — exit 0, ~54 s
 ```
 
 One implementation detail the shell forced: Playwright's
@@ -262,8 +282,8 @@ boxes in the screenshots; the payload and layout are unaffected.
 6. **A11y and phone checks** are automated only for the tested paths
    (tabs, scroll, overflow); no screen-reader or real-device pass was run.
 7. **Real Discord guild data** is not used: role/channel lists are the mock
-   fixtures, clearly labelled. Only the guild id/name come from the session
-   and the database.
+   fixtures, clearly labelled. Guild id/name are the session's when signed in,
+   otherwise the fixed preview guild (`Nero Preview Server`).
 8. **The old editor's phone defect** is verified by code inspection at HEAD;
    the originally cited commit `c8afe31` is not present in this clone.
 9. **htmx navigation** into and out of the page is exercised only by the page
@@ -275,5 +295,6 @@ boxes in the screenshots; the payload and layout are unaffected.
 Stage B stops here. Production integration (send route with raw REST JSON for
 V2, per-message error handling in `restore_views`, `allowed_mentions`,
 `normalize_template_doc` discriminator, reusing `drafts.js`+`asset-store.js`,
-and moving this markup out of the shadow root behind a scoped page class) is a
-separate task and needs explicit approval.
+moving this markup out of the shadow root behind a scoped page class, and
+putting `/embed-builder/preview` back behind `require_page("embedbuilder")` or
+retiring it) is a separate task and needs explicit approval.

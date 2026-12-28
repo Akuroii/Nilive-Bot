@@ -1457,12 +1457,25 @@ def embed_builder_v2():
 # A THIRD route, for review only: the new block-list editor rendered inside
 # the real dashboard shell, so it can be judged in the place it will live.
 #
-# Why it is a normal dashboard page and not a local file:
-#   * it reuses the real session, guild, permission key ("embedbuilder"), CSRF
-#     token, sidebar and topbar — nothing is faked or bypassed, and there is
-#     no second login path to keep secure;
-#   * the draft is keyed by the session's guild, exactly as the send route
-#     will key it.
+# OFF BY DEFAULT, and PUBLIC WHEN ON — both on purpose.
+#   * The route is only REGISTERED when NERO_PREVIEW_BUILD=1 (set by
+#     scripts/run_preview_server.py). Without the flag it does not exist at all,
+#     so the dashboard keeps its invariant "every page is behind a permission
+#     check" — the route audit in tests/test_dashboard_developer_gate.py walks
+#     url_map and is right to demand that.
+#   * When registered it has no @require_page, so the editor can be opened by
+#     URL and reviewed without a Discord OAuth round-trip (impossible on a
+#     review box). It reads NO database row without a session, renders mock
+#     fixtures only, has no send route and writes nothing.
+# When the editor becomes the real /embed-builder, this route gains
+# require_page("embedbuilder") or is removed (see docs/nero-editor/README.md,
+# "Next step").
+#
+# Signed in or not:
+#   * with a session: the real guild id/name (same key the send route will
+#     use for drafts), so a reviewer sees their own server label;
+#   * without one: a fixed preview guild id/name, so the sidebar, draft
+#     namespace and labels still render — and nothing real is read.
 #
 # What it deliberately does NOT do:
 #   * no send route, no database write, no Discord call — the editor keeps its
@@ -1474,15 +1487,25 @@ def embed_builder_v2():
 # The page module (data-page-module="nero-editor-preview") loads the editor's
 # own files and mounts them into a shadow root; see
 # dashboard/templates/manage/embed_builder_preview.html for why.
-@app.route("/embed-builder/preview")
-@require_page("embedbuilder")
-def embed_builder_preview():
-    ctx = get_current_user_context()
-    # The session carries the guild NAME only when the user picked a server in
-    # this session; a direct visit has the id alone. The stored name keeps the
-    # editor's draft label honest ("Nero Preview Server", not a mock name).
-    ctx["guild_name"] = ctx.get("guild_name") or _stored_guild_name(ctx.get("guild_id"))
-    return render("manage/embed_builder_preview.html", **ctx)
+PREVIEW_GUILD_ID = 900000000000000003
+PREVIEW_GUILD_NAME = "Nero Preview Server"
+
+
+if os.getenv("NERO_PREVIEW_BUILD") == "1":
+    @app.route("/embed-builder/preview")
+    def embed_builder_preview():
+        ctx = get_current_user_context()
+        if ctx.get("guild_id"):
+            # Signed in: prefer the name the session carries, else the stored one.
+            ctx["guild_name"] = ctx.get("guild_name") or _stored_guild_name(ctx.get("guild_id"))
+        else:
+            ctx.update({
+                "guild_id": PREVIEW_GUILD_ID,
+                "guild_name": PREVIEW_GUILD_NAME,
+                "user": {"id": 0, "username": "Preview reviewer", "avatar": None},
+                "user_level": "guest",
+            })
+        return render("manage/embed_builder_preview.html", **ctx)
 
 
 # ── Reaction roles ─────────────────────────────────────────────────────────────

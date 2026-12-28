@@ -5,7 +5,8 @@ This is the SAME suite the standalone prototype had, retargeted at the real
 dashboard page (`/embed-builder/preview`), plus the shell-integration checks
 that make it a preview you can rely on:
 
-  shell   · the page is behind the normal session (anonymous → /login)
+  shell   · the preview opens with NO session at all (it is the one public
+            review page), and the rest of the dashboard is still guarded
           · it renders INSIDE the dashboard shell (sidebar, topbar title)
           · the editor's CSS/markup are contained in a shadow root — nothing
             leaks into the dashboard document, and the topbar height reaches
@@ -37,6 +38,7 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
 
 from playwright.sync_api import sync_playwright
@@ -76,24 +78,9 @@ def wait_for_port(port: int, timeout: float = 30.0) -> None:
     raise RuntimeError(f"preview server did not answer on port {port}")
 
 
-def login(browser, viewport: dict) -> tuple:
-    """One local review session, reused by every context (the server is the
-    real dashboard; /demo-login is its env-gated local login)."""
-    context = browser.new_context(viewport=viewport)
-    page = context.new_page()
-    page.goto(BASE + "/demo-login", wait_until="domcontentloaded")
-    page.wait_for_url(BASE + "/", timeout=15000)
-    cookies = context.cookies()
-    page.close()
-    context.close()
-    return cookies
-
-
-def new_context(browser, viewport: dict, cookies: list):
-    context = browser.new_context(viewport=viewport)
-    if cookies:
-        context.add_cookies(cookies)
-    return context
+def new_context(browser, viewport: dict):
+    """A context with NO cookies: the preview must work signed out."""
+    return browser.new_context(viewport=viewport)
 
 
 def wait_expr(page, expression: str, timeout: int = 10000) -> None:
@@ -180,18 +167,28 @@ def no_horizontal_overflow(page) -> tuple[bool, str]:
     return scroll_width <= width, f"scrollWidth {scroll_width} vs innerWidth {width}"
 
 
-def shell_suite(browser, cookies: list) -> None:
-    # Anonymous visit: the page is a normal dashboard page, so it must bounce
-    # to the login page — there is no separate preview login and no bypass.
-    context = browser.new_context(viewport={"width": 1280, "height": 900})
+def shell_suite(browser) -> None:
+    # The preview is the one deliberately public page: it must open with no
+    # session, no cookie and no redirect...
+    context = new_context(browser, {"width": 1280, "height": 900})
     page = context.new_page()
     page.goto(PREVIEW + "?probe=anonymous", wait_until="domcontentloaded")
-    check("shell: an anonymous visit is redirected to the login page",
-          page.url.rstrip("/").endswith("/login"), page.url)
-    page.close()
-    context.close()
+    check("shell: the preview opens with no session at all (no login redirect)",
+          urllib.parse.urlparse(page.url).path == "/embed-builder/preview", page.url)
+    page.wait_for_selector("#palette .palette-btn")
+    check("shell: the anonymous page still mounts the editor",
+          page.evaluate(f"!!document.getElementById('{HOST_ID}').shadowRoot"))
+    # ...while every real page keeps its own gate, which is the part that
+    # matters: removing the gate here must not remove it anywhere else.
+    for guarded in ("/", "/embed-builder", "/members"):
+        page.goto(BASE + guarded, wait_until="domcontentloaded")
+        check(f"shell: {guarded} is still redirected to the login page",
+              page.url.rstrip("/").endswith("/login"), page.url)
+    review_login = context.request.get(BASE + "/demo-login")
+    check("shell: no local review login route is exposed by the launcher",
+          review_login.status == 404, str(review_login.status))
 
-    context = new_context(browser, {"width": 1440, "height": 1000}, cookies)
+    context = new_context(browser, {"width": 1440, "height": 1000})
     page = context.new_page()
     errors: list[str] = []
     page.on("pageerror", lambda exc: errors.append(str(exc)))
@@ -200,7 +197,7 @@ def shell_suite(browser, cookies: list) -> None:
     wait_expr(page, "window.NeroProto && window.NeroProto.save().status !== 'loading'")
 
     check("shell: the page is served inside the dashboard (200, no redirect)",
-          page.url.rstrip("/").endswith("/embed-builder/preview"), page.url)
+          urllib.parse.urlparse(page.url).path == "/embed-builder/preview", page.url)
     check("shell: the dashboard topbar titles the page", page.locator("#page-title").inner_text() == "Embed Builder",
           page.locator("#page-title").inner_text())
     check("shell: the dashboard sidebar is present", page.locator("#sidebar").is_visible())
@@ -231,8 +228,8 @@ def shell_suite(browser, cookies: list) -> None:
     context.close()
 
 
-def desktop_suite(browser, cookies: list) -> None:
-    context = new_context(browser, {"width": 1440, "height": 1000}, cookies)
+def desktop_suite(browser) -> None:
+    context = new_context(browser, {"width": 1440, "height": 1000})
     page = context.new_page()
     errors: list[str] = []
     page.on("pageerror", lambda exc: errors.append(str(exc)))
@@ -353,7 +350,7 @@ def desktop_suite(browser, cookies: list) -> None:
     context.close()
 
     # ── failure + restore (own context so storage starts empty) ────
-    context = new_context(browser, {"width": 1000, "height": 900}, cookies)
+    context = new_context(browser, {"width": 1000, "height": 900})
     page = context.new_page()
     fresh(page, "?failSave=1")
     page.locator(".palette-btn", has_text="Text").click()
@@ -369,8 +366,8 @@ def desktop_suite(browser, cookies: list) -> None:
     context.close()
 
 
-def small_screen_suite(browser, cookies: list, width: int, height: int, label: str, prefix: str) -> None:
-    context = new_context(browser, {"width": width, "height": height}, cookies)
+def small_screen_suite(browser, width: int, height: int, label: str, prefix: str) -> None:
+    context = new_context(browser, {"width": width, "height": height})
     page = context.new_page()
     fresh(page)
     select_mode(page, "v2")
@@ -417,7 +414,7 @@ def small_screen_suite(browser, cookies: list, width: int, height: int, label: s
     context.close()
 
     # refresh keeps text + attachment bytes
-    context = new_context(browser, {"width": width, "height": height}, cookies)
+    context = new_context(browser, {"width": width, "height": height})
     page = context.new_page()
     fresh(page)
     page.locator(".palette-btn", has_text="Text").click()
@@ -457,11 +454,10 @@ def main() -> int:
                 executable_path=CHROMIUM,
                 args=["--no-sandbox", "--disable-dev-shm-usage"],
             )
-            cookies = login(browser, {"width": 1440, "height": 1000})
-            shell_suite(browser, cookies)
-            desktop_suite(browser, cookies)
-            small_screen_suite(browser, cookies, 390, 844, "390px", "08-390")
-            small_screen_suite(browser, cookies, 320, 720, "320px", "09-320")
+            shell_suite(browser)
+            desktop_suite(browser)
+            small_screen_suite(browser, 390, 844, "390px", "08-390")
+            small_screen_suite(browser, 320, 720, "320px", "09-320")
             browser.close()
     finally:
         server.terminate()
