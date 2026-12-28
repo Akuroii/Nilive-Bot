@@ -273,6 +273,7 @@ All of them are the real page inside the dashboard shell (sidebar + topbar).
 | File | Shows |
 | --- | --- |
 | `10-inapp-shell.png` | 1440: the empty editor in the shell, topbar/sticky offsets |
+| `11-sidebar-entry.png` | the sidebar in preview mode: "MESSAGE EDITOR preview" under "Embed Builder" |
 | `01-desktop-classic-editor.png` | 1440: classic draft, text block open, preview from payload |
 | `02-desktop-role-buttons.png` | 1440: role-button block with every setting + panel modes |
 | `03-desktop-action-menu.png` | 1440: Action Menu options and Action Sets |
