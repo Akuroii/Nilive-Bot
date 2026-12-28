@@ -114,10 +114,14 @@
                 });
                 break;
             case 'role_select':
-                block = Object.assign(base, { placeholder: 'Select a role…', options: [] });
+                block = Object.assign(base, {
+                    placeholder: 'Select a role…', minValues: 1, maxValues: 1, options: [],
+                });
                 break;
             case 'action_menu':
-                block = Object.assign(base, { placeholder: 'Choose an option…', options: [] });
+                block = Object.assign(base, {
+                    placeholder: 'Choose an option…', minValues: 1, maxValues: 1, options: [],
+                });
                 break;
             case 'container':
                 block = Object.assign(base, { accentColor: '#5865F2', spoiler: false, children: [] });
@@ -143,33 +147,37 @@
         return Object.assign(block, overrides || {});
     }
 
+    function withId(obj, prefix) {
+        if (!obj.id) obj.id = uid(prefix);
+        return obj;
+    }
     function makeField(patch) {
-        return Object.assign({ id: uid('field'), name: '', value: '', inline: false }, patch || {});
+        return withId(Object.assign({ name: '', value: '', inline: false }, patch || {}), 'field');
     }
     function makeButton(patch) {
-        return Object.assign({
-            id: uid('btn'), label: '', roleId: '', roleName: '', style: 'primary',
-            emoji: '', requiredRoleId: '', requiredRoleName: '',
+        return withId(Object.assign({
+            label: '', roleId: '', roleName: '', style: 'primary',
+            emoji: '', url: '', requiredRoleId: '', requiredRoleName: '',
             boosterOnly: false, expiryDays: 0,
-        }, patch || {});
+        }, patch || {}), 'btn');
     }
     function makeSelectOption(patch) {
-        return Object.assign({
-            id: uid('opt'), label: '', roleId: '', roleName: '', description: '', emoji: '',
+        return withId(Object.assign({
+            label: '', roleId: '', roleName: '', description: '', emoji: '',
             boosterOnly: false, requiredRoleId: '', requiredRoleName: '', expiryDays: 0,
-        }, patch || {});
+        }, patch || {}), 'opt');
     }
     function makeMenuOption(patch) {
-        return Object.assign({
-            id: uid('opt'), label: '', description: '', emoji: '', actionSetId: '', value: '',
-        }, patch || {});
+        return withId(Object.assign({
+            label: '', description: '', emoji: '', actionSetId: '', value: '',
+        }, patch || {}), 'opt');
     }
     function makeActionSet(patch) {
-        return Object.assign({
-            id: uid('set'), name: '', actions: [{
+        return withId(Object.assign({
+            name: '', actions: [{
                 type: 'send_message', message: '', public: false, allowRoleMentions: false,
             }],
-        }, patch || {});
+        }, patch || {}), 'set');
     }
 
     const GUILDS = [
@@ -290,7 +298,7 @@
         return parseInt(raw, 16);
     }
 
-    const STYLE = { primary: 1, secondary: 2, success: 3, danger: 4 };
+    const STYLE = { primary: 1, secondary: 2, success: 3, danger: 4, link: 5 };
 
     function buttonWire(btn) {
         const comp = {
@@ -299,9 +307,20 @@
             label: String(btn.label || btn.roleName || 'Role').slice(0, 80),
             custom_id: 'rr_' + (btn.roleId || '0') + '_draft',
         };
+        if (btn.style === 'link' && btn.url) {
+            comp.style = 5;
+            comp.url = String(btn.url);
+            delete comp.custom_id;
+        }
         const emoji = emojiObject(btn.emoji);
         if (emoji) comp.emoji = emoji;
         return comp;
+    }
+
+    function clampMinMax(value, fallback) {
+        const n = parseInt(value, 10);
+        if (!isFinite(n)) return fallback;
+        return Math.min(25, Math.max(0, n));
     }
 
     function roleSelectWire(block, rowIndex) {
@@ -309,8 +328,8 @@
             type: T.SELECT,
             custom_id: 'rr_sel_draft_' + rowIndex,
             placeholder: String(block.placeholder || 'Select a role…').slice(0, 150),
-            min_values: 1,
-            max_values: 1,
+            min_values: clampMinMax(block.minValues, 1),
+            max_values: clampMinMax(block.maxValues, 1),
             options: block.options.slice(0, 25).map(opt => {
                 const item = {
                     label: String(opt.label || opt.roleName || 'Role').slice(0, 100),
@@ -329,8 +348,8 @@
             type: T.SELECT,
             custom_id: 'act_sel_draft_' + rowIndex,
             placeholder: String(block.placeholder || 'Choose an option…').slice(0, 150),
-            min_values: 1,
-            max_values: 1,
+            min_values: clampMinMax(block.minValues, 1),
+            max_values: clampMinMax(block.maxValues, 1),
             options: block.options.slice(0, 25).map(opt => {
                 const item = {
                     label: String(opt.label || 'Option').slice(0, 100),

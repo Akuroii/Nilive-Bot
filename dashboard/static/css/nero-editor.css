@@ -129,13 +129,19 @@ button { font: inherit; color: inherit; }
 .brand-text { min-width: 0; }
 .brand-sub { color: var(--muted); font-size: 12.5px; }
 
-.toolbar {
+.bar {
     display: flex;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
     align-items: center;
+    justify-content: space-between;
     gap: 10px;
+    width: 100%;
     min-width: 0;
 }
+.bar-actions { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.bar-actions .mode-switch { flex: none; }
+.add-trigger { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.menu-dots { font-size: 18px; line-height: 1; padding: 7px 11px; }
 
 .control { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .control > span { font-size: 12px; color: var(--muted); }
@@ -231,6 +237,106 @@ select.input, .input {
 }
 .menu-item:hover { background: var(--surface-3); }
 .menu .hint { padding: 8px 10px 6px; }
+.menu-group { display: flex; flex-direction: column; gap: 2px; padding: 4px 0; }
+.menu-group + .menu-group { border-top: 1px solid var(--border-soft); }
+.menu-title {
+    margin: 4px 0 2px;
+    padding: 0 10px;
+    font-size: 11px;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--muted);
+}
+.menu-item kbd {
+    float: right;
+    margin-left: 14px;
+    font-family: inherit;
+    font-size: 11px;
+    color: var(--muted);
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 1px 5px;
+}
+.menu-item:disabled { opacity: 0.5; cursor: default; }
+.menu-caret { float: right; margin-left: 12px; color: var(--muted); }
+.menu-sub { display: flex; flex-direction: column; gap: 2px; padding-left: 10px; }
+.menu-sub[hidden] { display: none; }
+.menu-field {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 6px 10px;
+    font-size: 12px;
+    color: var(--muted);
+}
+.menu-field select { max-width: 168px; }
+.menu.left { left: 0; right: auto; }
+.add-menu { min-width: 240px; padding: 4px 6px 8px; }
+.add-menu .menu-item { display: flex; align-items: center; gap: 8px; }
+.add-menu .menu-item .ico { flex: none; }
+
+/* ── formatting toolbar ─────────────────────────────────────── */
+.format-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 2px;
+    margin-bottom: 10px;
+    padding: 3px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    width: fit-content;
+    max-width: 100%;
+}
+.format-bar button {
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    border-radius: 7px;
+    padding: 6px 9px;
+    font-size: 13px;
+    min-width: 32px;
+    cursor: pointer;
+}
+.format-bar button:hover { background: var(--surface-3); color: var(--text); }
+.format-bar button:disabled { opacity: 0.4; cursor: not-allowed; }
+.format-bar .format-sep { width: 1px; height: 18px; background: var(--border); margin: 0 4px; }
+
+/* ── restrictions (role button / option) ────────────────────── */
+.restrictions {
+    border: 1px solid var(--border-soft);
+    border-radius: 10px;
+    padding: 8px 10px;
+    background: var(--surface-2);
+}
+.restrictions > summary {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    cursor: pointer;
+    font-size: 12.5px;
+    color: var(--muted);
+    list-style: none;
+}
+.restrictions > summary::-webkit-details-marker { display: none; }
+.restrictions > summary .caret { width: auto; }
+.restrictions[open] > summary { margin-bottom: 8px; }
+.restrictions .restriction-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    align-items: end;
+}
+.restrictions-badge {
+    background: var(--accent-soft);
+    color: #cbb8ff;
+    border-radius: 999px;
+    padding: 1px 8px;
+    font-size: 11px;
+}
+.restrictions-badge[hidden] { display: none; }
 
 /* ── phone tabs ─────────────────────────────────────────────── */
 .mobile-tabs { display: none; }
@@ -636,13 +742,15 @@ select.input, .input {
     min-width: 0;
 }
 .dc-image { width: 100%; max-width: 420px; aspect-ratio: 16 / 8; }
-.dc-thumb { width: 76px; height: 76px; flex: none; }
+.dc-thumb { width: 76px; height: 76px; flex: none; order: 2; }
 .dc-image img, .dc-thumb img, .dc-gallery-item img, .dc-file-thumb img {
     width: 100%;
     height: 100%;
     object-fit: cover;
     display: block;
 }
+.dc-avatar > .media-empty { display: none; }
+.dc-avatar { background: var(--surface-3); }
 .media-empty {
     color: #7c8493;
     font-size: 11px;
@@ -704,6 +812,7 @@ select.input, .input {
 .dc-button.style-gray { background: #4e5058; }
 .dc-button.style-green { background: #248046; }
 .dc-button.style-red { background: #da373c; }
+.dc-button.style-link { background: var(--surface-3); color: #cbb8ff; }
 .dc-button-emoji { font-size: 14px; }
 .dc-select {
     display: flex;
@@ -827,6 +936,66 @@ dialog {
 }
 dialog::backdrop { background: rgba(4, 5, 9, 0.7); }
 .dialog-card { padding: 20px; display: flex; flex-direction: column; gap: 10px; }
+dialog.wide { width: min(760px, calc(100vw - 28px)); }
+.dialog-card.wide { min-width: 0; }
+.dialog-status { margin: 0; font-size: 12.5px; color: var(--muted); min-height: 18px; }
+.dialog-status.error { color: var(--danger); }
+.dialog-status.ok { color: var(--success, #57f287); }
+
+.tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--border); padding-bottom: 6px; flex-wrap: wrap; }
+.tabs button {
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    padding: 7px 11px;
+    border-radius: 8px;
+    font-size: 13px;
+    cursor: pointer;
+}
+.tabs button[aria-selected="true"] { background: var(--accent-soft); color: var(--text); }
+.json-pane { display: flex; flex-direction: column; gap: 8px; }
+.json-pane[hidden] { display: none; }
+.json-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.json-report { font-size: 12.5px; color: var(--muted); display: flex; flex-direction: column; gap: 6px; }
+.json-report ul { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 3px; }
+.json-report .report-title { color: var(--text); font-weight: 600; }
+.json-report .report-ok { color: var(--success, #57f287); }
+.json-report .report-warn { color: #f2c14e; }
+.code, textarea.code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; line-height: 1.5; }
+.payload-json {
+    margin: 0;
+    max-height: 46vh;
+    overflow: auto;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px;
+    font-size: 12px;
+    line-height: 1.5;
+    white-space: pre;
+}
+.menu-list { display: flex; flex-direction: column; gap: 4px; }
+.menu-list .menu-item { border: 1px solid var(--border); }
+.emoji-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(44px, 1fr));
+    gap: 4px;
+    max-height: 240px;
+    overflow: auto;
+    padding: 4px;
+}
+.emoji-grid button {
+    border: 1px solid transparent;
+    background: var(--surface-2);
+    border-radius: 8px;
+    padding: 6px;
+    font-size: 20px;
+    cursor: pointer;
+    min-height: 42px;
+}
+.emoji-grid button:hover { border-color: var(--accent); }
+.emoji-grid img { width: 22px; height: 22px; vertical-align: middle; }
+
 .dialog-card h3 { margin-top: 4px; }
 .dialog-card ul { margin: 0; padding-left: 18px; color: var(--muted); font-size: 13.5px; display: flex; flex-direction: column; gap: 4px; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
@@ -856,11 +1025,18 @@ dialog::backdrop { background: rgba(4, 5, 9, 0.7); }
 @media (max-width: 980px) {
     /* The header scrolls away on phones so the sticky Edit/Preview tabs are
        never covered by it (they sit at the top of the viewport). */
-    .app-header { position: static; gap: 10px; padding: 10px 14px; }
+    /* position:relative (not static) keeps z-index meaningful: the menus
+       inside the header must paint above the sticky Edit/Preview tabs. */
+    /* position:relative (not static) keeps z-index meaningful: the menus
+       inside the header must paint above the sticky Edit/Preview tabs.
+       `top: 0` cancels the desktop sticky offset, which would otherwise
+       push a relative header down by the topbar's height. */
+    .app-header { position: relative; top: 0; z-index: 25; padding: 8px 12px; }
     .brand-sub { display: none; }
-    .toolbar { width: 100%; gap: 8px; }
-    .toolbar .control { flex: 1 1 130px; }
-    .toolbar .btn, .mode-switch { flex: 0 1 auto; }
+    .bar { flex-wrap: nowrap; gap: 8px; }
+    .bar-actions { gap: 6px; }
+    .brand-mark { width: 32px; height: 32px; font-size: 15px; border-radius: 9px; }
+    .brand h1 { font-size: 1rem; }
 
     .mobile-tabs {
         display: grid;
@@ -907,6 +1083,23 @@ dialog::backdrop { background: rgba(4, 5, 9, 0.7); }
 
 @media (max-width: 520px) {
     :host { font-size: 14.5px; }
+    /* One compact bar on a phone: the mark is enough, the wordmark moves
+       out of the way so format + Add + overflow fit on one line. */
+    .brand h1 { display: none; }
+    .mode-switch button { padding: 7px 10px; }
+    .add-trigger { padding: 8px 12px; }
+    .format-bar { width: 100%; }
+    .format-bar button { flex: 1 1 auto; }
+    .restrictions .restriction-grid { grid-template-columns: minmax(0, 1fr); }
+    .menu {
+        min-width: 0;
+        width: min(320px, calc(100vw - 24px));
+        max-height: calc(100vh - 160px);
+        overflow: auto;
+    }
+    .add-menu { width: min(280px, calc(100vw - 24px)); }
+    dialog.wide { width: calc(100vw - 20px); }
+
     /* Narrow screens: the accessory moves under the text instead of
        squeezing it into a column two words wide. */
     .dc-section { flex-direction: column; align-items: stretch; gap: 8px; }

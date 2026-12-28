@@ -170,7 +170,7 @@ def fresh(page, query: str = "") -> None:
     page.goto(PREVIEW + query, wait_until="domcontentloaded")
     page.evaluate("indexedDB.deleteDatabase('nero_editor_preview'); localStorage.clear();")
     page.goto(PREVIEW + query, wait_until="domcontentloaded")
-    page.wait_for_selector("#palette .palette-btn")
+    page.wait_for_selector("#add-btn")
     wait_expr(page, "window.NeroProto && window.NeroProto.save().status !== 'loading'")
 
 
@@ -188,8 +188,17 @@ def tap(page, selector: str) -> None:
     page.mouse.click(rect["x"], rect["y"])
 
 
+def add_block(page, block_type: str) -> None:
+    """The add-button grid is now one grouped menu behind + Add."""
+    page.click("#add-btn")
+    page.click(f"#add-menu [data-type='{block_type}']")
+    wait_expr(page, "window.NeroProto.save().status !== 'saving'")
+
+
 def load_fixture(page, fixture_id: str) -> None:
+    page.click("#more-btn")
     page.click("#fixtures-btn")
+    page.wait_for_selector("#fixtures-dialog[open]")
     page.click(f"[data-fixture='{fixture_id}']")
     wait_expr(page, "window.NeroProto.save().status === 'saved'")
 
@@ -213,7 +222,7 @@ def shell_suite(browser) -> None:
     page.goto(PREVIEW + "?probe=anonymous", wait_until="domcontentloaded")
     check("shell: the preview opens with no session at all (no login redirect)",
           urllib.parse.urlparse(page.url).path == "/embed-builder/preview", page.url)
-    page.wait_for_selector("#palette .palette-btn")
+    page.wait_for_selector("#add-btn")
     check("shell: the anonymous page still mounts the editor",
           page.evaluate(f"!!document.getElementById('{HOST_ID}').shadowRoot"))
 
@@ -258,7 +267,7 @@ def shell_suite(browser) -> None:
     errors: list[str] = []
     page.on("pageerror", lambda exc: errors.append(str(exc)))
     page.goto(PREVIEW, wait_until="domcontentloaded")
-    page.wait_for_selector("#palette .palette-btn")
+    page.wait_for_selector("#add-btn")
     wait_expr(page, "window.NeroProto && window.NeroProto.save().status !== 'loading'")
 
     check("shell: the page is served inside the dashboard (200, no redirect)",
@@ -319,11 +328,16 @@ def desktop_suite(browser) -> None:
     # ── role buttons: every setting is editable ────────────────────
     page.locator(".block").nth(3).locator(".block-toggle").click()
     body = page.locator(".block").nth(3)
+    body.locator("details.restrictions summary").first.click()
     labels = body.locator(".field-label").all_inner_texts()
     needed = ["Panel mode", "Max roles", "Label", "Role", "Style", "Emoji", "Required role", "Expiry (days)"]
     check("desktop: role-button block exposes every setting",
           all(any(item == want for item in labels) for want in needed), str(labels))
     check("desktop: boosters-only checkbox present", body.locator("text=Boosters only").count() > 0)
+    check("desktop: restrictions are one group with a count",
+          body.locator("details.restrictions").count() > 0
+          and body.locator(".restrictions-badge").first.get_attribute("data-count") is not None,
+          body.locator(".restrictions-badge").first.get_attribute("data-count"))
     shot(page, "02-desktop-role-buttons.png")
 
     # ── move up/down on every block ────────────────────────────────
@@ -385,7 +399,7 @@ def desktop_suite(browser) -> None:
 
     # ── over-limit validation (real UI path, not a poked model) ────
     for _ in range(3):
-        page.locator(".palette-btn", has_text="Separator").click()
+        add_block(page, "separator")
     page.wait_for_timeout(150)
     over = page.evaluate("window.NeroProto.issues().filter(i => i.severity === 'error').map(i => i.message)")
     check("desktop: exceeding 40 components is a blocking error",
@@ -397,6 +411,7 @@ def desktop_suite(browser) -> None:
     select_mode(page, "classic")
     load_fixture(page, "classic")
     classic_payload = page.evaluate("JSON.stringify(window.NeroProto.payload())")
+    page.click("#more-btn")
     page.click("#copy-v2")
     page.wait_for_selector("#loss-dialog[open]")
     losses = page.locator("#loss-list li").all_inner_texts()
@@ -418,7 +433,7 @@ def desktop_suite(browser) -> None:
     context = new_context(browser, {"width": 1000, "height": 900})
     page = context.new_page()
     fresh(page, "?failSave=1")
-    page.locator(".palette-btn", has_text="Text").click()
+    add_block(page, "text")
     page.locator(".block.is-open textarea").first.fill("this save fails")
     wait_expr(page, "window.NeroProto.save().status === 'error'", timeout=5000)
     check("desktop: failed save shows an error", page.locator("#retry-save").is_visible())
@@ -482,14 +497,14 @@ def small_screen_suite(browser, width: int, height: int, label: str, prefix: str
     context = new_context(browser, {"width": width, "height": height})
     page = context.new_page()
     fresh(page)
-    page.locator(".palette-btn", has_text="Text").click()
+    add_block(page, "text")
     page.locator(".block.is-open textarea").first.fill("Survives a reload")
-    page.locator(".palette-btn", has_text="Attachments").click()
+    add_block(page, "attachments")
     page.locator("input[type=file]").first.set_input_files(PIXEL)
     wait_expr(page, "window.NeroProto.save().status === 'saved'", timeout=8000)
     wait_expr(page, "window.NeroProto.attachmentBytes() > 0")
     page.reload(wait_until="domcontentloaded")
-    page.wait_for_selector("#palette .palette-btn")
+    page.wait_for_selector("#add-btn")
     wait_expr(page, "window.NeroProto.save().status !== 'loading'")
     wait_expr(page, "window.NeroProto.attachmentBytes() > 0")
     check(f"{label}: text survives a refresh",
@@ -499,6 +514,335 @@ def small_screen_suite(browser, width: int, height: int, label: str, prefix: str
     check(f"{label}: attachment bytes survive a refresh",
           page.evaluate("window.NeroProto.attachmentBytes()") == 1)
     shot(page, f"{prefix}-03-refresh-attachment.png")
+    page.close()
+    context.close()
+
+
+# ── round 2: parity with /embed-builder + the calmer layout ──────
+LEGACY_FIXTURE = {
+    "content": "Pick your roles.\nRead the rules first.",
+    "embeds": [{
+        "title": "Roles", "description": "Choose what you want.", "color": 0x7C5CBF,
+        "author": {"name": "Nero", "icon_url": "https://cdn.example/author.png"},
+        "footer": {"text": "Nero", "icon_url": "https://cdn.example/footer.png"},
+        "image": {"url": "https://cdn.example/big.png"},
+        "thumbnail": {"url": "https://cdn.example/thumb.png"},
+        "fields": [
+            {"name": "Rules", "value": "Be kind", "inline": True},
+            {"name": "Support", "value": "Open a ticket", "inline": False},
+        ],
+    }],
+    "buttons": [
+        {"id": "btn_a", "label": "Gamer", "role_id": "2002", "color": "green", "emoji": "🎮",
+         "booster_only": False, "required_role_id": None, "expiry_days": 0},
+        {"id": "btn_b", "label": "Booster", "role_id": "2005", "color": "red", "emoji": "",
+         "booster_only": True, "required_role_id": "2001", "expiry_days": 30},
+    ],
+    "select_menus": [{
+        "id": "sel_a", "placeholder": "Pick a colour", "min_values": 1, "max_values": 2,
+        "options": [{"id": "opt_a", "label": "Pink", "role_id": "2004", "description": "Loud",
+                     "emoji": "🌸", "booster_only": False, "required_role_id": None,
+                     "expiry_days": 0}],
+    }],
+    "panel_config": {"exclusive": 1, "max_roles": 3, "require_confirmation": True},
+    "action_select_menus": [{
+        "id": "act_a", "placeholder": "What next?", "min_values": 1, "max_values": 1,
+        "options": [{"value": "opt_help", "label": "Help", "action_set_id": "set_help",
+                     "description": "Open help"}],
+    }],
+    "action_sets": [{"id": "set_help", "name": "Help", "actions": [
+        {"type": "send_message", "message": "Here to help.", "public": True,
+         "allow_role_mentions": False},
+    ]}],
+}
+
+
+def canon_legacy(leg: dict) -> dict:
+    """The old editor's own normalisations (same rules as canonLegacy in
+    scripts/test_nero_legacy.js). Compared field by field."""
+    out = {
+        "content": leg.get("content") or "",
+        "embeds": leg.get("embeds") or [],
+        "buttons": [{
+            "id": b.get("id"), "label": b.get("label") or "Role",
+            "role_id": str(b.get("role_id") or ""), "color": b.get("color") or "blurple",
+            "emoji": b.get("emoji") or "", "booster_only": bool(b.get("booster_only")),
+            "required_role_id": b.get("required_role_id") or None,
+            "expiry_days": int(b.get("expiry_days") or 0),
+        } for b in (leg.get("buttons") or [])],
+        "select_menus": leg.get("select_menus") or [],
+        "panel_config": {
+            "exclusive": int(bool((leg.get("panel_config") or {}).get("exclusive"))),
+            "max_roles": int((leg.get("panel_config") or {}).get("max_roles") or 0),
+            "require_confirmation": bool((leg.get("panel_config") or {}).get("require_confirmation")),
+        },
+    }
+    if leg.get("action_select_menus"):
+        out["action_select_menus"] = leg["action_select_menus"]
+        referenced = {o.get("action_set_id") for m in leg["action_select_menus"]
+                      for o in m.get("options", [])}
+        out["action_sets"] = [s for s in (leg.get("action_sets") or []) if s.get("id") in referenced]
+    return out
+
+
+def parity_suite(browser) -> None:
+    context = new_context(browser, {"width": 1440, "height": 1000})
+    page = context.new_page()
+    errors: list[str] = []
+    page.on("pageerror", lambda exc: errors.append(str(exc)))
+    page.goto(PREVIEW, wait_until="domcontentloaded")
+    page.evaluate("indexedDB.deleteDatabase('nero_editor_preview'); localStorage.clear();")
+    page.goto(PREVIEW, wait_until="domcontentloaded")
+    page.wait_for_selector("#add-btn")
+    wait_expr(page, "window.NeroProto && window.NeroProto.save().status !== 'loading'")
+    token = page.evaluate("window.__CSRF_TOKEN__")
+    headers = {"X-CSRF-Token": token}
+
+    # ── the calmer layout ──────────────────────────────────────────
+    header = page.evaluate(
+        "document.getElementById('nero-editor').shadowRoot.querySelector('.app-header').getBoundingClientRect().height")
+    check("layout: the header is one compact bar", header <= 80, f"{header}px")
+    check("layout: the old explanatory sentence under the heading is gone",
+          page.evaluate("!document.getElementById('nero-editor').shadowRoot.querySelector('#scope-hint')")
+          and page.evaluate(
+              "document.getElementById('nero-editor').shadowRoot.querySelectorAll('.pane-head .hint').length") == 0)
+    check("layout: no add-button grid remains",
+          page.evaluate("document.getElementById('nero-editor').shadowRoot.querySelectorAll('.palette-btn').length") == 0)
+    page.click("#add-btn")
+    groups = page.evaluate(
+        "Array.from(document.getElementById('nero-editor').shadowRoot.querySelectorAll('#add-menu .menu-title')).map(n => n.textContent)")
+    check("layout: one Add menu, grouped", groups == ["Content", "Interactive"], str(groups))
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(150)
+    check("layout: Escape closes the menu", page.evaluate("window.NeroProto.menus()") == [])
+    check("layout: the payload is not on screen by default",
+          page.evaluate("!document.getElementById('nero-editor').shadowRoot.getElementById('payload-json').getClientRects().length"))
+    page.click("#more-btn")
+    more_ids = page.evaluate(
+        "Array.from(document.getElementById('nero-editor').shadowRoot.querySelectorAll('#more-menu .menu-item')).map(n => n.id)")
+    for wanted in ["templates-btn", "json-btn", "fixtures-btn", "copy-v2", "developer-btn"]:
+        check(f"layout: {wanted} lives in the overflow menu", wanted in more_ids, str(more_ids))
+    check("layout: the developer submenu starts closed",
+          page.evaluate("document.getElementById('nero-editor').shadowRoot.getElementById('developer-menu').hidden"))
+    check("layout: the target channel picker moved into the menu, not away",
+          page.evaluate("!!document.getElementById('nero-editor').shadowRoot.querySelector('#more-menu #target-select')"))
+    page.click("#developer-btn")
+    page.click("#payload-btn")
+    page.wait_for_selector("#developer-dialog[open]")
+    check("layout: Developer shows the serialized payload",
+          "action rows" in page.locator("#payload-meta").inner_text()
+          or "components" in page.locator("#payload-meta").inner_text())
+    shot(page, "20-round2-desktop-developer.png")
+    page.click("#developer-dialog button[value='close']")
+
+    # ── templates: the old editor's rows, both directions ──────────
+    seeded = context.request.post(BASE + "/api/embedbuilder/template/save",
+                                  data={"name": "old-fixture", **LEGACY_FIXTURE}, headers=headers)
+    check("templates: a template saved the old way exists", seeded.status == 200, seeded.text()[:120])
+    page.click("#more-btn")
+    page.click("#templates-btn")
+    page.wait_for_selector("#templates-dialog[open]")
+    wait_expr(page, "window.NeroProto.templates().indexOf('old-fixture') !== -1")
+    page.select_option("#template-select", "old-fixture")
+    page.click("#template-load")
+    wait_expr(page, "!document.getElementById('nero-editor').shadowRoot.getElementById('templates-dialog').open")
+    page.wait_for_timeout(400)
+    loaded_legacy = page.evaluate("window.NeroProto.legacy()")
+    check("templates: an old template loads with nothing lost",
+          canon_legacy(loaded_legacy) == canon_legacy(LEGACY_FIXTURE),
+          str(canon_legacy(loaded_legacy))[:220])
+    types = page.evaluate("window.NeroProto.doc().blocks.map(b => b.type)")
+    check("templates: buttons, selects and action menus all arrive",
+          types == ["text", "embed", "role_buttons", "role_select", "action_menu"], str(types))
+    check("templates: author + footer icons survive the import",
+          page.evaluate("window.NeroProto.doc().blocks[1].authorIcon") == "https://cdn.example/author.png"
+          and page.evaluate("window.NeroProto.doc().blocks[1].footerIcon") == "https://cdn.example/footer.png")
+
+    page.click("#more-btn")
+    page.click("#templates-btn")
+    page.wait_for_selector("#templates-dialog[open]")
+    page.fill("#template-name", "new-fixture")
+    page.click("#template-save")
+    wait_expr(page, "window.NeroProto.templates().indexOf('new-fixture') !== -1")
+    old_doc = context.request.get(BASE + "/api/embedbuilder/template/old-fixture").json()["template"]
+    new_doc = context.request.get(BASE + "/api/embedbuilder/template/new-fixture").json()["template"]
+    check("templates: a document saved by the new editor is the old shape",
+          set(new_doc.keys()) >= {"content", "embeds", "buttons", "select_menus", "panel_config"},
+          str(sorted(new_doc.keys())))
+    check("templates: old → new → save is field-for-field equal",
+          canon_legacy(new_doc) == canon_legacy(old_doc),
+          str(canon_legacy(new_doc))[:240])
+    page.click("#template-delete")
+    page.click("#template-delete")
+    wait_expr(page, "window.NeroProto.templates().indexOf('new-fixture') === -1")
+    check("templates: delete removes the row", True)
+    shot(page, "21-round2-desktop-templates.png")
+    page.click("#templates-dialog button[value='close']")
+    page.locator(".block").nth(3).locator(".block-toggle").click()
+    page.wait_for_timeout(300)
+    shot(page, "23-round2-desktop-editor.png")
+
+    # ── JSON: import reports what it cannot map ────────────────────
+    page.click("#more-btn")
+    page.click("#json-btn")
+    page.wait_for_selector("#json-dialog[open]")
+    page.fill("#json-input", '{"content":"Hi","embeds":[],"weird_key":1,'
+                             '"buttons":[{"label":"Gamer","role_id":"2002","color":"green","expiry_days":7}]}')
+    page.click("#json-import-btn")
+    wait_expr(page, "window.NeroProto.doc().blocks.length === 2")
+    wait_expr(page, "document.getElementById('nero-editor').shadowRoot"
+                    ".getElementById('json-report').innerText.indexOf('weird_key') !== -1")
+    report = page.locator("#json-report").inner_text()
+    check("json: an unmapped key is reported, not dropped silently", "weird_key" in report, report[:160])
+    check("json: the rest of the document still imports",
+          page.evaluate("window.NeroProto.legacy().buttons[0].expiry_days") == 7)
+    page.click("#json-tab-studio")
+    studio_text = page.locator("#json-studio-box").input_value()
+    check("json: studio export is the old document shape",
+          '"schema_version": "nero-studio-v1"' in studio_text and '"content": "Hi"' in studio_text,
+          studio_text[:120])
+    page.click("#json-studio-download")
+    check("json: studio export downloads a file",
+          page.evaluate("window.NeroProto.downloads()")[-1]["name"] == "nero-studio.json")
+    page.click("#json-tab-discord")
+    discord_text = page.locator("#json-discord-box").input_value()
+    check("json: Discord payload export carries the action row",
+          '"components"' in discord_text and '"custom_id": "rr_2002_draft"' in discord_text,
+          discord_text[:160])
+    shot(page, "22-round2-desktop-json.png")
+    page.click("#json-dialog button[value='close']")
+
+    # ── attachments: same limits, same reasons ─────────────────────
+    add_block(page, "attachments")
+    files = [{"name": f"f{i}.txt", "mimeType": "text/plain", "buffer": b"x"} for i in range(11)]
+    page.locator("input[type=file]").first.set_input_files(files)
+    page.wait_for_timeout(1200)
+    check("attachments: 10 files are kept", page.evaluate("window.NeroProto.attached().length") == 10,
+          str(page.evaluate("window.NeroProto.attached().length")))
+    check("attachments: the 11th is refused with a reason",
+          "10 files max" in page.locator("#toast").inner_text(), page.locator("#toast").inner_text())
+    usage = page.evaluate(
+        "document.getElementById('nero-editor').shadowRoot.querySelector('[data-attach-usage]').textContent")
+    check("attachments: usage shows count, total and per-file limit",
+          "10 / 10 files" in usage and "per file" in usage, usage)
+    check("attachments: the per-file limit comes from upload-limit",
+          page.evaluate("window.NeroProto.limits().fileBytesMax") == 20 * 1024 * 1024,
+          str(page.evaluate("window.NeroProto.limits()")))
+
+    # ── undo / redo / duplicate ────────────────────────────────────
+    before = page.evaluate("window.NeroProto.doc().blocks.length")
+    page.locator(".block").first.locator("[data-action='duplicate-block']").click()
+    wait_expr(page, f"window.NeroProto.doc().blocks.length === {before + 1}")
+    check("editing: duplicate block adds one block", True)
+    page.keyboard.press("Control+z")
+    wait_expr(page, f"window.NeroProto.doc().blocks.length === {before}")
+    check("editing: undo removes the duplicate", True)
+    page.evaluate("window.NeroProto.redo()")
+    wait_expr(page, f"window.NeroProto.doc().blocks.length === {before + 1}")
+    check("editing: redo restores it", True)
+
+    # ── emoji + mention pickers insert into the focused field ──────
+    text_blocks = page.locator(".block", has=page.locator(".type-chip", has_text="Text"))
+    page.locator(".block").nth(0).locator(".block-toggle").click()
+    area = page.locator(".block").nth(0).locator("textarea").first
+    area.fill("hello")
+    area.evaluate("el => el.setSelectionRange(el.value.length, el.value.length)")
+    page.click("#insert-emoji")
+    page.wait_for_selector("#emoji-dialog[open]")
+    page.click("#emoji-grid button[data-emoji='🔥']")
+    wait_expr(page, "window.NeroProto.doc().blocks[0].text.indexOf('🔥') !== -1")
+    check("editing: the emoji picker inserts into the field", True)
+    page.click("#emoji-dialog button[value='close']")
+    page.click("#insert-mention")
+    page.wait_for_selector("#mention-dialog[open]")
+    page.click("#mention-everyone")
+    wait_expr(page, "window.NeroProto.doc().blocks[0].text.indexOf('@everyone') !== -1")
+    check("editing: the mention picker inserts into the field", True)
+    page.click("#mention-dialog button[value='close']")
+
+    # ── reset this draft (the old Clear button) ────────────────────
+    blocks_before_reset = page.evaluate("window.NeroProto.doc().blocks.length")
+    page.click("#more-btn")
+    page.click("#developer-btn")
+    page.click("#reset-draft")
+    page.wait_for_timeout(250)
+    check("editing: reset asks once before clearing",
+          page.evaluate("window.NeroProto.doc().blocks.length") == blocks_before_reset)
+    page.click("#more-btn")
+    page.click("#developer-btn")
+    page.click("#reset-draft")
+    wait_expr(page, "window.NeroProto.doc().blocks.length === 0")
+    check("editing: reset clears the draft", True)
+
+    check("round 2: no script errors during the parity pass", not errors, "; ".join(errors)[:300])
+    page.close()
+    context.close()
+
+    # ── attachments: an oversized file is refused, with the size ───
+    context = new_context(browser, {"width": 1000, "height": 900})
+    page = context.new_page()
+    fresh(page)
+    add_block(page, "attachments")
+    page.locator("input[type=file]").first.set_input_files([{
+        "name": "big.bin", "mimeType": "application/octet-stream",
+        "buffer": b"x" * (20 * 1024 * 1024 + 1),
+    }])
+    page.wait_for_timeout(1500)
+    check("attachments: an oversized file is refused", page.evaluate("window.NeroProto.attached().length") == 0,
+          str(page.evaluate("window.NeroProto.attached()")))
+    check("attachments: the refusal names the limit",
+          "over 20.0 MB per file" in page.locator("#toast").inner_text(), page.locator("#toast").inner_text())
+    page.close()
+    context.close()
+
+    # ── V2: templates stay local, JSON still works ─────────────────
+    context = new_context(browser, {"width": 1200, "height": 900})
+    page = context.new_page()
+    fresh(page)
+    select_mode(page, "v2")
+    page.click("#more-btn")
+    page.click("#templates-btn")
+    page.wait_for_selector("#templates-dialog[open]")
+    note = page.locator("#templates-note").inner_text()
+    check("v2: saving V2 into embed_templates is refused with the storage reason",
+          "table" in note and "format column" in note, note[:160])
+    check("v2: the Save button is disabled in V2",
+          page.locator("#template-save").is_disabled())
+    page.click("#templates-dialog button[value='close']")
+    page.click("#more-btn")
+    page.click("#json-btn")
+    page.wait_for_selector("#json-dialog[open]")
+    page.click("#json-tab-studio")
+    check("v2: studio JSON still exports (local drafts are not trapped)",
+          "schema_version" in page.locator("#json-studio-box").input_value())
+    page.click("#json-dialog button[value='close']")
+    page.close()
+    context.close()
+
+    # ── phone: one compact bar ─────────────────────────────────────
+    context = new_context(browser, {"width": 390, "height": 844})
+    page = context.new_page()
+    fresh(page)
+    page.click("#more-btn")
+    page.click("#fixtures-btn")
+    page.wait_for_selector("#fixtures-dialog[open]")
+    page.click("[data-fixture='classic']")
+    wait_expr(page, "window.NeroProto.save().status === 'saved'")
+    bar = page.evaluate(
+        "(() => { const r = document.getElementById('nero-editor').shadowRoot;"
+        "const h = r.querySelector('.app-header').getBoundingClientRect();"
+        "const items = Array.from(r.querySelectorAll('.bar-actions > *')).map(n => n.getBoundingClientRect());"
+        "const centres = items.map(x => Math.round(x.y + x.height / 2));"
+        "const rows = centres.filter((c, i) => centres.findIndex(o => Math.abs(o - c) <= 8) === i).length;"
+        "return { height: h.height, rows: rows }; })()")
+    check("390: the header actions sit on one row", bar["rows"] == 1, str(bar))
+    check("390: the header stays compact", bar["height"] <= 64, str(bar["height"]))
+    ok, detail = no_horizontal_overflow(page)
+    check("390: no horizontal overflow", ok, detail)
+    page.click("#add-btn")
+    shot(page, "24-round2-390-add-menu.png")
+    page.keyboard.press("Escape")
+    shot(page, "25-round2-390-editor.png")
     page.close()
     context.close()
 
@@ -521,6 +865,7 @@ def main() -> int:
             )
             shell_suite(browser)
             desktop_suite(browser)
+            parity_suite(browser)
             small_screen_suite(browser, 390, 844, "390px", "08-390")
             small_screen_suite(browser, 320, 720, "320px", "09-320")
             browser.close()

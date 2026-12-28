@@ -25,10 +25,53 @@
     'use strict';
 
     const D = window.NeroDoc;
+    const L = window.NeroLegacy;
     const F = window.NeroFixtures;
     const P = window.NeroPreview;
 
     const SAVE_DELAY = 700;
+    const API = '/api/embedbuilder';
+    const HISTORY_LIMIT = 60;
+    const HISTORY_COALESCE_MS = 900;
+    const MAX_ATTACHMENTS = 10;
+
+    // The one Add menu, grouped. Every type the old page could add is here;
+    // V2-only layout blocks appear only in V2 mode.
+    const ADD_GROUPS = [
+        { title: 'Content', types: ['text', 'embed', 'attachments'] },
+        { title: 'Interactive', types: ['role_buttons', 'role_select', 'action_menu'] },
+        { title: 'Layout', types: ['container', 'section', 'media', 'separator', 'collapsible'], v2: true },
+    ];
+
+    const MENUS = { 'add-menu': 'add-btn', 'more-menu': 'more-btn', 'developer-menu': 'developer-btn' };
+
+    const FORMATS = {
+        bold: ['**', '**'],
+        italic: ['*', '*'],
+        underline: ['__', '__'],
+        strike: ['~~', '~~'],
+        code: ['`', '`'],
+        spoiler: ['||', '||'],
+        quote: ['> ', ''],
+    };
+
+    // A deliberately small unicode set: the picker's job is to keep the
+    // keyboard out of the way, and the searchable guild/app lists carry the
+    // custom emoji. Every entry inserts its real character.
+    const UNICODE_EMOJI = [
+        ['😀', 'grin smile happy'], ['😄', 'smile happy'], ['😉', 'wink'], ['😍', 'love heart eyes'],
+        ['😎', 'cool sunglasses'], ['🤔', 'think'], ['😅', 'sweat'], ['😭', 'cry sad'],
+        ['😡', 'angry mad'], ['🥳', 'party celebrate'], ['👋', 'wave hello'], ['👍', 'thumbs up yes'],
+        ['👎', 'thumbs down no'], ['🙏', 'thanks pray'], ['👏', 'clap'], ['💪', 'strong'],
+        ['🔥', 'fire hot'], ['✨', 'sparkles'], ['⭐', 'star'], ['🎉', 'party tada'],
+        ['🎮', 'game controller'], ['🎵', 'music note'], ['🎨', 'art paint'], ['📢', 'announce megaphone'],
+        ['📌', 'pin'], ['📝', 'note write'], ['✅', 'check done'], ['❌', 'cross no'],
+        ['⚠️', 'warning'], ['❓', 'question'], ['❤️', 'heart love'], ['💜', 'purple heart'],
+        ['💎', 'gem diamond'], ['🌸', 'flower pink'], ['🍀', 'clover luck'], ['🌙', 'moon night'],
+        ['☀️', 'sun day'], ['⚡', 'bolt fast'], ['🏆', 'trophy win'], ['🎁', 'gift'],
+        ['🛡️', 'shield mod'], ['🔒', 'lock private'], ['🔓', 'unlock'], ['⏰', 'clock time'],
+        ['📅', 'calendar date'], ['💬', 'chat message'], ['📣', 'announce'], ['🧠', 'brain'],
+    ];
 
     let host = null;               // light-DOM element carrying data-page-module
     let root = null;               // shadow root that contains the editor
@@ -60,6 +103,15 @@
         saveTimer: null,
         saveSeq: 0,
         booted: false,
+        history: { past: [], future: [], lastKey: null, lastAt: 0 },
+        limits: {
+            fileBytesMax: 20 * 1024 * 1024,
+            totalBytesMax: 100 * 1024 * 1024,
+            verified: false,
+        },
+        focused: null,
+        templates: [],
+        jsonTab: 'import',
     };
 
     function resetState() {
@@ -78,6 +130,15 @@
         state.saveTimer = null;
         state.saveSeq = 0;
         state.booted = false;
+        state.history = { past: [], future: [], lastKey: null, lastAt: 0 };
+        state.limits = {
+            fileBytesMax: 20 * 1024 * 1024,
+            totalBytesMax: 100 * 1024 * 1024,
+            verified: false,
+        };
+        state.focused = null;
+        state.templates = [];
+        state.jsonTab = 'import';
     }
 
     // ── small helpers ────────────────────────────────────────────
@@ -135,6 +196,7 @@
             trash: 'M4 7h16M9 7V5h6v2M6 7l1 13h10l1-13',
             add: 'M12 5v14M5 12h14',
             file: 'M7 3h7l4 4v14H7z',
+            copy: 'M9 9h10v11H9zM5 15V5h10',
             chevron: 'M9 6l6 6-6 6',
         };
         const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -252,8 +314,43 @@
         const wrap = h('div', 'item-tools');
         wrap.appendChild(actionButton('Move up', { action: 'move-item', id: block.id, arr: JSON.stringify(path), index: index, dir: '-1', icon: 'up' }));
         wrap.appendChild(actionButton('Move down', { action: 'move-item', id: block.id, arr: JSON.stringify(path), index: index, dir: '1', icon: 'down' }));
+        wrap.appendChild(actionButton('Duplicate', { action: 'duplicate-item', id: block.id, arr: JSON.stringify(path), index: index, icon: 'copy' }));
         wrap.appendChild(actionButton('Remove', { action: 'remove-item', id: block.id, arr: JSON.stringify(path), index: index, icon: 'trash' }, 'danger'));
         return wrap;
+    }
+
+    // Restrictions are three optional fields that used to sit in the middle
+    // of every button row. They are still here, under one summary, with a
+    // count so a collapsed button still says it is restricted.
+    function restrictionsBox(block, path, items) {
+        const details = h('details', 'restrictions');
+        const summary = h('summary');
+        summary.appendChild(h('span', 'caret', '▸'));
+        summary.appendChild(h('span', null, 'Restrictions'));
+        const badge = h('span', 'restrictions-badge');
+        summary.appendChild(badge);
+        details.appendChild(summary);
+        const grid = h('div', 'restriction-grid');
+        items.forEach(node => grid.appendChild(node));
+        details.appendChild(grid);
+        details.addEventListener('toggle', () => {
+            const caret = summary.querySelector('.caret');
+            if (caret) caret.textContent = details.open ? '▾' : '▸';
+        });
+        const update = () => {
+            const count = getPath(block, path.concat(['requiredRoleId'])) ? 1 : 0;
+            const expiry = Number(getPath(block, path.concat(['expiryDays'])) || 0);
+            const booster = !!getPath(block, path.concat(['boosterOnly']));
+            const total = count + (expiry ? 1 : 0) + (booster ? 1 : 0);
+            badge.textContent = total ? String(total) : '';
+            badge.hidden = !total;
+            summary.classList.toggle('has-restrictions', !!total);
+            badge.dataset.count = String(total);
+            details.dataset.restrictions = String(total);
+        };
+        update();
+        details.updateRestrictions = update;
+        return details;
     }
 
     function addButton(label, block, path, factory) {
@@ -354,6 +451,11 @@
         pick.appendChild(h('span', null, 'Choose files'));
         wrap.appendChild(pick);
 
+        const usage = h('p', 'counter');
+        usage.dataset.attachUsage = block.id;
+        usage.textContent = usageText();
+        wrap.appendChild(usage);
+
         const list = h('div', 'items');
         (block.files || []).forEach((file, index) => {
             const row = h('div', 'item file-item');
@@ -364,7 +466,7 @@
             row.appendChild(itemTools(block, ['files'], index));
             list.appendChild(row);
         });
-        if (!block.files.length) list.appendChild(h('p', 'hint', 'No files yet. Attachments are part of the message and are saved in the draft.'));
+        if (!block.files.length) list.appendChild(h('p', 'hint', 'No files yet.'));
         wrap.appendChild(list);
         return wrap;
     }
@@ -394,12 +496,18 @@
                 { value: 'secondary', label: 'Grey' },
                 { value: 'success', label: 'Green' },
                 { value: 'danger', label: 'Red' },
+                { value: 'link', label: 'Link' },
             ])));
             grid.appendChild(field('Emoji', textInput(block, ['buttons', index, 'emoji'], { placeholder: '🎮 or <:name:id>' })));
-            grid.appendChild(field('Required role', selectInput(block, ['buttons', index, 'requiredRoleId'], roleOptions(state.guildId, true))));
-            grid.appendChild(field('Expiry (days)', textInput(block, ['buttons', index, 'expiryDays'], { type: 'number', min: 0, max: 365 })));
             body.appendChild(grid);
-            body.appendChild(checkInput(block, ['buttons', index, 'boosterOnly'], 'Boosters only'));
+
+            const restrictions = restrictionsBox(block, ['buttons', index], [
+                field('Required role', selectInput(block, ['buttons', index, 'requiredRoleId'], roleOptions(state.guildId, true))),
+                field('Expiry (days)', textInput(block, ['buttons', index, 'expiryDays'], { type: 'number', min: 0, max: 365 })),
+                field('Link URL (Link style)', textInput(block, ['buttons', index, 'url'], { placeholder: 'https://…' })),
+                checkInput(block, ['buttons', index, 'boosterOnly'], 'Boosters only'),
+            ]);
+            body.appendChild(restrictions);
             item.appendChild(body);
             const foot = h('div', 'item-foot');
             foot.appendChild(itemTools(block, ['buttons'], index));
@@ -413,7 +521,13 @@
 
     function bodyRoleSelect(block) {
         const wrap = h('div', 'stack');
-        wrap.appendChild(field('Placeholder', textInput(block, ['placeholder'], { maxlength: 150 })));
+        const head = h('div', 'grid two');
+        head.appendChild(field('Placeholder', textInput(block, ['placeholder'], { maxlength: 150 })));
+        const range = h('div', 'inline-row');
+        range.appendChild(textInput(block, ['minValues'], { type: 'number', min: 0, max: 25 }));
+        range.appendChild(textInput(block, ['maxValues'], { type: 'number', min: 0, max: 25 }));
+        head.appendChild(field('Min / max choices', range));
+        wrap.appendChild(head);
         const items = h('div', 'items');
         items.appendChild(h('h4', 'items-title', 'Options'));
         (block.options || []).forEach((option, index) => {
@@ -423,11 +537,13 @@
             grid.appendChild(field('Role', selectInput(block, ['options', index, 'roleId'], roleOptions(state.guildId, false))));
             grid.appendChild(field('Description', textInput(block, ['options', index, 'description'], { maxlength: 100 })));
             grid.appendChild(field('Emoji', textInput(block, ['options', index, 'emoji'])));
-            grid.appendChild(field('Required role', selectInput(block, ['options', index, 'requiredRoleId'], roleOptions(state.guildId, true))));
-            grid.appendChild(field('Expiry (days)', textInput(block, ['options', index, 'expiryDays'], { type: 'number', min: 0, max: 365 })));
             item.appendChild(grid);
+            item.appendChild(restrictionsBox(block, ['options', index], [
+                field('Required role', selectInput(block, ['options', index, 'requiredRoleId'], roleOptions(state.guildId, true))),
+                field('Expiry (days)', textInput(block, ['options', index, 'expiryDays'], { type: 'number', min: 0, max: 365 })),
+                checkInput(block, ['options', index, 'boosterOnly'], 'Boosters only'),
+            ]));
             const foot = h('div', 'item-foot');
-            foot.appendChild(checkInput(block, ['options', index, 'boosterOnly'], 'Boosters only'));
             foot.appendChild(itemTools(block, ['options'], index));
             item.appendChild(foot);
             items.appendChild(item);
@@ -439,7 +555,13 @@
 
     function bodyActionMenu(block) {
         const wrap = h('div', 'stack');
-        wrap.appendChild(field('Placeholder', textInput(block, ['placeholder'], { maxlength: 150 })));
+        const head = h('div', 'grid two');
+        head.appendChild(field('Placeholder', textInput(block, ['placeholder'], { maxlength: 150 })));
+        const range = h('div', 'inline-row');
+        range.appendChild(textInput(block, ['minValues'], { type: 'number', min: 0, max: 25 }));
+        range.appendChild(textInput(block, ['maxValues'], { type: 'number', min: 0, max: 25 }));
+        head.appendChild(field('Min / max choices', range));
+        wrap.appendChild(head);
 
         const items = h('div', 'items');
         items.appendChild(h('h4', 'items-title', 'Options'));
@@ -509,6 +631,9 @@
             sets.appendChild(item);
         });
         sets.appendChild(actionButton('Add Action Set', { action: 'add-doc-item', id: block.id, arr: JSON.stringify(['actionSets']), factory: 'actionSet', icon: 'add' }, 'add-btn'));
+        const guildRow = h('div', 'inline-row');
+        guildRow.appendChild(actionButton('Attach server Action Sets', { action: 'attach-guild-sets', id: block.id, icon: 'file' }, 'add-btn secondary'));
+        sets.appendChild(guildRow);
         wrap.appendChild(sets);
         return wrap;
     }
@@ -703,6 +828,7 @@
         const actions = h('div', 'block-actions');
         actions.appendChild(actionButton('Move up', { action: 'move-up', id: block.id, icon: 'up' }));
         actions.appendChild(actionButton('Move down', { action: 'move-down', id: block.id, icon: 'down' }));
+        actions.appendChild(actionButton('Duplicate block', { action: 'duplicate-block', id: block.id, icon: 'copy' }));
         actions.appendChild(actionButton('Remove block', { action: 'remove-block', id: block.id, icon: 'trash' }, 'danger'));
         head.appendChild(actions);
         article.appendChild(head);
@@ -723,7 +849,7 @@
         if (!state.doc.blocks.length) {
             const empty = h('div', 'empty');
             empty.appendChild(h('h3', null, 'No blocks yet'));
-            empty.appendChild(h('p', null, 'Add a block below, or load a fixture from the toolbar to see a realistic message.'));
+            empty.appendChild(h('p', null, 'Use + Add to start.'));
             container.appendChild(empty);
             return;
         }
@@ -738,27 +864,79 @@
         root.querySelectorAll('[data-counter-for]').forEach(node => {
             if (typeof node.updateCount === 'function') node.updateCount();
         });
+        root.querySelectorAll('details.restrictions').forEach(node => {
+            if (typeof node.updateRestrictions === 'function') node.updateRestrictions();
+        });
+        root.querySelectorAll('[data-attach-usage]').forEach(node => {
+            const usage = attachmentUsage();
+            node.textContent = usageText(usage);
+            node.classList.toggle('over', usage.count > MAX_ATTACHMENTS ||
+                usage.total > state.limits.totalBytesMax ||
+                usage.overFile);
+        });
     }
 
-    // ── palette ──────────────────────────────────────────────────
-    function renderPalette() {
-        const palette = $('palette');
-        palette.textContent = '';
-        palette.appendChild(h('h4', 'items-title', 'Add a block'));
-        const list = h('div', 'palette-list');
-        const types = state.format === 'v2'
-            ? ['text', 'container', 'section', 'media', 'separator', 'collapsible', 'role_buttons', 'role_select', 'action_menu', 'attachments']
-            : ['text', 'embed', 'attachments', 'role_buttons', 'role_select', 'action_menu'];
-        types.forEach(type => {
-            const button = h('button', 'palette-btn');
-            button.type = 'button';
-            button.dataset.action = 'add-block';
-            button.dataset.type = type;
-            button.appendChild(icon('add'));
-            button.appendChild(h('span', null, (D.BLOCK_TYPES[type] || {}).label || type));
-            list.appendChild(button);
+    // ── attachments: the same limits the old page enforces ───────
+    function attachmentUsage() {
+        const files = D.attachmentsOf(state.doc || { blocks: [] });
+        const total = files.reduce((sum, file) => sum + (file.size || 0), 0);
+        return {
+            count: files.length,
+            total: total,
+            overFile: files.some(file => (file.size || 0) > state.limits.fileBytesMax),
+        };
+    }
+
+    function usageText(usage) {
+        usage = usage || attachmentUsage();
+        return usage.count + ' / ' + MAX_ATTACHMENTS + ' files · ' +
+            formatBytes(usage.total) + ' / ' + formatBytes(state.limits.totalBytesMax) + ' total · ' +
+            formatBytes(state.limits.fileBytesMax) + ' per file' +
+            (state.limits.verified ? '' : ' (server default)');
+    }
+
+    async function refreshUploadLimits() {
+        try {
+            const data = await apiJson(API + '/upload-limit');
+            if (data && data.file_bytes_max) {
+                state.limits = {
+                    fileBytesMax: Number(data.file_bytes_max) || state.limits.fileBytesMax,
+                    totalBytesMax: Number(data.total_bytes_max) || state.limits.totalBytesMax,
+                    verified: data.verified === true,
+                };
+            }
+        } catch (error) {
+            // Keep the documented defaults; the usage line says so.
+        }
+        updateSummaries();
+    }
+
+    // ── the single, grouped Add menu ─────────────────────────────
+    function renderAddMenu() {
+        const menu = $('add-menu');
+        if (!menu) return;
+        menu.textContent = '';
+        ADD_GROUPS.forEach(group => {
+            if (group.v2 && state.format !== 'v2') return;
+            const types = group.types.filter(type => {
+                if (group.v2) return true;
+                const info = D.BLOCK_TYPES[type] || {};
+                return info.format === 'both' || info.format === state.format;
+            });
+            if (!types.length) return;
+            menu.appendChild(h('p', 'menu-title', group.title));
+            types.forEach(type => {
+                const info = D.BLOCK_TYPES[type] || {};
+                const button = h('button', 'menu-item');
+                button.type = 'button';
+                button.setAttribute('role', 'menuitem');
+                button.dataset.action = 'add-block';
+                button.dataset.type = type;
+                button.appendChild(icon('add'));
+                button.appendChild(h('span', null, info.label || type));
+                menu.appendChild(button);
+            });
         });
-        palette.appendChild(list);
     }
 
     // ── preview / payload / issues ───────────────────────────────
@@ -906,6 +1084,62 @@
         if (state.save.status === 'dirty' || state.save.status === 'saving') await saveNow();
     }
 
+    // ── undo / redo ──────────────────────────────────────────────
+    // A snapshot is pushed BEFORE a mutation. Typing coalesces per field so
+    // one Ctrl+Z does not walk back one character at a time, while a
+    // structural change (add/remove/move/import) is always its own step.
+    function pushHistory(key) {
+        if (!state.doc) return;
+        const now = Date.now();
+        if (key && key === state.history.lastKey &&
+            now - state.history.lastAt < HISTORY_COALESCE_MS) {
+            state.history.lastAt = now;
+            return;
+        }
+        state.history.past.push(JSON.stringify(state.doc));
+        while (state.history.past.length > HISTORY_LIMIT) state.history.past.shift();
+        state.history.future = [];
+        state.history.lastKey = key || null;
+        state.history.lastAt = now;
+        renderHistoryButtons();
+    }
+
+    function renderHistoryButtons() {
+        const undoBtn = $('undo-btn');
+        const redoBtn = $('redo-btn');
+        if (undoBtn) undoBtn.disabled = !state.history.past.length;
+        if (redoBtn) redoBtn.disabled = !state.history.future.length;
+    }
+
+    function applySnapshot(json) {
+        const doc = normalizeDoc(JSON.parse(json));
+        if (!doc) return;
+        state.doc = doc;
+        state.open = new Set(Array.from(state.open).filter(id => !!findBlock(id)));
+        rebuildUrls();
+        renderBlocks();
+        renderAddMenu();
+        renderTargets();
+        commit();
+        renderHistoryButtons();
+    }
+
+    function undo() {
+        if (!state.history.past.length) return;
+        state.history.future.push(JSON.stringify(state.doc));
+        applySnapshot(state.history.past.pop());
+        state.history.lastKey = null;
+        toast('Undone');
+    }
+
+    function redo() {
+        if (!state.history.future.length) return;
+        state.history.past.push(JSON.stringify(state.doc));
+        applySnapshot(state.history.future.pop());
+        state.history.lastKey = null;
+        toast('Redone');
+    }
+
     // ── operations ───────────────────────────────────────────────
     function commit(options) {
         options = options || {};
@@ -948,6 +1182,7 @@
         if (!found) return;
         const target = found.index + delta;
         if (target < 0 || target >= found.list.length) return;
+        pushHistory('move:' + id + ':' + delta);
         const removed = found.list.splice(found.index, 1)[0];
         found.list.splice(target, 0, removed);
         renderBlocks();
@@ -957,6 +1192,7 @@
     function removeBlock(id) {
         const found = findBlock(id);
         if (!found) return;
+        pushHistory('remove:' + id);
         found.list.splice(found.index, 1);
         state.open.delete(id);
         renderBlocks();
@@ -965,6 +1201,7 @@
     }
 
     function addBlock(type, parentId) {
+        pushHistory('add-block');
         const block = D.makeBlock(type);
         if (type === 'text') block.text = '';
         if (type === 'role_buttons') block.buttons = [];
@@ -991,6 +1228,7 @@
         if (!factory) return;
         const list = getPath(found.block, arrPath);
         if (!Array.isArray(list)) return;
+        pushHistory('add-item');
         list.push(factory());
         rerenderBlock(blockId);
         commit();
@@ -1001,6 +1239,7 @@
         if (!found) return;
         const list = getPath(found.block, arrPath);
         if (!Array.isArray(list)) return;
+        pushHistory('remove-item');
         list.splice(index, 1);
         rerenderBlock(blockId);
         commit();
@@ -1012,8 +1251,83 @@
         const list = getPath(found.block, arrPath);
         const target = index + delta;
         if (!Array.isArray(list) || target < 0 || target >= list.length) return;
+        pushHistory('move-item');
         const removed = list.splice(index, 1)[0];
         list.splice(target, 0, removed);
+        rerenderBlock(blockId);
+        commit();
+    }
+
+    // The old page keeps Action Sets server-side and snapshots the ones a
+    // template needs. The new editor keeps them in the document; this copies
+    // the server's sets in (read-only) so a menu can point at one without
+    // this stage writing to the action_sets table.
+    async function attachGuildActionSets() {
+        let data;
+        try {
+            data = await apiJson(API + '/action-sets');
+        } catch (error) {
+            toast('Could not load Action Sets: ' + error.message);
+            return;
+        }
+        const guildSets = Array.isArray(data.action_sets) ? data.action_sets : [];
+        if (!guildSets.length) {
+            toast('This server has no saved Action Sets yet');
+            return;
+        }
+        pushHistory('attach-sets');
+        let added = 0;
+        guildSets.forEach(set => {
+            if (!set || !set.id || state.doc.actionSets.some(existing => existing.id === set.id)) return;
+            const actions = (set.actions || [])
+                .filter(action => action && action.type === 'send_message')
+                .map(action => ({
+                    type: 'send_message',
+                    message: action.message || '',
+                    public: action.public === true,
+                    allowRoleMentions: action.allow_role_mentions === true,
+                }));
+            if (!actions.length) return;
+            state.doc.actionSets.push(D.makeActionSet({
+                id: set.id,
+                name: set.name || 'Action Set',
+                actions: actions,
+            }));
+            added += 1;
+        });
+        renderBlocks();
+        commit();
+        toast(added
+            ? added + ' server Action Set(s) attached to this draft'
+            : 'Every server Action Set is already attached');
+    }
+
+    function duplicateBlock(id) {
+        const found = findBlock(id);
+        if (!found) return;
+        pushHistory('duplicate-block');
+        const copy = D.cloneDoc(found.block);
+        copy.id = D.uid(copy.type);
+        walkBlocks([copy], block => { block.id = D.uid(block.type); });
+        (copy.fields || []).forEach(item => { item.id = D.uid('field'); });
+        (copy.buttons || []).forEach(item => { item.id = D.uid('btn'); });
+        (copy.options || []).forEach(item => { item.id = D.uid('opt'); });
+        found.list.splice(found.index + 1, 0, copy);
+        state.open.add(copy.id);
+        renderBlocks();
+        commit();
+        toast('Block duplicated');
+    }
+
+    function duplicateItem(blockId, arrPath, index) {
+        const found = findBlock(blockId);
+        if (!found) return;
+        const list = getPath(found.block, arrPath);
+        if (!Array.isArray(list) || !list[index]) return;
+        pushHistory('duplicate-item');
+        const copy = D.cloneDoc(list[index]);
+        copy.id = D.uid('item');
+        list.splice(index + 1, 0, copy);
         rerenderBlock(blockId);
         commit();
     }
@@ -1038,6 +1352,7 @@
         if (!factory) return;
         const list = getPath(state.doc, arrPath);
         if (!Array.isArray(list)) return;
+        pushHistory('add-doc-item');
         list.push(factory());
         rerenderBlock(blockId);
         commit();
@@ -1046,6 +1361,7 @@
     function removeDocItem(blockId, arrPath, index) {
         const list = getPath(state.doc, arrPath);
         if (!Array.isArray(list)) return;
+        pushHistory('remove-doc-item');
         list.splice(index, 1);
         rerenderBlock(blockId);
         commit();
@@ -1056,7 +1372,32 @@
         const found = findBlock(blockId);
         if (!found) return;
         const files = Array.prototype.slice.call(fileList);
-        for (const file of files) {
+        const usage = attachmentUsage();
+        const rejected = [];
+        const accepted = [];
+        files.forEach(file => {
+            if (usage.count >= MAX_ATTACHMENTS) {
+                rejected.push(file.name + ' — ' + MAX_ATTACHMENTS + ' files max');
+                return;
+            }
+            if (file.size > state.limits.fileBytesMax) {
+                rejected.push(file.name + ' — over ' + formatBytes(state.limits.fileBytesMax) + ' per file');
+                return;
+            }
+            if (usage.total + file.size > state.limits.totalBytesMax) {
+                rejected.push(file.name + ' — would pass the ' + formatBytes(state.limits.totalBytesMax) + ' total');
+                return;
+            }
+            if (found.block.files.some(existing => existing.name === file.name)) {
+                rejected.push(file.name + ' — a file with that name is already attached');
+                return;
+            }
+            usage.count += 1;
+            usage.total += file.size;
+            accepted.push(file);
+        });
+        if (accepted.length) pushHistory('attach-files');
+        accepted.forEach(file => {
             const id = D.uid('asset');
             state.assets.set(id, file);
             found.block.files.push({
@@ -1065,12 +1406,17 @@
                 mime: file.type || 'application/octet-stream',
                 size: file.size,
             });
-        }
+        });
         rebuildUrls();
         rerenderBlock(blockId);
         commit();
-        await saveNow();
-        toast(files.length + ' file' + (files.length === 1 ? '' : 's') + ' attached and saved');
+        if (accepted.length) await saveNow();
+        if (rejected.length) {
+            toast('Not attached: ' + rejected.slice(0, 3).join('; ') +
+                (rejected.length > 3 ? ' (+' + (rejected.length - 3) + ' more)' : ''));
+        } else if (accepted.length) {
+            toast(accepted.length + ' file' + (accepted.length === 1 ? '' : 's') + ' attached and saved');
+        }
     }
 
     function rebuildUrls() {
@@ -1160,6 +1506,8 @@
 
     async function loadCurrent() {
         state.save = { status: 'loading', error: null, at: null };
+        state.history = { past: [], future: [], lastKey: null, lastAt: 0 };
+        renderHistoryButtons();
         renderSave();
         let loaded = { doc: null, assets: new Map() };
         try {
@@ -1171,7 +1519,7 @@
         state.assets = loaded.assets || new Map();
         state.open = new Set();
         rebuildUrls();
-        renderPalette();
+        renderAddMenu();
         renderBlocks();
         commit({ save: false });
         if (state.save.status !== 'error') {
@@ -1229,9 +1577,8 @@
             button.classList.toggle('is-active', active);
         });
         $('copy-v2').disabled = state.format !== 'classic';
-        $('scope-hint').textContent = state.format === 'v2'
-            ? 'Components V2: no content field, no embeds. 40 components and 4000 text characters.'
-            : 'Classic: content, embeds and action rows. Blocks edit in place, top to bottom.';
+        renderAddMenu();
+        if ($('templates-dialog') && $('templates-dialog').open) templatesNote();
     }
 
     async function switchFormat(format) {
@@ -1258,7 +1605,7 @@
         state.assets = new Map();
         state.open = new Set();
         rebuildUrls();
-        renderPalette();
+        renderAddMenu();
         renderBlocks();
         commit({ save: false });
         await saveNow();
@@ -1267,23 +1614,21 @@
     }
 
     function openFixtures() {
-        const menu = $('fixtures-menu');
-        menu.textContent = '';
+        const list = $('fixtures-menu');
+        list.textContent = '';
         F.CATALOG.filter(entry => entry.formats.indexOf(state.format) !== -1).forEach(entry => {
             const button = h('button', 'menu-item', entry.label);
             button.type = 'button';
             button.dataset.fixture = entry.id;
-            menu.appendChild(button);
+            list.appendChild(button);
         });
-        const note = h('p', 'hint', 'Fixtures replace this draft with mock content. Nothing is sent.');
-        menu.appendChild(note);
-        menu.hidden = false;
-        $('fixtures-btn').setAttribute('aria-expanded', 'true');
+        const note = h('p', 'hint', 'Fixtures replace this draft with mock content.');
+        list.appendChild(note);
+        openDialog('fixtures-dialog');
     }
 
     function closeFixtures() {
-        $('fixtures-menu').hidden = true;
-        $('fixtures-btn').setAttribute('aria-expanded', 'false');
+        closeDialog('fixtures-dialog');
     }
 
     function openLossDialog() {
@@ -1319,6 +1664,545 @@
         markModeButtons();
         await loadCurrent();
         toast('V2 draft created from Classic — the Classic draft is unchanged');
+    }
+
+    // ── menus ────────────────────────────────────────────────────
+    function setMenu(id, open) {
+        const menu = $(id);
+        if (!menu) return;
+        menu.hidden = !open;
+        const trigger = $(MENUS[id]);
+        if (trigger) trigger.setAttribute('aria-expanded', String(open));
+    }
+
+    function closeMenus(exceptId) {
+        Object.keys(MENUS).forEach(id => {
+            if (id !== exceptId) setMenu(id, false);
+        });
+    }
+
+    function openDialog(id) {
+        closeMenus();
+        const dialog = $(id);
+        if (!dialog) return null;
+        if (!dialog.open) dialog.showModal();
+        return dialog;
+    }
+
+    function closeDialog(id) {
+        const dialog = $(id);
+        if (dialog && dialog.open) dialog.close();
+    }
+
+    // ── HTTP ─────────────────────────────────────────────────────
+    async function apiJson(url, options) {
+        options = options || {};
+        const response = await fetch(url, Object.assign({
+            credentials: 'same-origin',
+            headers: {
+                Accept: 'application/json',
+                'Content-Type': 'application/json',
+                // Same double-submit token the rest of the dashboard sends;
+                // the API blueprint rejects any write without it.
+                'X-CSRF-Token': window.__CSRF_TOKEN__ || '',
+            },
+        }, options));
+        let data = null;
+        try {
+            data = await response.json();
+        } catch (error) {
+            data = null;
+        }
+        if (!response.ok) {
+            throw new Error((data && (data.error || data.message)) || ('HTTP ' + response.status));
+        }
+        return data || {};
+    }
+
+    function downloadJson(filename, text) {
+        state.downloads = state.downloads || [];
+        state.downloads.push({ name: filename, text: text });
+        const blob = new Blob([text], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = filename;
+        link.rel = 'noopener';
+        root.appendChild(link);
+        link.click();
+        link.remove();
+        setTimeout(() => { try { URL.revokeObjectURL(url); } catch (error) { /* gone */ } }, 3000);
+    }
+
+    async function copyText(text) {
+        try {
+            await navigator.clipboard.writeText(text);
+            toast('Copied');
+            return true;
+        } catch (error) {
+            toast('Clipboard is blocked — select the text instead');
+            return false;
+        }
+    }
+
+    // ── Templates (the old page's rows, same endpoints) ──────────
+    function templateStatus(text, kind) {
+        const node = $('template-status');
+        node.textContent = text || '';
+        node.className = 'dialog-status' + (kind ? ' ' + kind : '');
+    }
+
+    function templatesNote() {
+        const note = $('templates-note');
+        if (state.format === 'v2') {
+            note.textContent = 'V2 drafts are local to this browser. Saving a V2 document ' +
+                'would need its own table (or a format column) in embed_templates — ' +
+                'this editor does not write V2 rows, so the old page never sees one.';
+            $('template-save').disabled = true;
+        } else {
+            note.textContent = '';
+            $('template-save').disabled = false;
+        }
+    }
+
+    async function refreshTemplates() {
+        const select = $('template-select');
+        templatesNote();
+        try {
+            const data = await apiJson(API + '/templates');
+            state.templates = Array.isArray(data.templates) ? data.templates : [];
+        } catch (error) {
+            state.templates = [];
+            templateStatus('Could not list templates: ' + error.message, 'error');
+        }
+        select.textContent = '';
+        if (!state.templates.length) {
+            const option = h('option', null, 'No saved templates');
+            option.value = '';
+            select.appendChild(option);
+        }
+        state.templates.forEach(name => {
+            const option = h('option', null, name);
+            option.value = name;
+            select.appendChild(option);
+        });
+        $('template-delete').dataset.armed = '';
+    }
+
+    async function openTemplates() {
+        templateStatus('');
+        await refreshTemplates();
+        openDialog('templates-dialog');
+    }
+
+    async function saveTemplate() {
+        if (state.format === 'v2') {
+            templateStatus('V2 cannot be stored in embed_templates — save it as a local draft or JSON.', 'error');
+            return;
+        }
+        const name = ($('template-name').value || '').trim();
+        if (!name) {
+            templateStatus('Name the template first.', 'error');
+            $('template-name').focus();
+            return;
+        }
+        const legacy = L.toLegacy(state.doc);
+        const body = Object.assign({ name: name }, legacy);
+        templateStatus('Saving…');
+        try {
+            await apiJson(API + '/template/save', { method: 'POST', body: JSON.stringify(body) });
+            templateStatus('Saved “' + name.toLowerCase() + '”.', 'ok');
+            await refreshTemplates();
+            $('template-select').value = name.toLowerCase();
+            $('template-name').value = name.toLowerCase();
+        } catch (error) {
+            templateStatus('Not saved: ' + error.message, 'error');
+        }
+    }
+
+    async function loadTemplate() {
+        const name = $('template-select').value;
+        if (!name) {
+            templateStatus('Pick a template first.', 'error');
+            return;
+        }
+        templateStatus('Loading…');
+        let data;
+        try {
+            data = await apiJson(API + '/template/' + encodeURIComponent(name));
+        } catch (error) {
+            templateStatus('Could not load: ' + error.message, 'error');
+            return;
+        }
+        if (!data.template) {
+            templateStatus('That template no longer exists.', 'error');
+            return;
+        }
+        const result = L.fromLegacy(data.template, { guildId: state.guildId });
+        if (!result.doc) {
+            templateStatus(result.error || 'That template could not be read.', 'error');
+            return;
+        }
+        await adoptDocument(result.doc, 'Template “' + name + '” loaded');
+        if (result.report.unmapped.length) {
+            templateStatus('Loaded, but ' + result.report.unmapped.length +
+                ' value(s) could not be mapped: ' + L.reportLines(result.report).slice(0, 3).join(' · '),
+                'error');
+        } else {
+            templateStatus('Loaded “' + name + '”.', 'ok');
+        }
+        closeDialog('templates-dialog');
+    }
+
+    async function deleteTemplate() {
+        const button = $('template-delete');
+        const name = $('template-select').value;
+        if (!name) {
+            templateStatus('Nothing to delete.', 'error');
+            return;
+        }
+        if (button.dataset.armed !== name) {
+            button.dataset.armed = name;
+            templateStatus('Click Delete again to remove “' + name + '”.', 'error');
+            return;
+        }
+        button.dataset.armed = '';
+        try {
+            await apiJson(API + '/template/' + encodeURIComponent(name), { method: 'DELETE' });
+            templateStatus('Deleted “' + name + '”.', 'ok');
+            await refreshTemplates();
+        } catch (error) {
+            templateStatus('Not deleted: ' + error.message, 'error');
+        }
+    }
+
+    // Replacing the document is one undo step, always.
+    async function adoptDocument(doc, label) {
+        await flushSave();
+        pushHistory('adopt');
+        if (doc.format !== state.format) {
+            state.format = doc.format === 'v2' ? 'v2' : 'classic';
+            writePref('format', state.format);
+            markModeButtons();
+        }
+        state.doc = normalizeDoc(doc);
+        state.assets = new Map();
+        state.open = new Set();
+        rebuildUrls();
+        renderBlocks();
+        renderAddMenu();
+        renderTargets();
+        commit();
+        await saveNow();
+        if (label) toast(label);
+    }
+
+    // ── JSON bridge ──────────────────────────────────────────────
+    function studioJson() {
+        return Object.assign({ exported_at: new Date().toISOString() }, L.toLegacy(state.doc));
+    }
+
+    function discordJson() {
+        return D.toPayload(state.doc);
+    }
+
+    function setJsonTab(tab) {
+        state.jsonTab = tab;
+        ['import', 'studio', 'discord'].forEach(name => {
+            const button = $('json-tab-' + name);
+            const pane = $('json-pane-' + name);
+            const active = name === tab;
+            if (button) button.setAttribute('aria-selected', String(active));
+            if (pane) pane.hidden = !active;
+        });
+        if (tab === 'studio') $('json-studio-box').value = JSON.stringify(studioJson(), null, 2);
+        if (tab === 'discord') $('json-discord-box').value = JSON.stringify(discordJson(), null, 2);
+    }
+
+    function openJson() {
+        openDialog('json-dialog');
+        setJsonTab(state.jsonTab || 'import');
+    }
+
+    function renderJsonReport(report, heading) {
+        const box = $('json-report');
+        box.textContent = '';
+        if (!report) return;
+        const title = h('p', 'report-title', heading || 'Import report');
+        box.appendChild(title);
+        const mappedCount = (report.mapped || []).length;
+        box.appendChild(h('p', 'report-ok', mappedCount + ' part(s) imported.'));
+        if (!(report.unmapped || []).length) {
+            box.appendChild(h('p', null, 'Everything in the document mapped onto an editor field.'));
+            return;
+        }
+        box.appendChild(h('p', 'report-warn',
+            report.unmapped.length + ' value(s) could not be mapped — nothing was dropped silently:'));
+        const list = h('ul');
+        report.unmapped.slice(0, 40).forEach(item => {
+            list.appendChild(h('li', null, item.where + ' — ' + item.why));
+        });
+        box.appendChild(list);
+    }
+
+    async function importJsonText(text) {
+        const parsed = L.parse(text);
+        if (!parsed.ok) {
+            renderJsonReport(null);
+            $('json-report').appendChild(h('p', 'report-warn', parsed.error));
+            return;
+        }
+        const looksStudio = parsed.value.schema_version === 'nero-studio-v1' ||
+            Array.isArray(parsed.value.select_menus) || Array.isArray(parsed.value.buttons) ||
+            Array.isArray(parsed.value.embeds) || typeof parsed.value.content === 'string' ||
+            Array.isArray(parsed.value.action_select_menus);
+        const result = looksStudio
+            ? L.fromLegacy(parsed.value, { guildId: state.guildId })
+            : L.fromDiscord(parsed.value, { guildId: state.guildId });
+        if (!result.doc) {
+            renderJsonReport(null);
+            $('json-report').appendChild(h('p', 'report-warn', result.error || 'Nothing to import.'));
+            return;
+        }
+        await adoptDocument(result.doc, looksStudio ? 'Studio JSON imported' : 'Discord payload imported');
+        renderJsonReport(result.report, looksStudio ? 'Studio JSON import' : 'Discord payload import');
+    }
+
+    function jsonUploadFile(file) {
+        const reader = new FileReader();
+        reader.onload = () => {
+            $('json-input').value = String(reader.result || '');
+            importJsonText($('json-input').value);
+        };
+        reader.onerror = () => toast('That file could not be read');
+        reader.readAsText(file);
+    }
+
+    function formatJsonBox() {
+        const box = $('json-input');
+        const parsed = L.parse(box.value);
+        if (!parsed.ok) {
+            renderJsonReport(null);
+            $('json-report').appendChild(h('p', 'report-warn', parsed.error));
+            return;
+        }
+        box.value = JSON.stringify(parsed.value, null, 2);
+    }
+
+    // ── Developer ────────────────────────────────────────────────
+    function openDeveloper() {
+        const payload = D.toPayload(state.doc);
+        $('payload-json').textContent = JSON.stringify(payload, null, 2);
+        const budget = state.format === 'v2' ? D.v2Budget(payload) : null;
+        $('payload-meta').textContent = budget
+            ? budget.components + ' / 40 components · ' + budget.textChars + ' / 4000 text characters'
+            : (payload.embeds || []).length + ' embeds · ' + (payload.components || []).length + ' action rows';
+        openDialog('developer-dialog');
+    }
+
+    // ── formatting, mentions, emoji ──────────────────────────────
+    function focusedField() {
+        const el = state.focused;
+        if (!el || !root.contains(el)) return null;
+        if (el.tagName !== 'TEXTAREA' && el.tagName !== 'INPUT') return null;
+        if (el.tagName === 'INPUT' && !['text', 'url', ''].includes(el.type)) return null;
+        return el;
+    }
+
+    function insertSnippet(text, selectFrom, selectTo) {
+        const el = focusedField();
+        if (!el) {
+            toast('Open a block and put the cursor in a text field first');
+            return false;
+        }
+        const value = el.value || '';
+        const start = typeof el.selectionStart === 'number' ? el.selectionStart : value.length;
+        const end = typeof el.selectionEnd === 'number' ? el.selectionEnd : start;
+        el.value = value.slice(0, start) + text + value.slice(end);
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.focus();
+        const from = start + (selectFrom === undefined ? text.length : selectFrom);
+        const to = start + (selectTo === undefined ? text.length : selectTo);
+        try {
+            el.setSelectionRange(from, to);
+        } catch (error) {
+            /* input type without selection support */
+        }
+        return true;
+    }
+
+    function applyFormat(kind) {
+        const markers = FORMATS[kind];
+        if (!markers) return;
+        const el = focusedField();
+        if (!el) {
+            toast('Open a block and put the cursor in a text field first');
+            return;
+        }
+        const value = el.value || '';
+        const start = typeof el.selectionStart === 'number' ? el.selectionStart : value.length;
+        const end = typeof el.selectionEnd === 'number' ? el.selectionEnd : start;
+        const selected = value.slice(start, end);
+        const open = markers[0];
+        const close = markers[1];
+        insertSnippet(open + selected + close,
+            open.length, open.length + selected.length);
+    }
+
+    async function openMention() {
+        closeMenus();
+        const dialog = openDialog('mention-dialog');
+        if (!dialog) return;
+        $('mention-status').textContent = '';
+        const channelSelect = $('mention-channel');
+        const roleSelect = $('mention-role');
+        if (!channelSelect.options.length) {
+            try {
+                const data = await apiJson('/api/guild/channels');
+                (data.results || []).forEach(channel => {
+                    if (channel.raw_type === 4) return;
+                    const option = h('option', null, '#' + channel.name);
+                    option.value = channel.id;
+                    channelSelect.appendChild(option);
+                });
+            } catch (error) {
+                $('mention-status').textContent = 'Channels unavailable: ' + error.message;
+            }
+            if (!channelSelect.options.length) {
+                D.guildById(state.guildId).channels.forEach(channel => {
+                    const option = h('option', null, '#' + channel.name + ' (preview)');
+                    option.value = channel.id;
+                    channelSelect.appendChild(option);
+                });
+            }
+        }
+        if (!roleSelect.options.length) {
+            try {
+                const data = await apiJson('/api/guild/roles');
+                (data.results || []).forEach(role => {
+                    const option = h('option', null, role.name);
+                    option.value = role.id;
+                    roleSelect.appendChild(option);
+                });
+            } catch (error) {
+                $('mention-status').textContent = 'Roles unavailable: ' + error.message;
+            }
+            if (!roleSelect.options.length) {
+                D.guildById(state.guildId).roles.forEach(role => {
+                    const option = h('option', null, role.name + ' (preview)');
+                    option.value = role.id;
+                    roleSelect.appendChild(option);
+                });
+            }
+        }
+    }
+
+    function mentionInsert(kind) {
+        if (kind === 'everyone') return insertSnippet('@everyone');
+        if (kind === 'here') return insertSnippet('@here');
+        if (kind === 'channel') {
+            const id = $('mention-channel').value;
+            if (!id) {
+                $('mention-status').textContent = 'No channel to mention.';
+                return;
+            }
+            return insertSnippet('<#' + id + '>');
+        }
+        if (kind === 'role') {
+            const id = $('mention-role').value;
+            if (!id) {
+                $('mention-status').textContent = 'No role to mention.';
+                return;
+            }
+            return insertSnippet('<@&' + id + '>');
+        }
+        const id = ($('mention-user').value || '').trim();
+        if (!/^\d{5,25}$/.test(id)) {
+            $('mention-status').textContent = 'That is not a user ID.';
+            return;
+        }
+        return insertSnippet('<@' + id + '>');
+    }
+
+    function renderEmojiGrid(filter) {
+        const grid = $('emoji-grid');
+        grid.textContent = '';
+        const needle = String(filter || '').trim().toLowerCase();
+        const add = (label, insert, keywords, imageUrl) => {
+            if (needle && (label + ' ' + keywords + ' ' + insert).toLowerCase().indexOf(needle) === -1) return;
+            const button = h('button');
+            button.type = 'button';
+            button.setAttribute('role', 'option');
+            button.dataset.emoji = insert;
+            button.title = label;
+            button.setAttribute('aria-label', label);
+            if (imageUrl) {
+                const img = document.createElement('img');
+                img.src = imageUrl;
+                img.alt = '';
+                button.appendChild(img);
+            } else {
+                button.textContent = insert;
+            }
+            grid.appendChild(button);
+        };
+        UNICODE_EMOJI.forEach(entry => add(entry[0], entry[0], entry[1]));
+        (state.customEmoji || []).forEach(emoji => {
+            const markdown = '<' + (emoji.animated ? 'a' : '') + ':' + emoji.name + ':' + emoji.id + '>';
+            const url = 'https://cdn.discordapp.com/emojis/' + emoji.id + '.' + (emoji.animated ? 'gif' : 'png');
+            add(':' + emoji.name + ':', markdown, emoji.source + ' ' + emoji.name, url);
+        });
+    }
+
+    async function openEmoji() {
+        closeMenus();
+        const dialog = openDialog('emoji-dialog');
+        if (!dialog) return;
+        $('emoji-search').value = '';
+        $('emoji-status').textContent = '';
+        $('emoji-raw').value = '';
+        renderEmojiGrid('');
+        $('emoji-search').focus();
+        if (state.customEmoji) return;
+        const status = $('emoji-status');
+        status.textContent = 'Loading server emoji…';
+        try {
+            const [guild, app] = await Promise.all([
+                apiJson('/api/guild/emojis').catch(() => ({ results: [] })),
+                apiJson(API + '/app-emojis').catch(() => ({ results: [] })),
+            ]);
+            state.customEmoji = []
+                .concat((guild.results || []).map(e => ({
+                    id: e.id, name: e.name, animated: !!e.animated, source: 'Server',
+                })))
+                .concat((app.results || []).map(e => ({
+                    id: e.id, name: e.name, animated: !!e.animated, source: 'App',
+                })))
+                .filter(e => e.id && e.name);
+        } catch (error) {
+            state.customEmoji = [];
+        }
+        renderEmojiGrid($('emoji-search').value);
+        status.textContent = state.customEmoji.length ? '' :
+            'No custom emoji available — paste an emoji ID below.';
+    }
+
+    function resetDraft() {
+        const now = Date.now();
+        if (!state.resetArmed || now - state.resetArmed > 4000) {
+            state.resetArmed = now;
+            toast('Click “Reset this draft” again to clear every block');
+            return;
+        }
+        state.resetArmed = 0;
+        pushHistory('reset');
+        state.doc = D.newDocument(state.guildId, state.format);
+        state.assets = new Map();
+        state.open = new Set();
+        rebuildUrls();
+        renderBlocks();
+        renderAddMenu();
+        commit();
     }
 
     // ── events ───────────────────────────────────────────────────
@@ -1385,7 +2269,23 @@
             case 'remove-block':
                 removeBlock(id);
                 break;
+            case 'duplicate-block':
+                duplicateBlock(id);
+                break;
+            case 'attach-guild-sets':
+                attachGuildActionSets();
+                break;
+            case 'duplicate-item':
+                duplicateItem(id, arr, Number(button.dataset.index));
+                break;
+            case 'undo':
+                undo();
+                break;
+            case 'redo':
+                redo();
+                break;
             case 'add-block':
+                setMenu('add-menu', false);
                 addBlock(button.dataset.type, null);
                 break;
             case 'add-inside': {
@@ -1433,6 +2333,15 @@
     }
 
     function bindEvents() {
+        listen(root, 'focusin', event => {
+            const target = event.target;
+            if (!target || (target.tagName !== 'TEXTAREA' && target.tagName !== 'INPUT')) return;
+            // A dialog has its own inputs (search, template name…). Typing
+            // there must not steal the "where does this insert go" target.
+            const blocks = $('blocks');
+            if (blocks && blocks.contains(target)) state.focused = target;
+        });
+
         listen($('blocks'), 'input', onFieldInput);
         listen($('blocks'), 'change', onFieldInput);
         listen($('blocks'), 'click', onClick);
@@ -1445,7 +2354,25 @@
             }
         });
 
-        listen($('palette'), 'click', onClick);
+        listen($('add-menu'), 'click', onClick);
+        listen($('more-menu'), 'click', onClick);
+
+        listen($('add-btn'), 'click', event => {
+            event.stopPropagation();
+            const open = $('add-menu').hidden;
+            closeMenus(open ? 'add-menu' : null);
+            setMenu('add-menu', open);
+        });
+        listen($('more-btn'), 'click', event => {
+            event.stopPropagation();
+            const open = $('more-menu').hidden;
+            closeMenus(open ? 'more-menu' : null);
+            setMenu('more-menu', open);
+        });
+        listen($('developer-btn'), 'click', event => {
+            event.stopPropagation();
+            setMenu('developer-menu', $('developer-menu').hidden);
+        });
 
         listen($('tab-edit'), 'click', () => setTab('edit'));
         listen($('tab-preview'), 'click', () => setTab('preview'));
@@ -1458,29 +2385,105 @@
             commit();
         });
 
-        listen($('fixtures-btn'), 'click', () => {
-            if ($('fixtures-menu').hidden) openFixtures();
-            else closeFixtures();
-        });
+        // ── menus → dialogs ──────────────────────────────────────
+        listen($('templates-btn'), 'click', () => { closeMenus(); openTemplates(); });
+        listen($('json-btn'), 'click', () => { closeMenus(); openJson(); });
+        listen($('fixtures-btn'), 'click', () => { closeMenus(); openFixtures(); });
+        listen($('payload-btn'), 'click', () => { closeMenus(); openDeveloper(); });
+        listen($('reset-draft'), 'click', () => { closeMenus(); resetDraft(); });
+        listen($('copy-v2'), 'click', () => { closeMenus(); openLossDialog(); });
         listen($('fixtures-menu'), 'click', event => {
             const button = event.target.closest('[data-fixture]');
             if (button) loadFixture(button.dataset.fixture);
         });
 
-        listen($('copy-v2'), 'click', openLossDialog);
-        listen($('loss-dialog'), 'close', () => {
-            if ($('loss-dialog').returnValue === 'confirm') confirmConversion();
+        // ── templates ────────────────────────────────────────────
+        listen($('template-save'), 'click', saveTemplate);
+        listen($('template-load'), 'click', loadTemplate);
+        listen($('template-delete'), 'click', deleteTemplate);
+        listen($('template-select'), 'change', event => {
+            $('template-name').value = event.target.value || '';
+            $('template-delete').dataset.armed = '';
+        });
+
+        // ── JSON ─────────────────────────────────────────────────
+        ['import', 'studio', 'discord'].forEach(tab => {
+            listen($('json-tab-' + tab), 'click', () => setJsonTab(tab));
+        });
+        listen($('json-import-btn'), 'click', () => importJsonText($('json-input').value));
+        listen($('json-format-btn'), 'click', formatJsonBox);
+        listen($('json-upload'), 'click', () => $('json-file').click());
+        listen($('json-file'), 'change', event => {
+            if (event.target.files && event.target.files[0]) jsonUploadFile(event.target.files[0]);
+            event.target.value = '';
+        });
+        listen($('json-studio-copy'), 'click', () => copyText($('json-studio-box').value));
+        listen($('json-discord-copy'), 'click', () => copyText($('json-discord-box').value));
+        listen($('json-studio-download'), 'click', () => downloadJson('nero-studio.json', $('json-studio-box').value));
+        listen($('json-discord-download'), 'click', () => downloadJson('discord-payload.json', $('json-discord-box').value));
+
+        // ── developer ────────────────────────────────────────────
+        listen($('payload-copy'), 'click', () => copyText($('payload-json').textContent));
+        listen($('payload-download'), 'click', () => downloadJson('payload.json', $('payload-json').textContent));
+
+        // ── formatting / mentions / emoji ────────────────────────
+        listen($('format-bar'), 'click', event => {
+            const button = event.target.closest('[data-format]');
+            if (button) applyFormat(button.dataset.format);
+        });
+        listen($('insert-mention'), 'click', openMention);
+        listen($('insert-emoji'), 'click', openEmoji);
+        listen($('mention-channel-insert'), 'click', () => mentionInsert('channel'));
+        listen($('mention-role-insert'), 'click', () => mentionInsert('role'));
+        listen($('mention-user-insert'), 'click', () => mentionInsert('user'));
+        listen($('mention-everyone'), 'click', () => mentionInsert('everyone'));
+        listen($('mention-here'), 'click', () => mentionInsert('here'));
+        listen($('emoji-search'), 'input', event => renderEmojiGrid(event.target.value));
+        listen($('emoji-grid'), 'click', event => {
+            const button = event.target.closest('[data-emoji]');
+            if (button) insertSnippet(button.dataset.emoji);
+        });
+        listen($('emoji-raw-insert'), 'click', () => {
+            const value = ($('emoji-raw').value || '').trim();
+            if (!value) {
+                $('emoji-status').textContent = 'Paste an emoji ID or <:name:id> first.';
+                return;
+            }
+            insertSnippet(value);
         });
 
         listen($('retry-save'), 'click', saveNow);
         listen($('copy-payload'), 'click', async () => {
+            closeMenus();
             const text = JSON.stringify(D.toPayload(state.doc), null, 2);
-            try {
-                await navigator.clipboard.writeText(text);
-                toast('Payload JSON copied');
-            } catch (error) {
-                toast('Clipboard is blocked — select the payload text instead');
+            await copyText(text);
+        });
+
+        // Outside click / Escape close menus (dialogs close natively).
+        listen(document, 'click', event => {
+            const path = event.composedPath ? event.composedPath() : [];
+            if (path.indexOf(host) === -1) closeMenus();
+        });
+        listen(root, 'keydown', event => {
+            if (event.key === 'Escape') closeMenus();
+        });
+        listen(window, 'keydown', event => {
+            const target = event.target;
+            const typing = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA');
+            if (typing) return;
+            const mod = event.ctrlKey || event.metaKey;
+            if (!mod) return;
+            if (event.key === 'z' && !event.shiftKey) {
+                event.preventDefault();
+                undo();
+            } else if ((event.key === 'z' && event.shiftKey) || event.key === 'y') {
+                event.preventDefault();
+                redo();
             }
+        });
+
+        listen($('loss-dialog'), 'close', () => {
+            if ($('loss-dialog').returnValue === 'confirm') confirmConversion();
         });
 
         listen(document, 'visibilitychange', () => {
@@ -1542,6 +2545,7 @@
 
         window.NeroProto = debugSurface();
         boot();
+        refreshUploadLimits();
         return ctx;
     }
 
@@ -1583,6 +2587,46 @@
             componentCount: () => D.v2Budget(D.toPayload(state.doc)).components,
             textChars: () => D.v2Budget(D.toPayload(state.doc)).textChars,
             flush: () => flushSave(),
+            legacy: () => L.toLegacy(state.doc),
+            report: (text) => {
+                const parsed = L.parse(text || JSON.stringify(L.toLegacy(state.doc)));
+                return parsed.ok ? L.fromLegacy(parsed.value, { guildId: state.guildId }).report : parsed;
+            },
+            limits: () => Object.assign({}, state.limits),
+            history: () => ({ past: state.history.past.length, future: state.history.future.length }),
+            undo: () => undo(),
+            redo: () => redo(),
+            duplicateBlock: (id) => duplicateBlock(id),
+            duplicateItem: (id, arr, index) => duplicateItem(id, arr, index),
+            attached: () => D.attachmentsOf(state.doc).map(f => ({ name: f.name, size: f.size })),
+            templates: () => state.templates.slice(),
+            refreshTemplates: () => refreshTemplates(),
+            loadTemplate: (name) => {
+                const select = $('template-select');
+                select.value = name;
+                return loadTemplate();
+            },
+            saveTemplate: (name) => {
+                $('template-name').value = name;
+                return saveTemplate();
+            },
+            openTemplateDialog: () => openTemplates(),
+            openJson: () => openJson(),
+            importJson: (text) => importJsonText(text),
+            studioJson: () => studioJson(),
+            discordJson: () => discordJson(),
+            downloads: () => (state.downloads || []).slice(),
+            insert: (text) => insertSnippet(text),
+            focusField: (selector) => {
+                const el = root.querySelector(selector);
+                if (el) {
+                    el.focus();
+                    state.focused = el;
+                }
+                return !!el;
+            },
+            menus: () => Object.keys(MENUS).filter(id => $(id) && !$(id).hidden),
+            dialogOpen: () => Array.from(root.querySelectorAll('dialog')).filter(d => d.open).map(d => d.id),
             previewSourceHash: () => $('preview').dataset.payloadHash,
             payloadHash: () => P.hash(JSON.stringify(D.toPayload(state.doc))),
             previewComponentCount: () => Number($('preview').dataset.componentCount),

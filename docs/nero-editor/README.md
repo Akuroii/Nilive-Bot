@@ -36,6 +36,21 @@ Before this editor becomes the real `/embed-builder`, the route goes back
 behind `require_page("embedbuilder")` or is removed, and the preview hook
 stays out of the deployment — see "Next step".
 
+## Must be removed before this is merged
+
+The preview build is scaffolding, not the feature. These four are the complete
+list; `02-round2-parity.md` §6 repeats it next to the parity table:
+
+1. `dashboard/templates/base.html` — the `MESSAGE EDITOR` sidebar entry and its
+   `preview` pill.
+2. `dashboard/app.py` — the `/embed-builder/preview` route under
+   `NERO_PREVIEW_BUILD`, and `inject_preview_build()`.
+3. `scripts/run_preview_server.py` — the launcher, above all
+   `install_preview_session(app)`, the only reason pages open without a login.
+4. `prototype/nero-editor/tests/test_preview.py` — the nav-entry and
+   "no route without the flag" checks (they test the scaffold), plus the
+   `NERO_PREVIEW_BUILD` mentions in these docs.
+
 Recorded tree: `main` at `3426c8fa2c76b075e86a48455ae0651514666a05`
 (branch `arena/c13682d3-nilive-bot`, branched from that commit), plus
 `b9ce969` (audit + standalone prototype) and the commit that follows it
@@ -46,6 +61,7 @@ adds are listed below.
 
 | Path | What it is |
 | --- | --- |
+| `docs/nero-editor/02-round2-parity.md` | Round 2: control-by-control parity table, round-trip proof, layout change, must-remove list |
 | `docs/nero-editor-audit/01-parity.md` | Old `/embed-builder` UI → API → Discord parity table |
 | `docs/nero-editor-audit/02-module-reuse.md` | Reuse/replace decision for every `dashboard/static/js/embed/*` module |
 | `docs/nero-editor-audit/03-document-model.md` | Classic vs Components V2, one envelope, extension of `model.js` |
@@ -60,6 +76,7 @@ standalone file:
 | --- | --- |
 | `dashboard/templates/manage/embed_builder_preview.html` | The page: mount point, page-module declaration, editor markup in a `<template>` |
 | `dashboard/static/js/embed/nero/editor-doc.js` | Document model, block types, serialization, validation, Classic→V2 |
+| `dashboard/static/js/embed/nero/editor-legacy.js` | The bridge between blocks and the old `embed_templates` document (templates, studio JSON, Discord payload import) |
 | `dashboard/static/js/embed/nero/editor-fixtures.js` | The mock fixtures (classic, role buttons, action menus, nested 40, …) |
 | `dashboard/static/js/embed/nero/editor-preview.js` | Renders **only** the serialized payload |
 | `dashboard/static/js/embed/nero/editor-draft.js` | IndexedDB drafts: per (guild, format), attachment bytes included |
@@ -111,10 +128,11 @@ Arena live preview: the server started for this session is bound to
 (`https://8111-<sandbox>.e2b.app/embed-builder/preview`). No cookie, no
 `/demo-login`, nothing to sign in to.
 
-Phone behaviour to look for: **Edit/Preview** tabs under the topbar (one pane
-at a time), the tab's scroll position is restored when you come back, and the
-block you had open stays open. The editor header scrolls away on phones; the
-tabs stick directly under the dashboard's own topbar.
+Phone behaviour to look for: **one compact bar** (mark, Classic/V2, `+ Add`,
+`⋯`), **Edit/Preview** tabs under it (one pane at a time), the tab's scroll
+position restored when you come back, and the block you had open still open.
+The editor header scrolls away on phones; the tabs stick directly under the
+dashboard's own topbar, and the menus open above them.
 
 ## Why it looks like it belongs (and why that is safe)
 
@@ -166,6 +184,19 @@ tabs stick directly under the dashboard's own topbar.
   the status bar names the failure and offers **Retry save**.
 - **Copy Classic to V2** creates a *new* draft and lists what changes and what
   is lost; the Classic draft is untouched (asserted).
+- **Templates** use the old page's own routes and rows: save / load / delete
+  through `/api/embedbuilder/template*`, with buttons, selects, panel config,
+  action menus and portable Action Sets. A template saved in either editor
+  opens in the other, field for field (asserted both ways).
+- **JSON** is the old bridge plus file I/O: paste or upload, import studio JSON
+  or a Discord message payload, and it **lists every value it could not map**
+  instead of dropping it. Studio JSON and the Discord payload export with copy
+  and download.
+- **Attachments** enforce the old limits (10 files, 100 MiB total, per-file from
+  `/api/embedbuilder/upload-limit`) and say why a file was refused.
+- **Undo/redo** (menu + `Ctrl+Z` / `Ctrl+Shift+Z`), **duplicate** for blocks and
+  items, a **formatting toolbar** that acts on the focused field, and mention /
+  emoji pickers (unicode, server emoji, app emoji, raw `<:name:id>`).
 
 ## Preview acceptance tests
 
@@ -175,6 +206,7 @@ pip install playwright
 python -m playwright install chromium          # skipped in this sandbox, see below
 
 CHROMIUM_EXECUTABLE=/path/to/chromium \
+  LD_LIBRARY_PATH=/tmp/nssstub \
   python prototype/nero-editor/tests/test_preview.py
 ```
 
@@ -196,13 +228,20 @@ check runs as a signed-out visitor. It checks, at 1440 / 390 / 320:
   32768, blocks collapsed), nested edit, validation over 40, Classic → V2 copy
   with losses and an untouched Classic draft, save failure + Retry;
 - **390/320:** one pane at a time, tab switch keeps scroll and the open block,
-  refresh restores text **and** attachment bytes, no horizontal overflow.
+  refresh restores text **and** attachment bytes, no horizontal overflow;
+- **round 2 parity:** one compact header bar, no explanatory hints, one grouped
+  Add menu, developer menu closed by default, payload off-screen; an old
+  template saved through the old route loads with nothing lost and saves back
+  field-for-field; JSON import reports unmapped keys; attachments cap and
+  per-file refusal; undo/redo, duplicate, reset (two-step), emoji and mention
+  insertion; V2 refuses `embed_templates` with its storage reason; phone header
+  is one row. Full table: `docs/nero-editor/02-round2-parity.md`.
 
 Exact command used here (this sandbox has no browser; see the note below):
 
 ```bash
 LD_LIBRARY_PATH=/tmp/nssstub .venv/bin/python prototype/nero-editor/tests/test_preview.py
-# 78 passed, 0 failed   — exit 0, ~55 s
+# 125 passed, 0 failed   — exit 0, ~85 s
 ```
 
 One implementation detail the shell forced: Playwright's
@@ -243,8 +282,9 @@ Results recorded on this tree (details and deviations below):
   ```
 
 - **`npm test`** (with `.venv` active, jsdom installed) — exit code **1**:
-  `40 harness(es), 1 failure(s): scripts/test_dashboard_streak_prestige_mvp.js`,
-  which `docs/TESTING.md` lists as failing on `main` already.
+  `41 harness(es), 1 failure(s): scripts/test_dashboard_streak_prestige_mvp.js`,
+  which `docs/TESTING.md` lists as failing on `main` already. The 41st is the
+  round-2 bridge harness, `scripts/test_nero_legacy.js` (68 checks).
 
 Both "NEW" Python failures are environment, not product or preview failures,
 and both behave exactly as they did before this work:
@@ -283,6 +323,12 @@ All of them are the real page inside the dashboard shell (sidebar + topbar).
 | `07-desktop-save-error.png` | 1000: save failure shown with Retry |
 | `08-390-01-edit.png` / `-02-preview.png` / `-03-refresh-attachment.png` | 390: tabs, preview, attachment after refresh |
 | `09-320-*.png` | 320: same three checks at the narrowest width |
+| `20-round2-desktop-developer.png` | 1440: the payload behind Developer |
+| `21-round2-desktop-templates.png` | 1440: the Templates dialog (old rows) |
+| `22-round2-desktop-json.png` | 1440: the JSON dialog, import report |
+| `23-round2-desktop-editor.png` | 1440: the round-2 layout (after) |
+| `24-round2-390-add-menu.png` | 390: the grouped `+ Add` menu |
+| `25-round2-390-editor.png` | 390: the compact bar (after) |
 
 The headless container has **no emoji font**, so emoji glyphs render as
 boxes in the screenshots; the payload and layout are unaffected.
@@ -298,6 +344,13 @@ boxes in the screenshots; the payload and layout are unaffected.
    consulted; discord.py 2.7.1 has neither Collapsible nor Overflow).
 3. **Custom-id rewrite for V2** is designed (keep the post-send PATCH away
    from the tree) but not implemented — there is no send path.
+4. **Guild-level Action Set create/edit/delete** is not reimplemented. The new
+   editor imports the server's sets read-only ("Attach server Action Sets") and
+   keeps its own in the document; the old page's manager still lives at
+   `/embed-builder`. See `02-round2-parity.md` §7.
+5. **V2 templates.** Nothing V2 is written to `embed_templates`; the dialog
+   disables Save in V2 and names the storage it would need (new table, or a
+   `format` column). Schema changes are out of scope for this stage.
 4. **Attachment upload to Discord** is not exercised; the preview only
    persists bytes locally.
 5. **Undo/redo, template CRUD, JSON import, emoji/mention pickers** are not in

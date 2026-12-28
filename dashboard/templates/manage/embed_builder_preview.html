@@ -49,38 +49,79 @@
      data-page-module="nero-editor-preview"
      data-guild-id="{{ guild_id or '' }}"
      data-guild-name="{{ guild_name or '' }}"
-     data-page-script="{{ url_for('static', filename='js/embed/discord-markdown.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-doc.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-fixtures.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-preview.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-draft.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-app.js', v='20261228') }}">
+     data-page-script="{{ url_for('static', filename='js/embed/discord-markdown.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-doc.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-legacy.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-fixtures.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-preview.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-draft.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-app.js', v='20261228') }}}">
     <template id="nero-editor-shell">
         <link rel="stylesheet" href="{{ url_for('static', filename='css/nero-editor.css', v='20261228') }}">
 
         <a class="skip-link" href="#blocks">Skip to blocks</a>
 
+        {# One compact bar: identity, format, the single + Add menu and one
+           overflow menu. Everything that used to clutter the header is a
+           menu item now, and nothing was removed. #}
         <header class="app-header">
-            <div class="brand">
-                <span class="brand-mark" aria-hidden="true">N</span>
-                <div class="brand-text">
+            <div class="bar">
+                <div class="brand">
+                    <span class="brand-mark" aria-hidden="true">N</span>
                     <h1>Message editor</h1>
-                    <p class="brand-sub">Preview build · mock data · nothing is sent</p>
-                </div>
-            </div>
-
-            <div class="toolbar">
-                <label class="control">
-                    <span>Server</span>
-                    <select id="guild-select" aria-label="Draft server"></select>
-                </label>
-
-                <div class="mode-switch" role="tablist" aria-label="Message format">
-                    <button type="button" role="tab" id="mode-classic" data-mode="classic" aria-selected="true">Classic</button>
-                    <button type="button" role="tab" id="mode-v2" data-mode="v2" aria-selected="false">Components V2</button>
                 </div>
 
-                <div class="menu-wrap">
-                    <button type="button" id="fixtures-btn" class="btn ghost" aria-expanded="false" aria-controls="fixtures-menu">Fixtures</button>
-                    <div id="fixtures-menu" class="menu" hidden></div>
-                </div>
+                <div class="bar-actions">
+                    <div class="mode-switch" role="tablist" aria-label="Message format">
+                        <button type="button" role="tab" id="mode-classic" data-mode="classic" aria-selected="true">Classic</button>
+                        <button type="button" role="tab" id="mode-v2" data-mode="v2" aria-selected="false">V2</button>
+                    </div>
 
-                <button type="button" id="copy-v2" class="btn secondary">Copy Classic to V2</button>
+                    <div class="menu-wrap">
+                        <button type="button" id="add-btn" class="btn primary add-trigger"
+                                aria-haspopup="true" aria-expanded="false" aria-controls="add-menu">
+                            <span aria-hidden="true">+</span> Add
+                        </button>
+                        <div id="add-menu" class="menu add-menu" role="menu" aria-labelledby="add-btn" hidden></div>
+                    </div>
+
+                    <div class="menu-wrap">
+                        <button type="button" id="more-btn" class="btn ghost menu-dots"
+                                aria-haspopup="true" aria-expanded="false" aria-controls="more-menu"
+                                aria-label="More actions" title="More actions">⋯</button>
+                        <div id="more-menu" class="menu" role="menu" aria-label="More actions" hidden>
+                            <div class="menu-group">
+                                <label class="menu-field"><span>Server</span>
+                                    <select id="guild-select" aria-label="Draft server"></select>
+                                </label>
+                                <label class="menu-field"><span>Send to</span>
+                                    <select id="target-select" aria-label="Target channel"></select>
+                                </label>
+                            </div>
+                            <div class="menu-group">
+                                <button type="button" class="menu-item" id="undo-btn" data-action="undo" disabled>
+                                    Undo <kbd>Ctrl Z</kbd>
+                                </button>
+                                <button type="button" class="menu-item" id="redo-btn" data-action="redo" disabled>
+                                    Redo <kbd>Ctrl ⇧ Z</kbd>
+                                </button>
+                            </div>
+                            <div class="menu-group">
+                                <button type="button" class="menu-item" id="templates-btn">Templates…</button>
+                                <button type="button" class="menu-item" id="json-btn">JSON…</button>
+                            </div>
+                            <div class="menu-group">
+                                <button type="button" class="menu-item" id="copy-v2">Copy Classic to V2</button>
+                                <button type="button" class="menu-item" id="fixtures-btn">Fixtures…</button>
+                            </div>
+                            <div class="menu-group">
+                                <button type="button" class="menu-item" id="developer-btn"
+                                        aria-expanded="false" aria-controls="developer-menu">
+                                    Developer <span class="menu-caret" aria-hidden="true">▾</span>
+                                </button>
+                                <div class="menu-sub" id="developer-menu" hidden>
+                                    <button type="button" class="menu-item" id="payload-btn">Serialized payload…</button>
+                                    <button type="button" class="menu-item" id="copy-payload">Copy payload JSON</button>
+                                    <button type="button" class="menu-item" id="reset-draft">Reset this draft</button>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
             </div>
         </header>
 
@@ -92,23 +133,24 @@
         <main class="layout">
             <section class="pane pane-edit is-active" id="pane-edit" role="tabpanel" aria-labelledby="tab-edit">
                 <div class="pane-head">
-                    <div>
-                        <h2>Blocks</h2>
-                        <p class="hint" id="scope-hint">Message, top to bottom. Every block edits in place.</p>
-                    </div>
+                    <h2>Blocks</h2>
                     <p class="budget" id="budget"></p>
                 </div>
 
-                <div id="blocks" class="blocks" aria-live="off"></div>
-
-                <nav class="palette" id="palette" aria-label="Add a block"></nav>
-
-                <div class="target">
-                    <label class="control">
-                        <span>Send to <em>(mock — nothing is sent)</em></span>
-                        <select id="target-select"></select>
-                    </label>
+                <div class="format-bar" id="format-bar" role="toolbar" aria-label="Formatting">
+                    <button type="button" data-format="bold" aria-label="Bold" title="Bold"><b>B</b></button>
+                    <button type="button" data-format="italic" aria-label="Italic" title="Italic"><i>I</i></button>
+                    <button type="button" data-format="underline" aria-label="Underline" title="Underline"><u>U</u></button>
+                    <button type="button" data-format="strike" aria-label="Strikethrough" title="Strikethrough"><s>S</s></button>
+                    <button type="button" data-format="code" aria-label="Inline code" title="Inline code"><code>&lt;/&gt;</code></button>
+                    <button type="button" data-format="spoiler" aria-label="Spoiler" title="Spoiler">▮</button>
+                    <button type="button" data-format="quote" aria-label="Quote" title="Quote">❝</button>
+                    <span class="format-sep" aria-hidden="true"></span>
+                    <button type="button" id="insert-mention" aria-label="Insert a mention" title="Mention">@</button>
+                    <button type="button" id="insert-emoji" aria-label="Insert an emoji" title="Emoji">😊</button>
                 </div>
+
+                <div id="blocks" class="blocks" aria-live="off"></div>
             </section>
 
             <aside class="pane pane-preview" id="pane-preview" role="tabpanel" aria-labelledby="tab-preview">
@@ -117,20 +159,10 @@
                         <h2>Preview</h2>
                         <span class="badge">Approximate</span>
                     </div>
-                    <p class="hint">Rendered from the serialized payload — what sending would later use.</p>
                     <div class="issues" id="issues" aria-live="polite"></div>
                 </div>
 
                 <div class="preview-mount" id="preview"></div>
-
-                <details class="payload">
-                    <summary>Serialized payload</summary>
-                    <div class="payload-actions">
-                        <button type="button" class="btn ghost small" id="copy-payload">Copy JSON</button>
-                        <span class="hint" id="payload-meta"></span>
-                    </div>
-                    <pre id="payload-json"></pre>
-                </details>
             </aside>
         </main>
 
@@ -140,6 +172,157 @@
             <button type="button" class="btn small secondary" id="retry-save" hidden>Retry save</button>
             <span class="statusbar-right" id="draft-meta"></span>
         </footer>
+
+        {# ── Templates: the old page's saved templates, same rows ────────── #}
+        <dialog id="templates-dialog" aria-labelledby="templates-title">
+            <form method="dialog" class="dialog-card">
+                <h2 id="templates-title">Templates</h2>
+                <p class="hint" id="templates-note"></p>
+                <label class="field">
+                    <span class="field-label">Saved templates</span>
+                    <select id="template-select" class="input"></select>
+                </label>
+                <label class="field">
+                    <span class="field-label">Name</span>
+                    <input id="template-name" class="input" maxlength="64" placeholder="roles-panel" autocomplete="off">
+                </label>
+                <p class="dialog-status" id="template-status" role="status" aria-live="polite"></p>
+                <div class="dialog-actions">
+                    <button type="button" class="btn ghost" id="template-delete">Delete</button>
+                    <button type="button" class="btn secondary" id="template-load">Load</button>
+                    <button type="button" class="btn primary" id="template-save">Save</button>
+                    <button class="btn ghost" value="close">Close</button>
+                </div>
+            </form>
+        </dialog>
+
+        {# ── JSON bridge: the old page's import / export, plus file I/O ──── #}
+        <dialog id="json-dialog" class="wide" aria-labelledby="json-title">
+            <form method="dialog" class="dialog-card wide">
+                <h2 id="json-title">JSON</h2>
+                <div class="tabs" role="tablist" aria-label="JSON mode">
+                    <button type="button" role="tab" id="json-tab-import" data-json-tab="import" aria-selected="true" aria-controls="json-pane-import">Import</button>
+                    <button type="button" role="tab" id="json-tab-studio" data-json-tab="studio" aria-selected="false" aria-controls="json-pane-studio">Studio JSON</button>
+                    <button type="button" role="tab" id="json-tab-discord" data-json-tab="discord" aria-selected="false" aria-controls="json-pane-discord">Discord payload</button>
+                </div>
+
+                <div class="json-pane" id="json-pane-import" data-pane="import" role="tabpanel" aria-labelledby="json-tab-import">
+                    <label class="field">
+                        <span class="field-label">Paste a template, studio JSON or Discord message JSON</span>
+                        <textarea id="json-input" class="input code" rows="8" spellcheck="false"
+                                  placeholder='{"content": "…", "embeds": []}'></textarea>
+                    </label>
+                    <input type="file" id="json-file" accept=".json,application/json" class="visually-hidden">
+                    <div class="json-actions">
+                        <button type="button" class="btn ghost small" id="json-upload">Upload file…</button>
+                        <button type="button" class="btn ghost small" id="json-format-btn">Format</button>
+                        <button type="button" class="btn primary small" id="json-import-btn">Import</button>
+                    </div>
+                    <div id="json-report" class="json-report" aria-live="polite"></div>
+                </div>
+
+                <div class="json-pane" id="json-pane-studio" data-pane="studio" role="tabpanel" aria-labelledby="json-tab-studio" hidden>
+                    <textarea id="json-studio-box" class="input code" rows="12" readonly></textarea>
+                    <div class="json-actions">
+                        <button type="button" class="btn ghost small" id="json-studio-copy">Copy</button>
+                        <button type="button" class="btn ghost small" id="json-studio-download">Download .json</button>
+                    </div>
+                </div>
+
+                <div class="json-pane" id="json-pane-discord" data-pane="discord" role="tabpanel" aria-labelledby="json-tab-discord" hidden>
+                    <textarea id="json-discord-box" class="input code" rows="12" readonly></textarea>
+                    <div class="json-actions">
+                        <button type="button" class="btn ghost small" id="json-discord-copy">Copy</button>
+                        <button type="button" class="btn ghost small" id="json-discord-download">Download .json</button>
+                    </div>
+                </div>
+
+                <div class="dialog-actions">
+                    <button class="btn ghost" value="close">Close</button>
+                </div>
+            </form>
+        </dialog>
+
+        {# ── Developer: the serialized payload, on demand ────────────────── #}
+        <dialog id="developer-dialog" class="wide" aria-labelledby="developer-title">
+            <form method="dialog" class="dialog-card wide">
+                <h2 id="developer-title">Serialized payload</h2>
+                <p class="hint" id="payload-meta"></p>
+                <div class="json-actions">
+                    <button type="button" class="btn ghost small" id="payload-copy">Copy JSON</button>
+                    <button type="button" class="btn ghost small" id="payload-download">Download .json</button>
+                </div>
+                <pre id="payload-json" class="payload-json"></pre>
+                <div class="dialog-actions">
+                    <button class="btn ghost" value="close">Close</button>
+                </div>
+            </form>
+        </dialog>
+
+        {# ── Fixtures ────────────────────────────────────────────────────── #}
+        <dialog id="fixtures-dialog" aria-labelledby="fixtures-title">
+            <form method="dialog" class="dialog-card">
+                <h2 id="fixtures-title">Fixtures</h2>
+                <div id="fixtures-menu" class="menu-list"></div>
+                <div class="dialog-actions">
+                    <button class="btn ghost" value="close">Close</button>
+                </div>
+            </form>
+        </dialog>
+
+        {# ── Mentions ────────────────────────────────────────────────────── #}
+        <dialog id="mention-dialog" aria-labelledby="mention-title">
+            <form method="dialog" class="dialog-card">
+                <h2 id="mention-title">Insert a mention</h2>
+                <label class="field">
+                    <span class="field-label">Channel</span>
+                    <select id="mention-channel" class="input"></select>
+                </label>
+                <div class="json-actions">
+                    <button type="button" class="btn secondary small" id="mention-channel-insert">Insert channel</button>
+                </div>
+                <label class="field">
+                    <span class="field-label">Role</span>
+                    <select id="mention-role" class="input"></select>
+                </label>
+                <div class="json-actions">
+                    <button type="button" class="btn secondary small" id="mention-role-insert">Insert role</button>
+                </div>
+                <label class="field">
+                    <span class="field-label">User ID</span>
+                    <input id="mention-user" class="input" placeholder="17–20 digits" inputmode="numeric">
+                </label>
+                <div class="json-actions">
+                    <button type="button" class="btn secondary small" id="mention-user-insert">Insert user</button>
+                    <button type="button" class="btn ghost small" id="mention-everyone">@everyone</button>
+                    <button type="button" class="btn ghost small" id="mention-here">@here</button>
+                </div>
+                <p class="dialog-status" id="mention-status" role="status" aria-live="polite"></p>
+                <div class="dialog-actions">
+                    <button class="btn ghost" value="close">Close</button>
+                </div>
+            </form>
+        </dialog>
+
+        {# ── Emoji ───────────────────────────────────────────────────────── #}
+        <dialog id="emoji-dialog" class="wide" aria-labelledby="emoji-title">
+            <form method="dialog" class="dialog-card wide">
+                <h2 id="emoji-title">Insert an emoji</h2>
+                <input id="emoji-search" class="input" placeholder="Search emoji" autocomplete="off">
+                <div class="emoji-grid" id="emoji-grid" role="listbox" aria-label="Emoji"></div>
+                <p class="dialog-status" id="emoji-status" role="status" aria-live="polite"></p>
+                <label class="field">
+                    <span class="field-label">Paste an emoji ID or &lt;:name:id&gt;</span>
+                    <input id="emoji-raw" class="input" placeholder="<:name:123456789012345678>">
+                </label>
+                <div class="json-actions">
+                    <button type="button" class="btn secondary small" id="emoji-raw-insert">Insert</button>
+                </div>
+                <div class="dialog-actions">
+                    <button class="btn ghost" value="close">Close</button>
+                </div>
+            </form>
+        </dialog>
 
         <dialog id="loss-dialog" aria-labelledby="loss-title">
             <form method="dialog" class="dialog-card">
