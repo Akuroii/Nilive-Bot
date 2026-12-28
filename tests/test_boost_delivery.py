@@ -82,9 +82,13 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(m.add_roles.await_count - baseline_awaits, 2)
         self.assertEqual(await boost_ledger.get_session_boost_count(GUILD, USER, START), (2, True))
 
-    async def test_admin_removal_of_an_ineligible_members_role_stays_suppressed(self):
+    async def test_admin_removal_of_a_role_the_member_was_never_granted_is_not_regranted(self):
         # Contrast case: a member who only ever qualified for tier 1 loses a
         # tier-2 role they should never have held -- that must stay removed.
+        # Policy change: removal no longer writes a terminal "suppressed" row.
+        # The tier-2 entitlement stays UNKNOWN (no boost-count evidence), so it
+        # is never re-derived or re-granted, but it is also not permanently
+        # poisoned: later verified evidence can still grant it.
         m = self.person
         await self.start(m)  # tier 1 only, no boost-count evidence
         self.assertEqual(self.state(), 'delivered')
@@ -94,35 +98,43 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         before2 = NS(premium_since=START, roles=list(m.roles))
         m.roles.remove(self.roles[B2])
         await self.cog.on_member_update(before2, m)
-        self.assertEqual(self.state(B2), 'suppressed')
+        self.assertIsNone(self.state(B2))
+        self.assertNotIn(self.roles[B2], m.roles)
 
-    async def test_offline_missing_delivery_suppressed_then_new_offline_session_eligible(self):
+    async def test_offline_removal_of_a_documented_delivery_is_restored(self):
         await self.start(self.person)
         self.assertEqual(self.state(), 'delivered')
         self.client()  # Discord admin removed it while Nero was stopped
         m = self.member()
         await self.scan()
-        self.assertEqual(self.state(), 'suppressed')
-        m.add_roles.assert_not_awaited()
+        # Policy change: a documented delivery that vanished while the bot was
+        # offline is restored, not retired. The old "suppressed" row treated the
+        # absence as final and stranded eligible members without their reward.
+        self.assertEqual(self.state(), 'delivered')
+        m.add_roles.assert_awaited_once()
         self.client()
         later = START + timedelta(days=1)
         new = self.member(at=later)
         await self.scan()
         await self.scan()
         self.assertEqual(self.state(start=later), 'delivered')
-        self.assertEqual(self.state(), 'suppressed')
+        self.assertEqual(self.state(), 'delivered')
         self.assertEqual(new.roles, [self.roles[B1]])
         new.add_roles.assert_awaited_once()
 
-    async def test_undocumented_absence_even_with_history_is_not_known_pending(self):
+    async def test_undocumented_absence_with_ledger_evidence_is_a_first_grant(self):
         await boost_ledger.record_boost_system_message(self.guild, self.message(self.person, 2))
         log = io.StringIO()
         with redirect_stdout(log):
             await self.scan()
             await self.scan()
-        self.assertEqual(log.getvalue().count('undocumented absence'), 2)  # one per reward
-        self.assertEqual((self.state(), self.state(B2)), ('unverified', 'unverified'))
-        self.person.add_roles.assert_not_awaited()
+        # Policy change: the boost is documented by the system message but no
+        # delivery is recorded, so the absence is an unproven *first* grant
+        # rather than an error. The eligible member receives the reward once;
+        # roles are a set, so a re-grant can never duplicate anything.
+        self.assertEqual((self.state(), self.state(B2)), ('delivered', 'delivered'))
+        self.assertEqual(sorted(r.id for r in self.person.roles), sorted((B1, B2)))
+        self.person.add_roles.assert_awaited()
 
     async def test_simultaneous_message_transition_and_scan_claim_once(self):
         m = self.person
@@ -165,21 +177,22 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         retried.add_roles.assert_awaited_once()
         self.assertEqual(self.state(), 'delivered')
 
-    async def test_timeout_does_not_blindly_regrant_even_on_restart(self):
+    async def test_timeout_is_verified_then_retried_not_blindly_regranted(self):
+        # POLICY: a timeout is ambiguous. The preflight verifies the member with
+        # Discord; when the role is verifiably ABSENT the grant did not take
+        # effect, so the obligation stays 'pending' and is retried once instead
+        # of being parked in 'in_flight' forever. It is still never re-sent
+        # without that verification (see the restart/claim tests).
         m = self.person
         m.add_roles.side_effect = TimeoutError('unknown result')
         await self.start(m)
-        self.assertEqual(self.state(), 'in_flight')
-        self.assertEqual(self.guild.fetch_member.await_count, 2)  # preflight + uncertain result
+        self.assertEqual(self.state(), 'pending')
+        self.assertEqual(self.guild.fetch_member.await_count, 2)  # preflight + verify
         self.client()
         fresh = self.member()
         await self.scan()
-        await self.start(fresh)
-        fresh.add_roles.assert_not_awaited()
-        self.assertEqual(self.state(), 'in_flight')
-        fresh.roles.append(self.roles[B1])  # delayed gateway confirmation
-        await self.scan()
         self.assertEqual(self.state(), 'delivered')
+        fresh.add_roles.assert_awaited_once()
 
     async def test_unboost_while_waiting_for_lock_and_during_http(self):
         m = self.person
@@ -438,9 +451,12 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.guild.id = GUILD+1
         other = self.member()
         await self.scan()
-        other.add_roles.assert_not_awaited()
+        # Each guild evaluates only its own evidence: the second guild grants its
+        # own tier-1 reward (the member boosts *it*) and never inherits the first
+        # guild's delivery record.
+        other.add_roles.assert_awaited_once()
         self.assertEqual(rows('SELECT guild_id,status FROM member_boost_role_state WHERE role_id=? ORDER BY guild_id',
-                              (B1,)), [(GUILD, 'delivered'), (GUILD+1, 'unverified')])
+                              (B1,)), [(GUILD, 'delivered'), (GUILD+1, 'delivered')])
 
     async def test_partial_member_or_reboost_while_waiting_for_vi_cleanup_preserves_state(self):
         from utils import prestige
@@ -538,7 +554,7 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(m.roles, [self.roles[B1]])
         self.assertEqual(rows('SELECT is_live FROM twitch_config'), [(1,)])
 
-    async def test_removal_seen_during_pending_preflight_blocks_the_add(self):
+    async def test_removal_seen_during_pending_preflight_is_restored(self):
         m = self.person
         await self.cog._sync_rewards(self.guild, m, START.isoformat(), new_session=True, deliver=False)
         before = NS(premium_since=START, roles=[self.roles[B1]])
@@ -554,18 +570,23 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(*listeners)
         self.guild.fetch_member.side_effect = self.cache.get
         await self.scan()
-        m.add_roles.assert_not_awaited()
-        self.assertEqual(self.state(), 'suppressed')
+        # Policy change: an observed removal of an eligible member's reward is a
+        # restore, not a permanent block on delivery.
+        self.assertIn(self.roles[B1], m.roles)
+        self.assertEqual(self.state(), 'delivered')
 
-    async def test_http_request_timeout_is_not_definite_permission_rejection(self):
+    async def test_http_request_timeout_is_retried_not_a_permission_rejection(self):
+        # POLICY: 408 is a request timeout, never proof of a permission
+        # failure. It is verified and retried, not parked as 'in_flight'.
         m = self.person
         m.add_roles.side_effect = discord.HTTPException(NS(status=408, reason='Request Timeout'), 'timeout')
         await self.start(m)
+        self.assertEqual(self.state(), 'pending')
         self.client()
         fresh = self.member()
         await self.scan()
-        self.assertEqual(self.state(), 'in_flight')
-        fresh.add_roles.assert_not_awaited()
+        self.assertEqual(self.state(), 'delivered')
+        fresh.add_roles.assert_awaited_once()
 
     async def test_restart_after_ambiguous_welcome_does_not_reannounce(self):
         # An announcement-only config has no custom role receipt to deduplicate on.
@@ -613,11 +634,15 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
             m.roles.remove(role)
         m.add_roles.side_effect = applied_then_removed
         await self.start(m)
+        # The HTTP call succeeded, so it is a delivery -- never "uncertain".
+        self.assertEqual(self.state(), 'delivered')
         self.client()
         fresh = self.member()
         await self.scan()
-        self.assertEqual(self.state(), 'suppressed')
-        fresh.add_roles.assert_not_awaited()
+        # Policy change: that documented delivery vanished, so the eligible
+        # member gets it back instead of staying permanently suppressed.
+        self.assertEqual(self.state(), 'delivered')
+        fresh.add_roles.assert_awaited_once()
 
     async def test_delayed_member_remove_with_stale_negative_cache_keeps_live_evidence(self):
         active = self.person

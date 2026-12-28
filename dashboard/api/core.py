@@ -75,6 +75,55 @@ def get_guild_roles():
     })
 
 
+THREAD_PARENT_CAP = 50        # archived-thread scans cover at most this many parents
+ARCHIVED_THREAD_PAGE_CAP = 10  # pages of 100 per parent per archived list
+
+
+def _guild_channels_loader(guild_id, bot_token):
+    """Loader for the shared 20s-TTL guild-channels cache (see get_or_load)."""
+    def load_channels():
+        try:
+            resp = _req.get(
+                f"https://discord.com/api/v10/guilds/{guild_id}/channels",
+                headers={"Authorization": f"Bot {bot_token}"},
+                timeout=8,
+            )
+            if resp.status_code != 200:
+                return (None, f"Discord {resp.status_code}"), False
+            payload = resp.json()
+            if not isinstance(payload, list) or any(not isinstance(ch, dict) for ch in payload):
+                return (None, "Malformed channels payload"), False
+            return (payload, None), True
+        except Exception as exc:
+            return (None, f"Network error ({type(exc).__name__})"), False
+    return load_channels
+
+
+def _thread_result_row(t, by_id, categories, cat_positions):
+    """One picker row for a Discord thread object (listing + ID resolver)."""
+    meta = t.get("thread_metadata") or {}
+    parent = by_id.get(str(t.get("parent_id") or ""), {})
+    p_parent_id = str(parent.get("parent_id")) if parent.get("parent_id") else None
+    archived = bool(meta.get("archived"))
+    return {
+        "id": str(t.get("id")),
+        "name": t.get("name", ""),
+        "text": t.get("name", ""),
+        "type_icon": "thread",
+        "category": categories.get(p_parent_id, "") if p_parent_id else "",
+        "category_id": p_parent_id,
+        "category_position": cat_positions.get(p_parent_id, 9999) if p_parent_id else 9999,
+        "type": "thread",
+        "raw_type": t.get("type", 11),
+        "position": parent.get("position", 9999),
+        "is_thread": True,
+        "thread_state": "archived" if archived else "active",
+        "locked": bool(meta.get("locked")),
+        "parent_id": str(t.get("parent_id")) if t.get("parent_id") else None,
+        "parent_name": parent.get("name", "") if parent else "",
+    }
+
+
 @api_bp.route("/guild/channels")
 @require_api_permission(LEVEL_MODERATOR)
 def get_guild_channels():
@@ -91,24 +140,9 @@ def get_guild_channels():
         return jsonify({"results": [], "error": "BOT_TOKEN not set"})
     from dashboard.utils.discord_guild_cache import get_or_load
 
-    def load_channels():
-        try:
-            resp = _req.get(
-                f"https://discord.com/api/v10/guilds/{guild_id}/channels",
-                headers={"Authorization": f"Bot {bot_token}"},
-                timeout=8,
-            )
-            if resp.status_code != 200:
-                return (None, f"Discord {resp.status_code}"), False
-            payload = resp.json()
-            if not isinstance(payload, list) or any(not isinstance(ch, dict) for ch in payload):
-                return (None, "Malformed channels payload"), False
-            return (payload, None), True
-        except Exception as exc:
-            return (None, f"Network error ({type(exc).__name__})"), False
-
     (channels, channel_error) = get_or_load(
-        "channels", guild_id, bot_token, load_channels,
+        "channels", guild_id, bot_token,
+        _guild_channels_loader(guild_id, bot_token),
         refresh=request.args.get("refresh") == "1")
     if channel_error:
         return jsonify({"results": [], "error": channel_error})
@@ -144,6 +178,159 @@ def get_guild_channels():
             "position":          ch.get("position", 0),
         })
 
+    # Opt-in thread destinations (?threads=1): GET /guilds/{id}/channels never
+    # returns threads (types 10/11/12), so pickers that may target threads ask
+    # for them explicitly. Contracts (official Discord API):
+    # - List Active Threads (GET /guilds/{id}/threads/active) is UNPAGINATED:
+    #   one call returns every active thread the bot can access.
+    # - Archived public threads: GET /channels/{id}/threads/archived/public
+    #   paginates with before=<oldest archive_timestamp> + limit, has_more
+    #   (true when the page came back full; a follow-up page may be empty).
+    # - Joined private archived: GET /channels/{id}/users/@me/threads/
+    #   archived/private paginates with before=<oldest thread id> + limit.
+    # Private ACTIVE threads are membership-checked via the thread-member
+    # route (GET /channels/{id}/thread-members/@me) and excluded unless the
+    # bot has joined. Scans are page/parent-capped and cached separately
+    # (20s TTL); hitting a cap sets threads_truncated instead of silently
+    # presenting a partial list as complete. Direct-ID resolution for
+    # destinations outside this listing lives in /guild/channels/resolve.
+    thread_load_error = None
+    threads_truncated = False
+    if request.args.get("threads") == "1":
+        _headers = {"Authorization": f"Bot {bot_token}"}
+        _by_id = {str(c.get("id")): c for c in channels if isinstance(c, dict) and c.get("id")}
+        _all_parent_ids = [
+            str(c.get("id")) for c in sorted(
+                (c for c in channels if isinstance(c, dict) and c.get("type") in (0, 5, 15)),
+                key=lambda c: c.get("position", 9999))
+        ]
+        _parent_ids = _all_parent_ids[:THREAD_PARENT_CAP]
+
+        def load_threads():
+            seen = {}
+            truncated = len(_all_parent_ids) > len(_parent_ids)
+            active_ok = False
+            try:
+                resp = _req.get(
+                    f"https://discord.com/api/v10/guilds/{guild_id}/threads/active",
+                    headers=_headers, timeout=8)
+                if resp.status_code == 200:
+                    active_ok = True
+                    data = resp.json()
+                    threads = data.get("threads") if isinstance(data, dict) else None
+                    if isinstance(threads, list):
+                        for t in threads:
+                            if isinstance(t, dict) and t.get("id"):
+                                seen[str(t.get("id"))] = t
+            except Exception:
+                pass
+
+            rate_limited = False  # first 429 ends the whole scan (no hammering)
+
+            def collect_archived(pid, suffix, cursor_kind):
+                """Page one archived list to completion (capped); True if capped out."""
+                nonlocal rate_limited
+                if rate_limited:
+                    return True
+                before = None
+                for page_i in range(ARCHIVED_THREAD_PAGE_CAP):
+                    url = f"https://discord.com/api/v10/channels/{pid}/{suffix}?limit=100"
+                    if before is not None:
+                        url += f"&before={before}"
+                    try:
+                        resp = _req.get(url, headers=_headers, timeout=8)
+                    except Exception:
+                        return False
+                    if resp.status_code == 429:
+                        rate_limited = True
+                        return True
+                    if resp.status_code != 200:
+                        return False
+                    try:
+                        data = resp.json()
+                    except Exception:
+                        return False
+                    threads = data.get("threads") if isinstance(data, dict) else None
+                    if not isinstance(threads, list):
+                        return False
+                    new_ids = 0
+                    for t in threads:
+                        if isinstance(t, dict) and t.get("id"):
+                            tid = str(t.get("id"))
+                            if tid not in seen:
+                                seen[tid] = t
+                                new_ids += 1
+                    if not new_ids:
+                        return False  # empty page (has_more was page-full) or no progress
+                    if not isinstance(data, dict) or not data.get("has_more"):
+                        return False
+                    if cursor_kind == "timestamp":
+                        stamps = [
+                            (t.get("thread_metadata") or {}).get("archive_timestamp")
+                            for t in threads if isinstance(t, dict)
+                        ]
+                        stamps = [s for s in stamps if isinstance(s, str) and s]
+                        before = min(stamps) if stamps else None
+                    else:
+                        ids = []
+                        for t in threads:
+                            if isinstance(t, dict) and str(t.get("id") or "").isdigit():
+                                ids.append(int(t.get("id")))
+                        before = min(ids) if ids else None
+                    if before is None:
+                        return False
+                    if page_i == ARCHIVED_THREAD_PAGE_CAP - 1:
+                        return True  # more pages exist but the cap stops us here
+                return False
+
+            for pid in _parent_ids:
+                if collect_archived(pid, "threads/archived/public", "timestamp"):
+                    truncated = True
+                if collect_archived(pid, "users/@me/threads/archived/private", "id"):
+                    truncated = True
+
+            # Private ACTIVE threads: only offer ones the bot has joined.
+            # Fail closed: any non-200 (404 not a member, 403, ...) or network
+            # error excludes the thread — unverified is never treated as access.
+            checks = 0
+            for tid, t in list(seen.items()):
+                if t.get("type") != 12:
+                    continue
+                meta = t.get("thread_metadata") or {}
+                if meta.get("archived"):
+                    continue  # came from the bot's own joined list
+                if checks >= 100 or rate_limited:
+                    # Check budget spent (or Discord is rate limiting us): unverified is never access. Drop the
+                    # thread (it stays reachable via /guild/channels/resolve)
+                    # and say the list is partial.
+                    seen.pop(tid, None)
+                    truncated = True
+                    continue
+                checks += 1
+                try:
+                    mresp = _req.get(
+                        f"https://discord.com/api/v10/channels/{tid}/thread-members/@me",
+                        headers=_headers, timeout=8)
+                    if mresp.status_code == 429:
+                        rate_limited = True
+                    if mresp.status_code != 200:
+                        seen.pop(tid, None)
+                except Exception:
+                    seen.pop(tid, None)
+            payload = list(seen.values())
+            if not active_ok and not payload:
+                return (None, "Discord threads unavailable", False), False
+            return (payload, None, truncated), True
+
+        _thread_objs, thread_load_error, threads_truncated = get_or_load(
+            "threads", guild_id, bot_token, load_threads,
+            refresh=request.args.get("refresh") == "1")
+        if thread_load_error is None and _thread_objs:
+            for t in _thread_objs:
+                if not isinstance(t, dict) or not t.get("id"):
+                    continue
+                results.append(_thread_result_row(t, _by_id, categories, cat_positions))
+
     # Sort channels by Discord category position, then channel position, then name
     results.sort(key=lambda c: (
         c["category_position"],
@@ -151,7 +338,110 @@ def get_guild_channels():
         c["position"],
         c["text"].lower()
     ))
-    return jsonify({"results": results})
+    payload = {"results": results}
+    if thread_load_error:
+        payload["threads_error"] = thread_load_error
+    if threads_truncated:
+        payload["threads_truncated"] = True
+    return jsonify(payload)
+
+
+# ── Resolve one destination by ID (Embed Builder "paste/type an ID") ────────
+#
+# The thread/channel listing is capped; this endpoint resolves a single
+# snowflake server-side with the bot token so a destination outside the
+# loaded pages can still be picked. The client-supplied ID is never trusted
+# as an object: guild ownership, destination type, thread state, and (for
+# private threads) the bot's membership are all verified against Discord
+# before a picker row is returned. Only send-capable destinations resolve:
+# text/news channels and threads (the Embed Builder send picker enforces
+# the same set again at send time).
+SENDABLE_CHANNEL_TYPES = (0, 5, 10, 11, 12)
+_SENDABLE_TYPE_LABELS = {
+    1: "a DM", 2: "a voice channel", 3: "a group DM", 4: "a category",
+    13: "a stage channel", 15: "a forum channel", 16: "a media channel",
+}
+
+
+@api_bp.route("/guild/channels/resolve")
+@require_api_permission(LEVEL_MODERATOR)
+def resolve_guild_channel():
+    guild_id = get_session_guild_id()
+    bot_token = os.getenv("DISCORD_TOKEN", "").strip()
+    if not bot_token:
+        return jsonify({"success": False, "error": "BOT_TOKEN not set"}), 502
+    raw_id = str(request.args.get("id") or "").strip()
+    if not raw_id.isdigit() or not (17 <= len(raw_id) <= 20) or not (0 < int(raw_id) <= 2**63 - 1):
+        return jsonify({"success": False, "error": "Enter a valid Discord ID (17–20 digits)."}), 400
+    headers = {"Authorization": f"Bot {bot_token}"}
+    try:
+        resp = _req.get(
+            f"https://discord.com/api/v10/channels/{raw_id}",
+            headers=headers, timeout=8)
+    except Exception as exc:
+        return jsonify({"success": False, "error": f"Unable to verify that destination with Discord ({type(exc).__name__})."}), 502
+    if resp.status_code == 404:
+        return jsonify({"success": False, "error": "No channel or thread with that ID was found, or Nero cannot access it."}), 404
+    if resp.status_code == 403:
+        return jsonify({"success": False, "error": "Nero cannot access that destination."}), 403
+    if resp.status_code != 200:
+        return jsonify({"success": False, "error": f"Discord returned {resp.status_code} while verifying that destination."}), 502
+    try:
+        data = resp.json()
+    except Exception:
+        return jsonify({"success": False, "error": "Malformed destination data from Discord."}), 502
+    if not isinstance(data, dict):
+        return jsonify({"success": False, "error": "Malformed destination data from Discord."}), 502
+    if str(data.get("guild_id") or "") != str(guild_id):
+        return jsonify({"success": False, "error": "That ID belongs to a different server."}), 403
+    raw_type = data.get("type") if type(data.get("type")) is int else None
+    if raw_type not in SENDABLE_CHANNEL_TYPES:
+        label = _SENDABLE_TYPE_LABELS.get(raw_type, "an unsupported channel type")
+        return jsonify({"success": False, "error": f"That ID is {label} — the Embed Builder can only send to text/news channels and threads."}), 400
+    if raw_type == 12:
+        # Private thread: only usable when the bot itself has joined.
+        # Fail closed — anything but a confirmed membership is a rejection.
+        try:
+            mresp = _req.get(
+                f"https://discord.com/api/v10/channels/{raw_id}/thread-members/@me",
+                headers=headers, timeout=8)
+        except Exception as exc:
+            return jsonify({"success": False, "error": f"Unable to verify Nero's membership of that private thread ({type(exc).__name__})."}), 502
+        if mresp.status_code != 200:
+            return jsonify({"success": False, "error": "That is a private thread Nero has not joined, so it can't be used as a destination."}), 403
+
+    from dashboard.utils.discord_guild_cache import get_or_load
+    (channels, channel_error) = get_or_load(
+        "channels", guild_id, bot_token,
+        _guild_channels_loader(guild_id, bot_token))
+    by_id, categories, cat_positions = {}, {}, {}
+    if not channel_error and isinstance(channels, list):
+        by_id = {str(c.get("id")): c for c in channels if isinstance(c, dict) and c.get("id")}
+        for c in channels:
+            if isinstance(c, dict) and c.get("type") == 4:
+                categories[str(c.get("id"))] = c.get("name", "Category")
+                cat_positions[str(c.get("id"))] = c.get("position", 0)
+
+    if raw_type in (10, 11, 12):
+        row = _thread_result_row(data, by_id, categories, cat_positions)
+    else:
+        parent_id = str(data.get("parent_id")) if data.get("parent_id") else None
+        row = {
+            "id": str(data.get("id")),
+            "name": data.get("name", ""),
+            "text": data.get("name", ""),
+            "type_icon": "#" if raw_type == 0 else "megaphone",
+            "category": categories.get(parent_id, "") if parent_id else "",
+            "category_id": parent_id,
+            "category_position": cat_positions.get(parent_id, 9999) if parent_id else 9999,
+            "type": "text" if raw_type == 0 else "announcement",
+            "raw_type": raw_type,
+            "position": data.get("position", 0),
+            "is_thread": False,
+            "parent_id": parent_id,
+            "parent_name": "",
+        }
+    return jsonify({"success": True, "result": row})
 
 
 # ── Custom guild emojis (Embed Builder emoji picker) ────────────────────────

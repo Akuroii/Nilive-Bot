@@ -1,53 +1,33 @@
 {% extends "base.html" %}
+{% import 'macros/ui.html' as ui %}
 {% block title %}System Health{% endblock %}
 {% block content %}
 <span data-page-title="System Health"></span>
 
 {% if not row %}
 <div class="card">
-    <div class="empty-state">
-        <div class="empty-icon"><svg style="width:40px;height:40px;stroke:var(--text3);fill:none;stroke-width:1.5;" aria-hidden="true"><use href="#nero-i-pulse"></use></svg></div>
-        <div class="empty-text">
-            No health data yet — the bot hasn't reported in.<br>
-            Make sure <code>cogs.health</code> is loaded and the bot process is running.
-        </div>
-    </div>
+    {% call ui.empty_state('pulse') %}
+        No health data yet — the bot hasn't reported in.<br>
+        Make sure <code>cogs.health</code> is loaded and the bot process is running.
+    {% endcall %}
 </div>
 {% else %}
 
 <div class="stats-grid">
-    <div class="stat-card {% if is_online %}stat-success{% else %}stat-danger{% endif %}">
-        <div class="stat-label">Bot Status</div>
-        <div class="stat-value" style="font-size:18px;color:{% if is_online %}var(--success){% else %}var(--danger){% endif %}">
-            {% if is_online %}● Online{% else %}● Offline{% endif %}
-        </div>
-        <div class="stat-sub">
-            {% if seconds_since_hb is not none %}
-                last heartbeat {{ seconds_since_hb|int }}s ago
-            {% else %}
-                no heartbeat recorded
-            {% endif %}
-        </div>
-    </div>
-    <div class="stat-card stat-accent">
-        <div class="stat-label">Uptime</div>
-        <div class="stat-value" style="font-size:20px;">{{ uptime_str }}</div>
-        <div class="stat-sub">since last restart</div>
-    </div>
-    <div class="stat-card">
-        <div class="stat-label">Guilds</div>
-        <div class="stat-value">{{ row.guild_count or 0 }}</div>
-    </div>
-    <div class="stat-card {% if row.latency_ms and row.latency_ms > 300 %}stat-warning{% endif %}">
-        <div class="stat-label">Gateway Latency</div>
-        <div class="stat-value">{{ row.latency_ms or 0 }}ms</div>
-    </div>
+    {{ ui.stat_card('Bot Status', '● Online' if is_online else '● Offline',
+                     sub=('last heartbeat ' ~ (seconds_since_hb|int) ~ 's ago') if seconds_since_hb is not none else 'no heartbeat recorded',
+                     modifier='stat-success' if is_online else 'stat-danger',
+                     value_style='font-size:18px;color:' ~ ('var(--success-text)' if is_online else 'var(--danger-text)')) }}
+    {{ ui.stat_card('Uptime', uptime_str, sub='since last restart', modifier='stat-accent', value_style='font-size:20px;') }}
+    {{ ui.stat_card('Guilds', row.guild_count or 0) }}
+    {{ ui.stat_card('Gateway Latency', (row.latency_ms or 0) ~ 'ms',
+                     modifier='stat-warning' if row.latency_ms and row.latency_ms > 300 else '') }}
 </div>
 
 <div style="display:grid;grid-template-columns:1fr 1fr;gap:20px;">
 
     <div class="card">
-        <div class="card-title"><svg class="card-title-icon" aria-hidden="true"><use href="#nero-i-box"></use></svg> Loaded Cogs ({{ loaded_cogs|length }})</div>
+        {{ ui.card_title('box', 'Loaded Cogs (' ~ loaded_cogs|length ~ ')') }}
         <div style="display:flex;flex-wrap:wrap;gap:6px;">
             {% for c in loaded_cogs %}
             <span class="badge badge-success">{{ c.replace('cogs.', '') }}</span>
@@ -58,7 +38,7 @@
     </div>
 
     <div class="card">
-        <div class="card-title"><svg class="card-title-icon" aria-hidden="true"><use href="#nero-i-alert"></use></svg> Failed Cogs ({{ failed_cogs|length }})</div>
+        {{ ui.card_title('alert', 'Failed Cogs (' ~ failed_cogs|length ~ ')') }}
         {% if failed_cogs %}
         <div class="table-wrap">
             <table class="table">
@@ -79,15 +59,13 @@
     </div>
 
     <div class="card">
-        <div class="card-title"><svg class="card-title-icon" aria-hidden="true"><use href="#nero-i-database"></use></svg> Database</div>
+        {{ ui.card_title('database', 'Database') }}
         <div class="table-wrap">
             <table class="table">
                 <tbody>
                     <tr><td>Path</td><td class="text-muted"><code>{{ db_path }}</code></td></tr>
                     <tr><td>Exists</td><td>
-                        <span class="badge {% if db_exists %}badge-success{% else %}badge-danger{% endif %}">
-                            {% if db_exists %}Yes{% else %}No{% endif %}
-                        </span>
+                        {{ ui.badge('Yes' if db_exists else 'No', 'badge-success' if db_exists else 'badge-danger') }}
                     </td></tr>
                     <tr><td>Size</td><td>
                         {% if db_size_bytes %}
@@ -102,7 +80,7 @@
     </div>
 
     <div class="card">
-        <div class="card-title"><svg class="card-title-icon" aria-hidden="true"><use href="#nero-i-alert"></use></svg> Last Error</div>
+        {{ ui.card_title('alert', 'Last Error') }}
         {% if row.last_error %}
         <div class="text-muted text-sm" style="margin-bottom:8px;">{{ row.last_error_at[:19] if row.last_error_at else '' }}</div>
         <pre style="background:var(--bg3);border:1px solid var(--border);border-radius:8px;

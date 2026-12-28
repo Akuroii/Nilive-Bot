@@ -137,7 +137,7 @@
     text-align: right;
     font-variant-numeric: tabular-nums;
 }
-.mb2-count-over { color: var(--danger); opacity: 1; font-weight: 600; }
+.mb2-count-over { color: var(--danger-text, var(--danger)); opacity: 1; font-weight: 600; }
 .mb2-count-total {
     margin: 10px 0 0;
     padding-top: 6px;
@@ -209,9 +209,9 @@
     overflow-wrap: anywhere;
 }
 
-.mb2-tone-ok .mb2-status-pill      { color: var(--success); }
-.mb2-tone-warn .mb2-status-pill    { color: var(--warning); }
-.mb2-tone-danger .mb2-status-pill  { color: var(--danger); }
+.mb2-tone-ok .mb2-status-pill      { color: var(--success-text, var(--success)); }
+.mb2-tone-warn .mb2-status-pill    { color: var(--warning-text, var(--warning)); }
+.mb2-tone-danger .mb2-status-pill  { color: var(--danger-text, var(--danger)); }
 .mb2-tone-muted .mb2-status-pill   { color: var(--text3); }
 
 /* ── Action bar buttons (actionbar.js owns everything inside the container) ──
@@ -283,7 +283,7 @@
     border-radius: 8px;
     background: var(--bg3);
     color: var(--text2);
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
     font-size: 12px;
     margin: 0;
     resize: vertical;
@@ -308,7 +308,7 @@
 .mb2-dialog-btn:hover { border-color: var(--accent); }
 .mb2-dialog-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 /* The destructive choice is labelled in words; the tone only reinforces it. */
-.mb2-dialog-btn-danger { border-color: var(--danger); color: var(--danger); }
+.mb2-dialog-btn-danger { border-color: var(--danger); color: var(--danger-text, var(--danger)); }
 .mb2-dialog-btn-danger:hover { border-color: var(--danger); }
 
 /* ── Structure rail (rail.js owns everything inside #mb2-rail-body) ──
@@ -391,8 +391,8 @@
     white-space: nowrap;
 }
 .mb2-rail-badge[hidden] { display: none; }
-.mb2-rail-badge.mb2-tone-warn { border-color: var(--warning); color: var(--warning); }
-.mb2-rail-badge.mb2-tone-danger { border-color: var(--danger); color: var(--danger); }
+.mb2-rail-badge.mb2-tone-warn { border-color: var(--warning); color: var(--warning-text, var(--warning)); }
+.mb2-rail-badge.mb2-tone-danger { border-color: var(--danger); color: var(--danger-text, var(--danger)); }
 .mb2-rail-row:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
 /* ── Inspector (inspector.js owns everything inside #mb2-inspector-body) ──

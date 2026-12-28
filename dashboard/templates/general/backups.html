@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% import 'macros/ui.html' as ui %}
 {% block title %}Backups{% endblock %}
 {% block content %}
 <span data-page-title="Backups"></span>
@@ -15,36 +16,22 @@
 </div>
 
 <div class="stats-grid">
-    <div class="stat-card stat-accent">
-        <div class="stat-label">Backups Stored</div>
-        <div class="stat-value">{{ backups|length }}</div>
-        <div class="stat-sub">of {{ keep_backups }} retained</div>
-    </div>
-    <div class="stat-card">
-        <div class="stat-label">Total Size</div>
-        <div class="stat-value">{{ total_display }}</div>
-    </div>
-    <div class="stat-card {% if not backups %}{% elif backups[0].exists_on_disk %}stat-success{% else %}stat-danger{% endif %}">
-        <div class="stat-label">Most Recent</div>
-        <div class="stat-value" style="font-size:16px;">
-            {{ backups[0].created_relative if backups else 'None yet' }}
-        </div>
-        {% if backups and not backups[0].exists_on_disk %}
-        <div class="stat-sub" style="color:var(--danger);">file missing on disk</div>
-        {% endif %}
-    </div>
+    {{ ui.stat_card('Backups Stored', backups|length, sub='of ' ~ keep_backups ~ ' retained', modifier='stat-accent') }}
+    {{ ui.stat_card('Total Size', total_display) }}
+    {{ ui.stat_card('Most Recent', backups[0].created_relative if backups else 'None yet',
+                     sub='file missing on disk' if backups and not backups[0].exists_on_disk else None,
+                     sub_style='color:var(--danger);',
+                     modifier='' if not backups else ('stat-success' if backups[0].exists_on_disk else 'stat-danger'),
+                     value_style='font-size:16px;') }}
 </div>
 
 <div class="card">
-    <div class="card-title"><svg class="card-title-icon" aria-hidden="true"><use href="#nero-i-database"></use></svg> Backup History</div>
+    {{ ui.card_title('database', 'Backup History') }}
     {% if not backups %}
-    <div class="empty-state">
-        <div class="empty-icon"><svg style="width:40px;height:40px;stroke:var(--text3);fill:none;stroke-width:1.5;" aria-hidden="true"><use href="#nero-i-database"></use></svg></div>
-        <div class="empty-text">
-            No backups yet — the daily automated backup hasn't run, or
-            <code>cogs.backup</code> isn't loaded. Trigger one manually above.
-        </div>
-    </div>
+    {% call ui.empty_state('database') %}
+        No backups yet — the daily automated backup hasn't run, or
+        <code>cogs.backup</code> isn't loaded. Trigger one manually above.
+    {% endcall %}
     {% else %}
     <div class="table-wrap">
         <table class="table">
@@ -67,9 +54,9 @@
                     </td>
                     <td>
                         {% if b.exists_on_disk %}
-                        <span class="badge badge-success">Yes</span>
+                        {{ ui.badge('Yes', 'badge-success') }}
                         {% else %}
-                        <span class="badge badge-warning">Missing</span>
+                        {{ ui.badge('Missing', 'badge-warning') }}
                         {% endif %}
                     </td>
                 </tr>

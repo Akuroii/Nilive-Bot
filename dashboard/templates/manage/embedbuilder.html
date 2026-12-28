@@ -214,8 +214,9 @@
             <div class="card-title"><svg class="card-title-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#nero-i-save"></use></svg> Save & Send Studio</div>
             <div class="form-row">
                 <div class="form-group">
-                    <label class="form-label">Send to channel</label>
-                    <select class="nero-channel-picker form-input" id="eb-send-channel"></select>
+                    <label class="form-label">Send to channel or thread</label>
+                    <select class="nero-channel-picker form-input" id="eb-send-channel" data-channels-threads="1" data-allowed-channel-types="0,5,10,11,12" data-channel-resolve="1"></select>
+                    <div class="text-muted text-sm" style="margin-top:6px;">Only text/news channels and threads can be sent to. If a destination isn't listed, type or paste its ID into the search and choose “Use this ID”. Archived threads reopen when sent to; Nero then tries to extend their auto-archive window to 7 days.</div>
                 </div>
                 <div class="form-group">
                     <label class="form-label">Save as template</label>
@@ -347,7 +348,7 @@
         <div class="modal-body" style="margin-bottom:16px;">Mention a channel, role, or user in your message.</div>
 
         <div class="eb-mention-row">
-            <select class="nero-channel-picker form-input" id="eb-mention-channel"></select>
+            <select class="nero-channel-picker form-input" id="eb-mention-channel" data-channels-threads="1"></select>
             <button type="button" class="btn btn-primary" id="eb-mention-channel-btn">Mention Channel</button>
         </div>
         <div class="eb-mention-row">
@@ -2574,7 +2575,7 @@ function setStatus(msg, ok) {
     } else {
         el.textContent = msg;
     }
-    el.style.color = ok ? 'var(--success)' : 'var(--danger)';
+    el.style.color = ok ? 'var(--success-text)' : 'var(--danger-text)';
     setTimeout(() => { el.textContent = ''; }, 4000);
 }
 
@@ -2637,7 +2638,7 @@ document.getElementById('eb-send-btn').addEventListener('click', async () => {
         }
     }
 
-    showConfirm(`Send this message to the selected channel now? This cannot be undone.`, async () => {
+    showConfirm(`Send this message to the selected destination (channel or thread) now? This cannot be undone.`, async () => {
         const btn = document.getElementById('eb-send-btn');
         setLoading(btn, true, 'Sending…');
         try {
@@ -2671,7 +2672,11 @@ document.getElementById('eb-send-btn').addEventListener('click', async () => {
             const data = await res.json();
             if (data.success) {
                 pendingSend = null;
-                setStatus('Sent!', true);
+                setStatus(data.thread_unarchived
+                    ? (data.auto_archive_extended
+                        ? 'Sent! (archived thread reopened — it will archive again after 7 days without messages)'
+                        : 'Sent! (archived thread reopened — it may archive again sooner than before)')
+                    : 'Sent!', true);
                 showToast('Message sent to Discord!');
                 // Attachments are one-shot — the Files just got uploaded and
                 // consumed. Clearing them (and revoking their cached preview

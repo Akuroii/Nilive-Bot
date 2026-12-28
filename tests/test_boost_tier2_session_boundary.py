@@ -221,9 +221,16 @@ async def main() -> int:
     after3 = _Member(m3.id, premium_since=old_session, roles=[role1b], guild=g3)  # role2 vanished
     g3.members[m3.id] = after3
     await cog.on_member_update(before3, after3)
-    check("scenario 3: a manually-removed tier-2 role is NOT auto-restored "
-          "within the same session (pre-existing, unchanged protection)",
-          BOOST2_ROLE not in after3.added, f"added={after3.added}")
+    # POLICY CHANGE (was: "not auto-restored ... pre-existing protection").
+    # The old rule treated any removal seen in a live event as a permanent
+    # opt-out, which is the production Infinity Aura bug: an admin removes a
+    # documented reward from a member who still has 2+ boosts and the member
+    # never gets it back. Removal is now an observation, not a verdict: the
+    # ledger documents the delivery and the session still qualifies, so the
+    # reward is restored (and the admin is warned about the removal).
+    check("scenario 3 (policy change): a manually-removed tier-2 role IS "
+          "restored within the same session when the delivery is documented",
+          BOOST2_ROLE in after3.added, f"added={after3.added}")
 
     # =========================================================================
     # Scenario 2 / 4 core: the actual bug. A member holding tier-2 fully

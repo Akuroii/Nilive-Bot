@@ -70,7 +70,7 @@ class TamperWarningTests(unittest.IsolatedAsyncioTestCase):
         """, (GUILD, str(channel_id)))
 
     async def test_no_send_without_configured_channel(self):
-        await self.cog._notify_admin_tamper(self.guild, self.member, self.role)
+        await self.cog._notify_admin_tamper(self.guild, self.member, self.role, restored=True, live=True)
         self.channel.send.assert_not_awaited()
 
     async def test_sends_with_verified_actor(self):
@@ -78,7 +78,7 @@ class TamperWarningTests(unittest.IsolatedAsyncioTestCase):
         actor = NS(id=2, bot=False, mention="<@mod>")
         self.guild.audit_logs = lambda **kw: _AsyncAuditIter(
             [audit_entry(USER, self.role, user=actor)])
-        await self.cog._notify_admin_tamper(self.guild, self.member, self.role)
+        await self.cog._notify_admin_tamper(self.guild, self.member, self.role, restored=True, live=True)
         self.channel.send.assert_awaited_once()
         embed = self.channel.send.await_args.kwargs['embed']
         self.assertTrue(any('mod' in str(f.value) for f in embed.fields))
@@ -86,7 +86,7 @@ class TamperWarningTests(unittest.IsolatedAsyncioTestCase):
     async def test_unknown_actor_when_no_matching_entry(self):
         self.set_warn_channel()
         self.guild.audit_logs = lambda **kw: _AsyncAuditIter([])  # nothing correlates
-        await self.cog._notify_admin_tamper(self.guild, self.member, self.role)
+        await self.cog._notify_admin_tamper(self.guild, self.member, self.role, restored=True, live=True)
         self.channel.send.assert_awaited_once()
         embed = self.channel.send.await_args.kwargs['embed']
         self.assertTrue(any('could not verify' in str(f.value) for f in embed.fields))
@@ -95,7 +95,7 @@ class TamperWarningTests(unittest.IsolatedAsyncioTestCase):
         self.set_warn_channel()
         self.guild.audit_logs = lambda **kw: _AsyncAuditIter([], exc=discord.Forbidden(
             NS(status=403, reason="Forbidden"), "missing permission"))
-        await self.cog._notify_admin_tamper(self.guild, self.member, self.role)
+        await self.cog._notify_admin_tamper(self.guild, self.member, self.role, restored=True, live=True)
         self.channel.send.assert_awaited_once()
         embed = self.channel.send.await_args.kwargs['embed']
         self.assertTrue(any('unavailable' in str(f.value) for f in embed.fields))
@@ -105,7 +105,7 @@ class TamperWarningTests(unittest.IsolatedAsyncioTestCase):
         bot_actor = NS(id=1, bot=True, mention="<@nero>")  # same id as guild.me
         self.guild.audit_logs = lambda **kw: _AsyncAuditIter(
             [audit_entry(USER, self.role, user=bot_actor)])
-        await self.cog._notify_admin_tamper(self.guild, self.member, self.role)
+        await self.cog._notify_admin_tamper(self.guild, self.member, self.role, restored=True, live=True)
         self.channel.send.assert_not_awaited()
 
     async def test_does_not_attribute_to_an_unrelated_recent_entry(self):
@@ -116,21 +116,21 @@ class TamperWarningTests(unittest.IsolatedAsyncioTestCase):
         other_role = NS(id=99999)
         self.guild.audit_logs = lambda **kw: _AsyncAuditIter(
             [audit_entry(USER, other_role, user=other_actor)])
-        await self.cog._notify_admin_tamper(self.guild, self.member, self.role)
+        await self.cog._notify_admin_tamper(self.guild, self.member, self.role, restored=True, live=True)
         embed = self.channel.send.await_args.kwargs['embed']
         self.assertTrue(any('could not verify' in str(f.value) for f in embed.fields))
 
     async def test_dedupes_repeated_events_within_window(self):
         self.set_warn_channel()
-        await self.cog._notify_admin_tamper(self.guild, self.member, self.role)
-        await self.cog._notify_admin_tamper(self.guild, self.member, self.role)
-        await self.cog._notify_admin_tamper(self.guild, self.member, self.role)
+        await self.cog._notify_admin_tamper(self.guild, self.member, self.role, restored=True, live=True)
+        await self.cog._notify_admin_tamper(self.guild, self.member, self.role, restored=True, live=True)
+        await self.cog._notify_admin_tamper(self.guild, self.member, self.role, restored=True, live=True)
         self.channel.send.assert_awaited_once()
 
     async def test_unusable_channel_is_reported_once_not_spammed(self):
         self.set_warn_channel(channel_id=777)
         self.guild.get_channel = lambda cid: None  # deleted/inaccessible channel
-        await self.cog._notify_admin_tamper(self.guild, self.member, self.role)
+        await self.cog._notify_admin_tamper(self.guild, self.member, self.role, restored=True, live=True)
         self.channel.send.assert_not_awaited()  # no crash, no send attempt
 
     async def test_end_to_end_restoration_fires_exactly_one_warning(self):
@@ -177,7 +177,10 @@ class TamperWarningTests(unittest.IsolatedAsyncioTestCase):
         m.roles = [b1_role]  # admin removed Aura only
         await self.cog.on_member_update(before, m)
         self.cog._notify_admin_tamper.assert_awaited_once()
-        self.assertEqual(self.cog._notify_admin_tamper.await_args.args[2].id, B2)
+        call = self.cog._notify_admin_tamper.await_args
+        self.assertEqual((call.args[2] if call.args else call.kwargs['role']).id, B2)
+        self.assertTrue(call.kwargs['restored'])
+        self.assertTrue(call.kwargs['live'])
 
 
 if __name__ == "__main__":

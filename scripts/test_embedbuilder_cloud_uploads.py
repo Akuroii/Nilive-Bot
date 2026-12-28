@@ -413,7 +413,9 @@ class CloudUploads(unittest.TestCase):
         self.timeout = True
         self.assertTrue(self.send([('uncertain.png', 1)]).json['uncertain'])
         self.timeout = False
-        with patch('dashboard.api.embedbuilder._verify_channel_in_guild', side_effect=RuntimeError('simulated error')):
+        # Send-time destination verification seam: _resolve_destination
+        # (replaced _verify_channel_in_guild when thread destinations landed).
+        with patch('dashboard.api.embedbuilder._resolve_destination', side_effect=RuntimeError('simulated error')):
             with self.assertRaises(RuntimeError):
                 self.send([('exception.png', 1)])
         self.assertTrue(self.send([('after.png', 1)]).json['success'])

@@ -1,0 +1,69 @@
+{
+ "activation_with_reason": {
+  "author": {
+   "name": "layla"
+  },
+  "flags": 0,
+  "color": 8150207,
+  "type": "rich",
+  "description": "<a:AFK:1552170028961374259> لن يتمكن أحد من منشنك الآن <a:AFK:1552170028961374259>\n\n**السبب:** نايم شوي"
+ },
+ "activation_no_reason": {
+  "author": {
+   "name": "layla"
+  },
+  "flags": 0,
+  "color": 8150207,
+  "type": "rich",
+  "description": "<a:AFK:1552170028961374259> لن يتمكن أحد من منشنك الآن <a:AFK:1552170028961374259>"
+ },
+ "mention_alert": {
+  "author": {
+   "name": "layla"
+  },
+  "flags": 0,
+  "color": 8150207,
+  "type": "rich",
+  "description": "<a:AFK:1552170028961374259> <@424242> في وضع AFK حالياً <a:AFK:1552170028961374259>\n\n**السبب:** مشغول"
+ },
+ "return_card": {
+  "author": {
+   "name": "layla"
+  },
+  "flags": 0,
+  "color": 8150207,
+  "type": "rich",
+  "description": "هلا، تم إلغاء الـ AFK <:Ruby_BACK:1552200382699016253><:Aqua_Welcome:1552200384355762226>\n\n**عدد المنشن أثناء غيابه: 3**"
+ },
+ "mentions_panel_page1": {
+  "footer": {
+   "text": "صفحة 1 من 2"
+  },
+  "author": {
+   "name": "layla"
+  },
+  "flags": 0,
+  "color": 8150207,
+  "type": "rich",
+  "description": "**omar:** شوف الرسالة هذي مهمة\n**sara:** —\n**khaled:** xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx…"
+ },
+ "mentions_panel_page2": {
+  "footer": {
+   "text": "صفحة 2 من 2"
+  },
+  "author": {
+   "name": "layla"
+  },
+  "flags": 0,
+  "color": 8150207,
+  "type": "rich",
+  "description": "**omar:** شوف الرسالة هذي مهمة\n**sara:** —"
+ },
+ "constants": {
+  "AFK_COLOR": 8150207,
+  "AFK_ON_TEXT": "<a:AFK:1552170028961374259> لن يتمكن أحد من منشنك الآن <a:AFK:1552170028961374259>",
+  "AFK_END_TEXT": "هلا، تم إلغاء الـ AFK <:Ruby_BACK:1552200382699016253><:Aqua_Welcome:1552200384355762226>",
+  "AFK_ZERO_MENTIONS_TEXT": "لا يوجد منشن محفوظ في جلسة الـ AFK هذه حتى الآن.",
+  "AFK_NOT_OWNER_TEXT": "هش هش ناس فضولية <:catto_evil:1438541407743901738>"
+ }
+}

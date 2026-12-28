@@ -1,0 +1,49 @@
+{#
+    Shared dashboard UI patterns (see dashboard/DESIGN.md).
+
+    These macros emit exactly the markup the pages used to hand-copy,
+    so the existing main.css classes apply unchanged. Only adopt a
+    macro where the rendered pattern is identical; pages whose markup
+    is consumed by page JS keep their hand-written version.
+
+    stat_card(label, value, sub=None, modifier='', value_style=None, sub_style=None)
+        The recurring .stat-card block. modifier is a stat-* class
+        (e.g. 'stat-accent'); value/sub are plain text (escaped).
+
+    empty_state(icon)  — call block
+        The centred .empty-state shown when a list has no rows yet.
+        icon is a sprite suffix ('pulse', 'database', … rendered as
+        #nero-i-<icon>). The body is caller HTML, so inline markup
+        such as <code> keeps working:
+            {% call ui.empty_state('database') %}
+                No backups yet — … <code>cogs.backup</code> …
+            {% endcall %}
+
+    badge(text, kind='')
+        The .badge pill. kind is a badge-* class.
+
+    card_title(icon, text)
+        The icon + heading row at the top of a .card.
+#}
+{% macro stat_card(label, value, sub=None, modifier='', value_style=None, sub_style=None) %}
+<div class="stat-card{% if modifier %} {{ modifier }}{% endif %}">
+    <div class="stat-label">{{ label }}</div>
+    <div class="stat-value"{% if value_style %} style="{{ value_style }}"{% endif %}>{{ value }}</div>
+    {% if sub %}<div class="stat-sub"{% if sub_style %} style="{{ sub_style }}"{% endif %}>{{ sub }}</div>{% endif %}
+</div>
+{% endmacro %}
+
+{% macro empty_state(icon) %}
+<div class="empty-state">
+    <div class="empty-icon"><svg style="width:40px;height:40px;stroke:var(--text3);fill:none;stroke-width:1.5;" aria-hidden="true"><use href="#nero-i-{{ icon }}"></use></svg></div>
+    <div class="empty-text">{{ caller() }}</div>
+</div>
+{% endmacro %}
+
+{% macro badge(text, kind='') %}
+<span class="badge{% if kind %} {{ kind }}{% endif %}">{{ text }}</span>
+{% endmacro %}
+
+{% macro card_title(icon, text) %}
+<div class="card-title"><svg class="card-title-icon" aria-hidden="true"><use href="#nero-i-{{ icon }}"></use></svg> {{ text }}</div>
+{% endmacro %}

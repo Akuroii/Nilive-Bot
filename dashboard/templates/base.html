@@ -5,7 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Nero Dashboard</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=Geist+Mono:wght@400;500;600&family=Instrument+Serif:ital@0;1&display=swap" rel="stylesheet">
 <!-- SECURITY FIX (dark-fixes pass #2, CDN SRI): pins this CSS to the
      exact bytes of select2@4.1.0-rc.0 (hash computed from the real
      published npm package, not guessed). Loaded BEFORE main.css so our
@@ -13,129 +14,20 @@
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/select2@4.1.0-rc.0/dist/css/select2.min.css"
       integrity="sha384-OXVF05DQEe311p6ohU11NwlnX08FzMCsyoXzGOaL+83dKAb3qS17yZJxESl8YrJQ"
       crossorigin="anonymous">
-<link rel="stylesheet" href="{{ url_for('static', filename='css/main.css', v='20261112') }}">
+<!-- Design tokens (colours/type roles) — must load before main.css so
+     every component resolves the same role values. See DESIGN.md. -->
+<link rel="stylesheet" href="{{ url_for('static', filename='css/tokens.css', v='20261226') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/main.css', v='20261226') }}">
 <!-- Shared embed composer styles (per-embed editor card + Discord
      preview chrome + engine component rows) — used by both
      manage/embedbuilder.html and systems/minigame_builder.html. -->
 <link rel="stylesheet" href="{{ url_for('static', filename='css/embed-composer.css') }}">
 <!-- Command Manager styles — strictly scoped to #command-manager-page and .cmd-restrict-modal -->
 <link rel="stylesheet" href="{{ url_for('static', filename='css/command-manager.css', v='20261205-1') }}">
-<style>
-.select2-container--default .select2-selection--single,
-.select2-container--default .select2-selection--multiple {
-    background: var(--bg3);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    color: var(--text);
-    min-height: 38px;
-    display: flex;
-    align-items: center;
-}
-.select2-container--default .select2-selection--single .select2-selection__rendered { color: var(--text); padding: 0 12px; }
-.select2-container--default .select2-results__option { background: var(--bg3); color: var(--text2); padding: 8px 12px; }
-.select2-container--default .select2-results__option--highlighted { background: var(--accent); color: #fff; }
-.select2-dropdown { background: var(--bg2); border: 1px solid var(--border); border-radius: 8px; }
-.select2-search--dropdown .select2-search__field { background: var(--bg3); border: 1px solid var(--border); color: var(--text); border-radius: 6px; padding: 6px 10px; }
-.htmx-indicator { display: none; }
-.htmx-request .htmx-indicator { display: inline-block; }
-.htmx-request.htmx-indicator { display: inline-block; }
-#global-spinner {
-    width: 16px; height: 16px;
-    border: 2px solid var(--border);
-    border-top-color: var(--accent);
-    border-radius: 50%;
-    animation: spin .6s linear infinite;
-}
-@keyframes spin { to { transform: rotate(360deg); } }
-</style>
+<!-- Select2 theme overrides + spinner live in main.css (single copy). -->
 {{ check_icon_css }}
 {{ currency_icon_css }}
-<style>
-.sidebar {
-    width: var(--sidebar-w);
-    background: var(--bg2);
-    border-right: 1px solid var(--border);
-    display: flex;
-    flex-direction: column;
-    position: fixed;
-    height: 100vh;
-    z-index: 100;
-    overflow: hidden;
-}
-.nero-logo-mark {
-    width: 40px;
-    height: 40px;
-    flex: 0 0 40px;
-    display: grid;
-    place-items: center;
-    border: 1px solid rgba(210, 190, 255, .26);
-    border-radius: 12px;
-    color: #e8ddff;
-    background: linear-gradient(145deg, #9a68f5, #6332b9);
-    box-shadow: 0 6px 18px rgba(112, 65, 206, .32), inset 0 1px 0 rgba(255,255,255,.22);
-}
-.nav-section-title {
-    padding: 12px 10px 6px;
-    color: var(--text3);
-    font-size: 10px;
-    font-weight: 700;
-    letter-spacing: .12em;
-    text-transform: uppercase;
-}
-.nav-link {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    min-height: 44px;
-    padding: 9px 10px;
-    border: 1px solid transparent;
-    border-radius: 9px;
-    text-decoration: none;
-    color: var(--text2);
-    font-size: 13px;
-    font-weight: 500;
-    margin-bottom: 2px;
-    transition: background .16s, color .16s, border-color .16s, transform .16s;
-}
-.nav-link:hover { background: var(--bg4); color: var(--text); border-color: var(--border-soft, var(--border)); }
-.nav-link.active {
-    background: linear-gradient(100deg, rgba(139,92,246,.28), rgba(124,58,237,.12));
-    border-color: rgba(158,126,255,.24);
-    color: #fff;
-    box-shadow: inset 2px 0 0 var(--accent), 0 6px 18px rgba(74, 41, 145, .12);
-}
-:root[data-theme="dark"] .sidebar {
-    background: linear-gradient(180deg, rgba(13, 19, 34, .99), rgba(8, 13, 25, .99));
-    border-right-color: var(--border-soft);
-    box-shadow: 8px 0 30px rgba(0, 0, 0, .18);
-}
-:root[data-theme="light"] .nav-link.active {
-    color: #392861;
-    background: linear-gradient(100deg, rgba(139,92,246,.16), rgba(124,58,237,.07));
-    border-color: rgba(124,92,237,.2);
-    box-shadow: inset 2px 0 0 var(--accent), 0 5px 14px rgba(89,57,143,.07);
-}
-:root[data-theme="light"] .nav-link.active .nav-icon { color: #6949a9; }
-.nav-link-legacy { opacity: .62; }
-.nero-icon-sprite { position: absolute; width: 0; height: 0; overflow: hidden; pointer-events: none; }
-.nav-icon { display: grid; width: 18px; height: 18px; flex: 0 0 18px; place-items: center; color: var(--text3); transition: color .16s ease; }
-.nav-icon svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.65; stroke-linecap: round; stroke-linejoin: round; }
-.nav-link:hover .nav-icon, .nav-link.active .nav-icon { color: currentColor; }
-.server-icon { display: block; width: 16px; height: 16px; flex: 0 0 16px; fill: none; stroke: var(--accent); stroke-width: 1.65; stroke-linecap: round; stroke-linejoin: round; }
-.staging-banner {
-    background: var(--warning);
-    color: #000;
-    font-size: 12px;
-    font-weight: 700;
-    text-align: center;
-    padding: 6px 12px;
-    letter-spacing: .02em;
-}
-@media (max-width: 768px) {
-    /* This later shell rule must yield a usable drawer width on phones. */
-    .sidebar { width: 260px; }
-}
-</style>
+<!-- Sidebar/nav shell styles live at the end of main.css. -->
 <!-- The shared embed helper is intentionally parsed before any page-level
      inline script. Both legacy builders use it, including on HTMX swaps. -->
 <script src="{{ url_for('static', filename='js/embed-composer.js') }}"></script>

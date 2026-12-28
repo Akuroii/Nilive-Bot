@@ -1,11 +1,41 @@
 window.NeroSelect = (function () {
+
+    // IDs are snowflakes (17-20 digits). Opt-in destination pickers
+    // (data-channel-resolve="1", currently only the Embed Builder send
+    // picker) also resolve a typed/pasted ID server-side via
+    // /api/guild/channels/resolve so destinations outside the capped
+    // loaded listing can still be selected. Resolved rows are cached
+    // per guild+ID for the session; every resolution is otherwise an
+    // explicit click/Enter, never a per-keystroke request.
+    const _resolvedById = {};
+    function isSnowflakeLike(value) {
+        return /^\d{17,20}$/.test(String(value == null ? '' : value).trim());
+    }
+
+    // Scoped select2 matcher for opt-in destination pickers: matches the
+    // destination name, its parent name, or its full ID. Returns the data
+    // object to keep the row (select2 contract) or null to exclude it.
+    function destinationMatcher(params, data) {
+        if (!params || !params.term || !String(params.term).trim()) return data;
+        const term = String(params.term).toLowerCase();
+        const parts = [];
+        if (data && data.text != null) parts.push(String(data.text));
+        if (data && data.id != null) parts.push(String(data.id));
+        const optEl = data && data.element;
+        if (optEl) {
+            if (optEl.value) parts.push(String(optEl.value));
+            if (optEl.dataset && optEl.dataset.parentName) parts.push(optEl.dataset.parentName);
+        }
+        return parts.join(' ').toLowerCase().indexOf(term) !== -1 ? data : null;
+    }
+
     const _optionsCache = {};
     const _inflight = {};
     const _OPTIONS_CACHE_TTL_MS = 20000;
 
-    async function fetchOptions(kind, forceRefresh = false) {
+    async function fetchOptions(kind, forceRefresh = false, threads = false) {
         const guild = String(window.__GUILD_ID__ || '');
-        const key = guild + ':' + kind;
+        const key = guild + ':' + kind + (threads ? ':threads' : '');
         const now = Date.now();
         const cached = _optionsCache[key];
         if (!forceRefresh && cached && cached.expiresAt > now) {
@@ -19,7 +49,10 @@ window.NeroSelect = (function () {
             await _inflight[key];
         }
         const baseUrl = kind === 'role' ? '/api/guild/roles' : '/api/guild/channels';
-        const url = forceRefresh ? `${baseUrl}?refresh=1` : baseUrl;
+        const _params = [];
+        if (forceRefresh) _params.push('refresh=1');
+        if (threads && kind === 'channel') _params.push('threads=1');
+        const url = _params.length ? `${baseUrl}?${_params.join('&')}` : baseUrl;
         _inflight[key] = (async () => {
             try {
                 const sharedRoles = kind === 'role' && window.NeroCommandGroups?.isActive();
@@ -137,7 +170,9 @@ window.NeroSelect = (function () {
     }
 
     function formatChannel(opt) {
-        const text = optText(opt);
+        // Option text already carries the "(archived) · locked" suffix for
+        // the native fallback; the badge below replaces it in select2 rows.
+        const text = optText(opt).replace(/ \(archived\)( · locked)?$/, '').replace(/ \(locked\)$/, '');
         if (!opt || opt.id == null || opt.id === '') return el('span', 'ns-ch-name', text);
         const iconKey = readField(opt, 'typeIcon', 'type_icon', 'type-icon') || '#';
         const root = el('span', 'ns-ch-option');
@@ -169,6 +204,15 @@ window.NeroSelect = (function () {
 
         root.appendChild(iconSpan);
         root.appendChild(el('span', 'ns-ch-name', text));
+        const threadState = readField(opt, 'threadState', 'thread_state', 'thread-state');
+        const locked = readField(opt, 'locked', 'locked', 'locked') === '1'
+            || readField(opt, 'locked', 'locked', 'locked') === true;
+        if (threadState || locked) {
+            const bits = [];
+            if (threadState) bits.push(threadState);
+            if (locked) bits.push('locked');
+            root.appendChild(el('span', 'ns-ch-badge', bits.join(' · ')));
+        }
         return $(root);
     }
 
@@ -194,9 +238,24 @@ window.NeroSelect = (function () {
         const disabledAttr = shouldDisable ? 'disabled="disabled"' : '';
         const unassignableAttr = isUnassignable ? 'data-unassignable="1"' : 'data-unassignable="0"';
         const reasonAttr = reason ? `data-reason="${esc(reason)}"` : '';
+        // Thread destinations carry their lifecycle state so the plain
+        // <select> fallback (and any non-select2 rendering) also shows it,
+        // not just the templated select2 rows.
+        const threadState = r.thread_state != null ? String(r.thread_state) : '';
+        const threadLocked = r.locked === true || r.locked === '1' || r.locked === 1;
+        const threadStateAttr = threadState ? `data-thread-state="${esc(threadState)}"` : '';
+        const lockedAttr = threadLocked ? 'data-locked="1"' : '';
+        // Parent-name / raw-type stamps let the scoped destination matcher
+        // (opt-in pickers only) search by parent context and full ID too.
+        const parentName = r.parent_name != null ? String(r.parent_name) : '';
+        const parentNameAttr = parentName ? `data-parent-name="${esc(parentName)}"` : '';
+        const rawTypeAttr = r.raw_type != null ? `data-raw-type="${esc(r.raw_type)}"` : '';
+        let displayName = name;
+        if (threadState === 'archived') displayName += ' (archived)';
+        if (threadLocked) displayName += (threadState === 'archived' ? ' · locked' : ' (locked)');
 
         return `<option value="${esc(id)}" ${selected ? 'selected' : ''} ${disabledAttr} ` +
-            `data-color="${esc(color)}" data-type-icon="${esc(icon)}" ${unassignableAttr} ${reasonAttr}>${esc(name)}</option>`;
+            `data-color="${esc(color)}" data-type-icon="${esc(icon)}" ${unassignableAttr} ${reasonAttr} ${threadStateAttr} ${lockedAttr} ${parentNameAttr} ${rawTypeAttr}>${esc(displayName)}</option>`;
     }
 
     // Populate <option> and <optgroup> tags into the select element. Channels
@@ -265,11 +324,105 @@ window.NeroSelect = (function () {
         return html;
     }
 
+    // "Type an ID" footer for opt-in destination pickers: when the search
+    // term is a snowflake not present in the loaded listing, offer a
+    // "Use this ID" action that resolves it server-side (guild, type and
+    // private-thread membership are all verified there — the client never
+    // trusts a hand-built row). Button label and server errors are written
+    // with textContent only, so an edited/malicious channel name can never
+    // inject markup into the picker.
+    function setupResolveFooter(el, $el) {
+        const resultsEl = document.getElementById('select2-' + el.id + '-results');
+        const dropdown = resultsEl && resultsEl.closest ? resultsEl.closest('.select2-dropdown') : null;
+        if (!dropdown) return;
+        const oldFooter = dropdown.querySelector('.ns-resolve-footer');
+        if (oldFooter) oldFooter.remove();
+
+        const footer = document.createElement('div');
+        footer.className = 'ns-resolve-footer';
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'ns-resolve-btn';
+        btn.hidden = true;
+        const err = document.createElement('span');
+        err.className = 'ns-resolve-error';
+        err.setAttribute('aria-live', 'polite');
+        footer.appendChild(btn);
+        footer.appendChild(err);
+        dropdown.appendChild(footer);
+
+        const searchEl = dropdown.querySelector('.select2-search__field');
+        if (!searchEl) return;
+
+        const onInput = () => {
+            const term = searchEl.value.trim();
+            err.textContent = '';
+            const loaded = term !== '' && Array.from(el.options).some(o => o.value === term);
+            const show = isSnowflakeLike(term) && !loaded;
+            btn.hidden = !show;
+            if (show) btn.textContent = 'Use this ID: ' + term;
+        };
+        const onKeydown = (ev) => {
+            if (ev.key === 'Enter' && !btn.hidden && !btn.disabled) {
+                ev.preventDefault();
+                btn.click();
+            }
+        };
+        const cleanup = () => {
+            searchEl.removeEventListener('input', onInput);
+            searchEl.removeEventListener('keydown', onKeydown);
+            if (footer.parentNode) footer.remove();
+        };
+        searchEl.addEventListener('input', onInput);
+        searchEl.addEventListener('keydown', onKeydown);
+        $el.one('select2:close.nsresolve', cleanup);
+
+        btn.addEventListener('click', async () => {
+            const term = searchEl.value.trim();
+            if (!isSnowflakeLike(term)) return;
+            btn.disabled = true;
+            const prevLabel = btn.textContent;
+            btn.textContent = 'Verifying…';
+            err.textContent = '';
+            try {
+                const guild = String(window.__GUILD_ID__ || '');
+                const cacheKey = guild + ':' + term;
+                let row = _resolvedById[cacheKey] || null;
+                if (!row) {
+                    const res = await fetch(
+                        '/api/guild/channels/resolve?id=' + encodeURIComponent(term),
+                        { headers: { 'X-Guild-ID': guild } });
+                    let data = null;
+                    try { data = await res.json(); } catch (e) { data = null; }
+                    if (!res.ok || !data || !data.success || !data.result) {
+                        err.textContent = (data && data.error) || 'Could not verify that ID.';
+                        return;
+                    }
+                    row = data.result;
+                    _resolvedById[cacheKey] = row;
+                }
+                const rowId = String(row.id);
+                if (!Array.from(el.options).some(o => o.value === rowId)) {
+                    $el.append($(makeOption(row, false, false)));
+                }
+                $el.val(rowId).trigger('change');
+                $el.select2('close');
+            } catch (e) {
+                err.textContent = 'Could not verify that ID.';
+            } finally {
+                btn.disabled = false;
+                btn.textContent = prevLabel;
+            }
+        });
+        onInput();
+    }
+
     async function initOne(el, kind) {
         if (!el || (el.dataset.nsInit === '1' && el.dataset.nsDegraded !== '1') || el.dataset.nsFetching === '1') return;
         const wasInit = el.dataset.nsInit === '1';
         el.dataset.nsFetching = '1';
-        let { results, ok, botStatus } = await fetchOptions(kind);
+        const wantThreads = kind === 'channel' && el.dataset.channelsThreads === '1';
+        let { results, ok, botStatus } = await fetchOptions(kind, false, wantThreads);
         delete el.dataset.nsFetching;
         if (!ok) return;
         el.dataset.nsInit = '1';
@@ -313,6 +466,11 @@ window.NeroSelect = (function () {
         $el.append('<option value=""></option>');
         populateOptions($el, kind, results, id => String(id) === String(preselect), assignableOnly);
 
+        // Only opt-in destination pickers (Embed Builder send) get the
+        // name+parent+ID matcher and the "type an ID" resolver; every
+        // other NeroSelect instance keeps select2's default matcher.
+        const resolveById = kind === 'channel' && el.dataset.channelResolve === '1';
+
         try {
             $el.select2({
                 theme: 'default',
@@ -321,9 +479,14 @@ window.NeroSelect = (function () {
                 placeholder,
                 templateResult: kind === 'role' ? formatRole : formatChannel,
                 templateSelection: kind === 'role' ? formatRole : formatChannel,
+                matcher: resolveById ? destinationMatcher : undefined,
             });
             if (preselect) $el.val(preselect).trigger('change.select2');
             else if (wasInit) $el.val('').trigger('change.select2');
+            if (resolveById) {
+                $el.off('select2:open.nsresolve select2:close.nsresolve');
+                $el.on('select2:open.nsresolve', () => setupResolveFooter(el, $el));
+            }
         } catch (e) {
             // select2 itself failed (blocked CDN, version mismatch, etc) —
             // populate readable native <select> with unassignable labels intact.
@@ -345,7 +508,8 @@ window.NeroSelect = (function () {
         if (!el || (el.dataset.nsInit === '1' && el.dataset.nsDegraded !== '1') || el.dataset.nsFetching === '1') return;
         const wasInit = el.dataset.nsInit === '1';
         el.dataset.nsFetching = '1';
-        const { results, ok, botStatus } = await fetchOptions(kind);
+        const wantThreads = kind === 'channel' && el.dataset.channelsThreads === '1';
+        const { results, ok, botStatus } = await fetchOptions(kind, false, wantThreads);
         delete el.dataset.nsFetching;
         if (!ok) return;
         el.dataset.nsInit = '1';
@@ -417,7 +581,8 @@ window.NeroSelect = (function () {
         }
         const key = String(window.__GUILD_ID__ || '') + ':' + kind;
         delete _optionsCache[key];
-        return fetchOptions(kind, true);
+        delete _optionsCache[key + ':threads'];
+        return fetchOptions(kind, true, false);
     }
 
     return {
