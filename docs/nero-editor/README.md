@@ -206,8 +206,8 @@ needs only `CHROMIUM_EXECUTABLE` and a real Chromium. Nothing was added to
 ## Existing repository tests (unchanged by this work)
 
 ```bash
-.venv/bin/python scripts/run_python_tests.py -j 4 --timeout 300   # full Python suite
-npm test                                                          # JS harnesses
+PATH="$PWD/.venv/bin:$PATH" .venv/bin/python scripts/run_python_tests.py -j 4 --timeout 300
+PATH="$PWD/.venv/bin:$PATH" npm test
 ```
 
 Results recorded on this tree (details and deviations below):
@@ -215,30 +215,30 @@ Results recorded on this tree (details and deviations below):
 - **Python suite** — command as above, exit code **1**:
 
   ```
-  199 files | skipped 2 | passed 177 | known failing 17 | NEW failing 3 | remaining 0
-    NEW timeout: tests/test_background_task_lifecycle.py
-    NEW fail:    tests/test_command_groups.py
-    NEW fail:    tests/test_supervisor_start_sh.py
+  199 files | skipped 2 | passed 178 | known failing 17 | NEW failing 2 | remaining 0
+    NEW fail: tests/test_command_groups.py
+    NEW fail: tests/test_supervisor_start_sh.py
   ```
-
-  (Run the runner with the **venv** interpreter: with the bare `python` on
-  `PATH` every pytest-style file reports "No module named pytest".)
 
 - **`npm test`** (with `.venv` active, jsdom installed) — exit code **1**:
   `40 harness(es), 1 failure(s): scripts/test_dashboard_streak_prestige_mvp.js`,
   which `docs/TESTING.md` lists as failing on `main` already.
 
-All three "NEW" Python results are environment/timing, not product or preview
-failures — each one passes alone on this same tree:
+Both "NEW" Python failures are environment, not product or preview failures,
+and both behave exactly as they did before this work:
 
-- `tests/test_background_task_lifecycle.py` **passes alone in 3.7 s** (`-j 1`);
-  under `-j 4` it sat behind the 200-second suites and hit the 300 s timeout.
-- `tests/test_supervisor_start_sh.py` **passes alone** (6 tests OK; exit 0) and
-  through the runner with `-j 1`; it only failed under `-j 4`, i.e. a
-  parallel-execution flake while it drives real `start.sh` subprocesses.
+- `tests/test_supervisor_start_sh.py` **passes alone in 9.2 s** (6 tests, exit 0)
+  when the venv is on `PATH`; it shells out to `python3` for `start.sh`, and
+  `/usr/bin/python3` here has no `python-dotenv` (the failure text is
+  `ModuleNotFoundError: No module named 'dotenv'`). Under `-j 4` it also
+  flakes — it drives real `start.sh` subprocesses.
 - `tests/test_command_groups.py` needs a real history (`git show d8402387…`)
   and this clone has one commit, so the object does not exist. The failure
   reproduces alone and is documented as a requirement in `docs/TESTING.md`.
+
+Running the runner with the bare `/usr/bin/python` makes *every* pytest-style
+file report "No module named pytest" and makes `start.sh` tests fail on
+`dotenv` — put the venv first on `PATH`, as above.
 
 No test file was edited to pass, and no existing page, template, module or
 route changed behaviour: the work adds one route, one template, one stylesheet,
