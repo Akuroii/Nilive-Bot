@@ -23,6 +23,11 @@ makes the whole dashboard reachable:
   permission check" invariant (the route audit in
   `tests/test_dashboard_developer_gate.py` walks `url_map` and is right to
   demand it — that test passes unchanged);
+- **where to find it:** with the flag on, the sidebar shows a second Manage
+  entry under "Embed Builder" — `MESSAGE EDITOR` with a `preview` tag —
+  pointing at `/embed-builder/preview`. It is one extra `{% if %}` in
+  `base.html` next to the route's own flag, so a normal deployment renders the
+  identical sidebar and links nowhere new;
 - none of the real guards were touched. The suite proves it in a clean
   subprocess: the same app imported **without** the launcher's hook still
   sends `/`, `/embed-builder` and `/members` to `/login`.
@@ -68,6 +73,7 @@ standalone file:
 python scripts/run_preview_server.py --port 8111
 # dashboard: http://127.0.0.1:8111/
 # editor:    http://127.0.0.1:8111/embed-builder/preview
+#            (or: sidebar → Manage → "MESSAGE EDITOR  preview")
 ```
 
 No login step, no account, no Discord OAuth, no cookie to arrange. The
@@ -182,7 +188,9 @@ check runs as a signed-out visitor. It checks, at 1440 / 390 / 320:
   three to `/login` (clean subprocess); topbar title; sidebar present; editor
   mounted with no `data-page-error`; shadow root present; the editor sheet
   absent from `document.styleSheets`; published topbar height matches the real
-  one; no script errors; the draft is keyed by the preview guild;
+  one; no script errors; the draft is keyed by the preview guild; the sidebar
+  entry exists, points at the route, and opens the editor through htmx with no
+  full reload; without the flag neither the route nor the entry exists;
 - **desktop:** load, inline edit → payload, move up/down, Action Menu
   settings, 40-component V2 fixture (40/40 components, 0 issues, `flags`
   32768, blocks collapsed), nested edit, validation over 40, Classic → V2 copy
@@ -194,7 +202,7 @@ Exact command used here (this sandbox has no browser; see the note below):
 
 ```bash
 LD_LIBRARY_PATH=/tmp/nssstub .venv/bin/python prototype/nero-editor/tests/test_preview.py
-# 74 passed, 0 failed   — exit 0, ~54 s
+# 78 passed, 0 failed   — exit 0, ~55 s
 ```
 
 One implementation detail the shell forced: Playwright's

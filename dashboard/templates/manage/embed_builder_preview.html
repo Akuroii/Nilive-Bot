@@ -33,16 +33,17 @@
 
 {% block extra_head %}
 <meta name="robots" content="noindex">
-<style>
-    /* The editor owns the whole content area, edge to edge: its sticky header
-       sits directly under the dashboard topbar instead of a page padding
-       below it. Scoped with :has() so it stops applying on the next htmx
-       navigation, without touching another page's layout. */
-    #content-area:has(> #nero-editor) { padding: 0; }
-</style>
 {% endblock %}
 
 {% block content %}
+<style>
+    /* The editor owns the whole content area, edge to edge: its sticky header
+       sits directly under the dashboard topbar instead of a page padding
+       below it. Kept inside the content block (not extra_head) so it also
+       arrives with an htmx swap, and scoped with :has() so it stops applying
+       on the next navigation without touching another page's layout. */
+    #content-area:has(> #nero-editor) { padding: 0; }
+</style>
 <div id="nero-editor"
      class="ne-embed"
      data-page-module="nero-editor-preview"

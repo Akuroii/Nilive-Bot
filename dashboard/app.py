@@ -320,6 +320,18 @@ def inject_check_icon():
 
 
 @app.context_processor
+def inject_preview_build():
+    """Whether the preview build is enabled (NERO_PREVIEW_BUILD=1).
+
+    base.html uses it for one extra navigation entry pointing at the new
+    message editor. The flag is read at import time next to the route itself,
+    so the link and the route always appear (or disappear) together; every
+    normal deployment keeps a byte-identical sidebar.
+    """
+    return {"nero_preview_build": os.getenv("NERO_PREVIEW_BUILD") == "1"}
+
+
+@app.context_processor
 def inject_currency():
     from dashboard.permissions import get_session_guild_id
     from dashboard.utils.currency_ctx import context as _currency_context

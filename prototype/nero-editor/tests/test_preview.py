@@ -126,6 +126,7 @@ client = app.test_client()
 for path in ("/", "/embed-builder", "/members"):
     response = client.get(path, follow_redirects=False)
     print("PROBE", path, response.status_code, response.headers.get("Location", ""))
+print("PROBE ROUTE", any(rule.rule == "/embed-builder/preview" for rule in app.url_map.iter_rules()))
 """
 
 
@@ -145,7 +146,9 @@ def guard_statuses() -> dict:
                          env=env, capture_output=True, text=True, timeout=180)
     found = {}
     for line in out.stdout.splitlines():
-        if line.startswith("PROBE "):
+        if line.startswith("PROBE ROUTE "):
+            found["__route__"] = line.split(" ", 2)[2].strip() == "True"
+        elif line.startswith("PROBE "):
             _, path, status, location = line.split(" ", 3)
             found[path] = (int(status), location.strip())
     return found
@@ -213,6 +216,23 @@ def shell_suite(browser) -> None:
     page.wait_for_selector("#palette .palette-btn")
     check("shell: the anonymous page still mounts the editor",
           page.evaluate(f"!!document.getElementById('{HOST_ID}').shadowRoot"))
+
+    # Discoverability: in the preview build the sidebar carries an entry right
+    # under the old Embed Builder, and htmx navigation into it mounts the
+    # editor without a full reload (the page module lifecycle, not a refresh).
+    page.goto(BASE + "/", wait_until="domcontentloaded")
+    page.wait_for_timeout(300)
+    entry = page.locator("a.nav-link", has_text="Message Editor")
+    check("shell: the preview build adds a 'Message Editor' nav entry",
+          entry.count() == 1, str(entry.count()))
+    check("shell: that entry points at the preview route",
+          entry.first.get_attribute("href") == "/embed-builder/preview",
+          str(entry.first.get_attribute("href")))
+    entry.first.click()
+    page.wait_for_timeout(800)
+    check("shell: clicking it opens the editor through htmx (no full reload)",
+          urllib.parse.urlparse(page.url).path == "/embed-builder/preview"
+          and page.evaluate(f"!!document.getElementById('{HOST_ID}').shadowRoot"), page.url)
     # ...and so does the rest of the dashboard in this environment: Discord
     # OAuth cannot complete here, so the launcher installs a review session.
     for opened in ("/", "/members", "/embed-builder"):
@@ -226,6 +246,8 @@ def shell_suite(browser) -> None:
     # The guards themselves are untouched: the same app, imported WITHOUT the
     # launcher's review-session hook, still sends every page to /login.
     guard = guard_statuses()
+    check("shell: the preview route does not exist without the flag",
+          guard.get("__route__") is False, str(guard.get("__route__")))
     for guarded in ("/", "/embed-builder", "/members"):
         status, location = guard.get(guarded, (None, ""))
         check(f"shell: a plain dashboard still redirects {guarded} to /login",
