@@ -1,24 +1,32 @@
 #!/usr/bin/env python3
-"""Acceptance checks for the Nero message-editor prototype (Playwright).
+"""Acceptance checks for the Nero message editor (preview build), in the shell.
 
-What this exercises, at 1440 / 390 / 320 px:
-  · editing a block inline and seeing the serialized payload change
-  · reordering blocks (move up/down)
-  · phone tabs: one pane at a time, same scroll position, open block kept
-  · refresh: text and attachment bytes restored from IndexedDB
-  · the 40-component nested V2 fixture, rendered from its payload
-  · Classic → V2 copy: new draft, losses listed, Classic untouched
-  · save failure: error banner + Retry
-  · no horizontal overflow anywhere
+This is the SAME suite the standalone prototype had, retargeted at the real
+dashboard page (`/embed-builder/preview`), plus the shell-integration checks
+that make it a preview you can rely on:
+
+  shell   · the page is behind the normal session (anonymous → /login)
+          · it renders INSIDE the dashboard shell (sidebar, topbar title)
+          · the editor's CSS/markup are contained in a shadow root — nothing
+            leaks into the dashboard document, and the topbar height reaches
+            the editor's sticky offsets
+  desktop · editing a block inline and seeing the serialized payload change
+          · reordering blocks (move up/down)
+          · Action Menu settings, Components V2 + the 40-component fixture
+          · Classic → V2 copy: new draft, losses listed, Classic untouched
+          · save failure: error banner + Retry
+  390/320 · one pane at a time, scroll kept per tab, open block kept
+          · refresh restores text + attachment bytes
+  all     · no horizontal overflow
 
 Run (see README for the browser note):
 
-    python prototype/nero-editor/tests/test_prototype.py
+    python prototype/nero-editor/tests/test_preview.py
 
 Environment:
-    CHROMIUM_EXECUTABLE  path to a Chromium binary (default /tmp/chromium)
-    NERO_PROTO_PORT      port for the local static server (default 8137)
-    NERO_PROTO_SCREENSHOTS  screenshot directory (default docs/nero-editor/screenshots)
+    CHROMIUM_EXECUTABLE    path to a Chromium binary (default /tmp/chromium)
+    NERO_PREVIEW_PORT      port for the local preview server (default 8137)
+    NERO_PREVIEW_SHOTS     screenshot directory (default docs/nero-editor/screenshots)
 """
 
 from __future__ import annotations
@@ -34,11 +42,14 @@ import urllib.request
 from playwright.sync_api import sync_playwright
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-SERVE = os.path.join(REPO_ROOT, "prototype", "nero-editor", "serve.py")
-SHOTS = os.environ.get("NERO_PROTO_SCREENSHOTS") or os.path.join(REPO_ROOT, "docs", "nero-editor", "screenshots")
+SERVER = os.path.join(REPO_ROOT, "scripts", "run_preview_server.py")
+PIXEL = os.path.join(REPO_ROOT, "prototype", "nero-editor", "tests", "fixtures", "pixel.png")
+SHOTS = os.environ.get("NERO_PREVIEW_SHOTS") or os.path.join(REPO_ROOT, "docs", "nero-editor", "screenshots")
 CHROMIUM = os.environ.get("CHROMIUM_EXECUTABLE", "/tmp/chromium")
-PORT = int(os.environ.get("NERO_PROTO_PORT", "8137"))
-BASE = f"http://127.0.0.1:{PORT}/prototype/nero-editor/index.html"
+PORT = int(os.environ.get("NERO_PREVIEW_PORT", "8137"))
+BASE = f"http://127.0.0.1:{PORT}"
+PREVIEW = BASE + "/embed-builder/preview"
+HOST_ID = "nero-editor"
 
 RESULTS = []
 
@@ -49,52 +60,105 @@ def check(name: str, condition: bool, detail: str = "") -> None:
     print(f"[{status}] {name}" + (f" — {detail}" if detail and not condition else ""))
 
 
-def wait_for_port(port: int, timeout: float = 15.0) -> None:
+def wait_for_port(port: int, timeout: float = 30.0) -> None:
     deadline = time.time() + timeout
     while time.time() < deadline:
         with contextlib.closing(socket.socket()) as sock:
             sock.settimeout(0.5)
             if sock.connect_ex(("127.0.0.1", port)) == 0:
-                with urllib.request.urlopen(BASE, timeout=5) as response:
-                    if response.status == 200:
-                        return
-        time.sleep(0.15)
-    raise RuntimeError(f"prototype server did not answer on port {port}")
+                try:
+                    with urllib.request.urlopen(BASE + "/login", timeout=5) as response:
+                        if response.status == 200:
+                            return
+                except Exception:
+                    pass
+        time.sleep(0.2)
+    raise RuntimeError(f"preview server did not answer on port {port}")
 
 
-def shot(page, name: str, selector: str | None = None, full_page: bool = False) -> None:
+def login(browser, viewport: dict) -> tuple:
+    """One local review session, reused by every context (the server is the
+    real dashboard; /demo-login is its env-gated local login)."""
+    context = browser.new_context(viewport=viewport)
+    page = context.new_page()
+    page.goto(BASE + "/demo-login", wait_until="domcontentloaded")
+    page.wait_for_url(BASE + "/", timeout=15000)
+    cookies = context.cookies()
+    page.close()
+    context.close()
+    return cookies
+
+
+def new_context(browser, viewport: dict, cookies: list):
+    context = browser.new_context(viewport=viewport)
+    if cookies:
+        context.add_cookies(cookies)
+    return context
+
+
+def wait_expr(page, expression: str, timeout: int = 10000) -> None:
+    """Poll a JS expression with page.evaluate.
+
+    Deliberately NOT page.waitForFunction: the dashboard sends a real CSP
+    (script-src without 'unsafe-eval'), and Playwright's wait-for-function
+    compiles its predicate with eval(), which that policy blocks. evaluate()
+    runs through the DevTools protocol and is unaffected — the same reason the
+    editor's own code must not use eval either.
+    """
+    deadline = time.time() + timeout / 1000.0
+    last_error = None
+    while time.time() < deadline:
+        try:
+            if page.evaluate(expression):
+                return
+        except Exception as error:      # transient during a re-render
+            last_error = error
+        page.wait_for_timeout(100)
+    raise AssertionError(f"timed out waiting for: {expression}" + (f" ({last_error})" if last_error else ""))
+
+
+def shot(page, name: str, full_page: bool = False) -> None:
     # Let the "fixture loaded" toast leave and any pending save land, so the
     # screenshot shows the settled editor rather than a transient state.
     page.wait_for_timeout(2800)
     with contextlib.suppress(Exception):
-        page.wait_for_function("window.NeroProto.save().status !== 'saving'", timeout=4000)
+        wait_expr(page, "window.NeroProto.save().status !== 'saving'", timeout=4000)
     os.makedirs(SHOTS, exist_ok=True)
     path = os.path.join(SHOTS, name)
-    if selector:
-        page.locator(selector).screenshot(path=path, animations="disabled")
-    else:
-        page.screenshot(path=path, full_page=full_page, animations="disabled")
+    page.screenshot(path=path, full_page=full_page, animations="disabled")
     print(f"[shot] {os.path.relpath(path, REPO_ROOT)}")
+
+
+def shadow_eval(page, body: str):
+    """Run `body` with `root` bound to the editor's shadow root.
+
+    Plain statement concatenation, not `new Function`: the dashboard's CSP has
+    no 'unsafe-eval', and the point of this suite is to run under it.
+    """
+    return page.evaluate(
+        "() => { const root = document.getElementById('" + HOST_ID + "').shadowRoot; "
+        + body + " }")
 
 
 def fresh(page, query: str = "") -> None:
     """New storage + a clean load: every scenario starts from an empty draft."""
-    page.goto(BASE + query)
-    page.evaluate("indexedDB.deleteDatabase('nero_proto_editor'); localStorage.clear();")
-    page.goto(BASE + query)
+    page.goto(PREVIEW + query, wait_until="domcontentloaded")
+    page.evaluate("indexedDB.deleteDatabase('nero_editor_preview'); localStorage.clear();")
+    page.goto(PREVIEW + query, wait_until="domcontentloaded")
     page.wait_for_selector("#palette .palette-btn")
-    page.wait_for_function("window.NeroProto && window.NeroProto.save().status !== 'loading'")
+    wait_expr(page, "window.NeroProto && window.NeroProto.save().status !== 'loading'")
 
 
 def tap(page, selector: str) -> None:
     """Tap like a finger: Playwright's click() scrolls a sticky tab into view,
     which manufactures a scroll event the editor would (correctly) record."""
     rect = page.evaluate(
-        """sel => {
-            const r = document.querySelector(sel).getBoundingClientRect();
+        """([hostId, sel]) => {
+            const node = document.getElementById(hostId).shadowRoot.querySelector(sel);
+            const r = node.getBoundingClientRect();
             return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
         }""",
-        selector,
+        [HOST_ID, selector],
     )
     page.mouse.click(rect["x"], rect["y"])
 
@@ -102,12 +166,12 @@ def tap(page, selector: str) -> None:
 def load_fixture(page, fixture_id: str) -> None:
     page.click("#fixtures-btn")
     page.click(f"[data-fixture='{fixture_id}']")
-    page.wait_for_function("window.NeroProto.save().status === 'saved'")
+    wait_expr(page, "window.NeroProto.save().status === 'saved'")
 
 
 def select_mode(page, mode: str) -> None:
     page.click(f"#mode-{mode}")
-    page.wait_for_function("window.NeroProto.save().status !== 'loading'")
+    wait_expr(page, "window.NeroProto.save().status !== 'loading'")
 
 
 def no_horizontal_overflow(page) -> tuple[bool, str]:
@@ -116,8 +180,59 @@ def no_horizontal_overflow(page) -> tuple[bool, str]:
     return scroll_width <= width, f"scrollWidth {scroll_width} vs innerWidth {width}"
 
 
-def desktop_suite(browser) -> None:
-    context = browser.new_context(viewport={"width": 1440, "height": 1000})
+def shell_suite(browser, cookies: list) -> None:
+    # Anonymous visit: the page is a normal dashboard page, so it must bounce
+    # to the login page — there is no separate preview login and no bypass.
+    context = browser.new_context(viewport={"width": 1280, "height": 900})
+    page = context.new_page()
+    page.goto(PREVIEW + "?probe=anonymous", wait_until="domcontentloaded")
+    check("shell: an anonymous visit is redirected to the login page",
+          page.url.rstrip("/").endswith("/login"), page.url)
+    page.close()
+    context.close()
+
+    context = new_context(browser, {"width": 1440, "height": 1000}, cookies)
+    page = context.new_page()
+    errors: list[str] = []
+    page.on("pageerror", lambda exc: errors.append(str(exc)))
+    page.goto(PREVIEW, wait_until="domcontentloaded")
+    page.wait_for_selector("#palette .palette-btn")
+    wait_expr(page, "window.NeroProto && window.NeroProto.save().status !== 'loading'")
+
+    check("shell: the page is served inside the dashboard (200, no redirect)",
+          page.url.rstrip("/").endswith("/embed-builder/preview"), page.url)
+    check("shell: the dashboard topbar titles the page", page.locator("#page-title").inner_text() == "Embed Builder",
+          page.locator("#page-title").inner_text())
+    check("shell: the dashboard sidebar is present", page.locator("#sidebar").is_visible())
+    check("shell: the editor mounted (no module error)",
+          page.evaluate(f"!document.getElementById('{HOST_ID}').hasAttribute('data-page-error')"))
+    check("shell: the editor is contained in a shadow root",
+          page.evaluate(f"!!document.getElementById('{HOST_ID}').shadowRoot"))
+    check("shell: the editor stylesheet stays out of the dashboard document",
+          page.evaluate("""() => {
+              const hostId = '""" + HOST_ID + """';
+              const host = document.getElementById(hostId);
+              const pageSheets = Array.from(document.styleSheets).map(s => s.href || '');
+              const editorSheets = Array.from(host.shadowRoot.styleSheets).map(s => s.href || '');
+              return pageSheets.every(href => !href.includes('nero-editor.css'))
+                  && editorSheets.some(href => href.includes('nero-editor.css'));
+          }"""))
+    topbar = round(page.evaluate("document.querySelector('.topbar').getBoundingClientRect().height"))
+    published = page.evaluate(
+        f"parseFloat(getComputedStyle(document.getElementById('{HOST_ID}')).getPropertyValue('--ne-topbar-h'))")
+    check("shell: the real topbar height reaches the editor's sticky offsets",
+          abs((published or 0) - topbar) <= 1, f"topbar {topbar}px, published {published}px")
+    check("shell: loading the page raised no script errors", not errors, "; ".join(errors))
+    check("shell: the editor draft is keyed by the session guild",
+          page.evaluate("window.NeroProto.guildId()") == "900000000000000003",
+          page.evaluate("window.NeroProto.guildId()"))
+    shot(page, "10-inapp-shell.png")
+    page.close()
+    context.close()
+
+
+def desktop_suite(browser, cookies: list) -> None:
+    context = new_context(browser, {"width": 1440, "height": 1000}, cookies)
     page = context.new_page()
     errors: list[str] = []
     page.on("pageerror", lambda exc: errors.append(str(exc)))
@@ -131,7 +246,7 @@ def desktop_suite(browser) -> None:
     load_fixture(page, "classic")
     page.locator(".block").nth(0).locator(".block-toggle").click()
     page.locator(".block").nth(0).locator("textarea").first.fill("Edited on desktop")
-    page.wait_for_function("JSON.stringify(window.NeroProto.payload()).includes('Edited on desktop')")
+    wait_expr(page, "JSON.stringify(window.NeroProto.payload()).includes('Edited on desktop')")
     payload = page.evaluate("window.NeroProto.payload()")
     check("desktop: inline text edit reaches the serialized payload",
           payload.get("content") == "Edited on desktop", str(payload.get("content"))[:80])
@@ -147,7 +262,7 @@ def desktop_suite(browser) -> None:
     check("desktop: role-button block exposes every setting",
           all(any(item == want for item in labels) for want in needed), str(labels))
     check("desktop: boosters-only checkbox present", body.locator("text=Boosters only").count() > 0)
-    page.screenshot(path=os.path.join(SHOTS, "02-desktop-role-buttons.png"), full_page=False)
+    shot(page, "02-desktop-role-buttons.png")
 
     # ── move up/down on every block ────────────────────────────────
     before = page.evaluate("window.NeroProto.doc().blocks.map(b => b.type)")
@@ -167,9 +282,9 @@ def desktop_suite(browser) -> None:
     for label in ["Placeholder", "Action Set", "Description", "Emoji", "Value", "Message",
                   "Public reply", "Allow role mentions"]:
         check(f"desktop: action menu shows {label}", label in menu_text)
-    page.evaluate("document.querySelector('.pane-preview').style.maxHeight = 'none'")
+    shadow_eval(page, "root.querySelector('.pane-preview').style.maxHeight = 'none';")
     shot(page, "03-desktop-action-menu.png")
-    page.evaluate("document.querySelector('.pane-preview').style.maxHeight = ''")
+    shadow_eval(page, "root.querySelector('.pane-preview').style.maxHeight = '';")
     check("desktop: action menu renders a select in the preview",
           page.locator(".dc-select").count() > 0)
 
@@ -186,9 +301,9 @@ def desktop_suite(browser) -> None:
           page.evaluate("window.NeroProto.payload().flags") == 32768)
     check("desktop: blocks start collapsed (no body rendered)",
           page.locator(".block .block-body").count() == 0)
-    page.evaluate("document.querySelector('.pane-preview').style.maxHeight = 'none'")
+    shadow_eval(page, "root.querySelector('.pane-preview').style.maxHeight = 'none';")
     shot(page, "04-desktop-v2-40-components.png")
-    page.evaluate("document.querySelector('.pane-preview').style.maxHeight = ''")
+    shadow_eval(page, "root.querySelector('.pane-preview').style.maxHeight = '';")
 
     # nested navigation: open the first container, then its first section
     page.locator(".block").nth(0).locator(".block-toggle").click()
@@ -201,7 +316,7 @@ def desktop_suite(browser) -> None:
           and page.locator(".nested-blocks .block .block-body").count() == 0)
     page.locator(".nested-blocks .block").nth(0).locator(".block-toggle").click()
     page.locator(".nested-blocks textarea").first.fill("Nested text edited")
-    page.wait_for_function("JSON.stringify(window.NeroProto.payload()).includes('Nested text edited')")
+    wait_expr(page, "JSON.stringify(window.NeroProto.payload()).includes('Nested text edited')")
     check("desktop: editing a nested block keeps the tree valid",
           page.evaluate("window.NeroProto.issues().length") == 0)
     shot(page, "05-desktop-v2-nested-edit.png")
@@ -228,7 +343,7 @@ def desktop_suite(browser) -> None:
     check("desktop: copy dialog lists what is lost", len(losses) >= 1, str(losses))
     shot(page, "06-desktop-copy-losses.png")
     page.click("#loss-confirm")
-    page.wait_for_function("window.NeroProto.doc().format === 'v2'")
+    wait_expr(page, "window.NeroProto.doc().format === 'v2'")
     check("desktop: copy creates a V2 draft",
           page.evaluate("window.NeroProto.doc().format") == "v2")
     select_mode(page, "classic")
@@ -238,24 +353,24 @@ def desktop_suite(browser) -> None:
     context.close()
 
     # ── failure + restore (own context so storage starts empty) ────
-    context = browser.new_context(viewport={"width": 1000, "height": 900})
+    context = new_context(browser, {"width": 1000, "height": 900}, cookies)
     page = context.new_page()
     fresh(page, "?failSave=1")
     page.locator(".palette-btn", has_text="Text").click()
     page.locator(".block.is-open textarea").first.fill("this save fails")
-    page.wait_for_function("window.NeroProto.save().status === 'error'", timeout=5000)
+    wait_expr(page, "window.NeroProto.save().status === 'error'", timeout=5000)
     check("desktop: failed save shows an error", page.locator("#retry-save").is_visible())
     check("desktop: failed save keeps the editor usable", page.locator("#blocks textarea").count() > 0)
     shot(page, "07-desktop-save-error.png")
     page.click("#retry-save")
-    page.wait_for_function("window.NeroProto.save().status === 'saved'", timeout=5000)
+    wait_expr(page, "window.NeroProto.save().status === 'saved'", timeout=5000)
     check("desktop: retry saves the draft", page.evaluate("window.NeroProto.save().status") == "saved")
     page.close()
     context.close()
 
 
-def small_screen_suite(browser, width: int, height: int, label: str, prefix: str) -> None:
-    context = browser.new_context(viewport={"width": width, "height": height})
+def small_screen_suite(browser, cookies: list, width: int, height: int, label: str, prefix: str) -> None:
+    context = new_context(browser, {"width": width, "height": height}, cookies)
     page = context.new_page()
     fresh(page)
     select_mode(page, "v2")
@@ -302,19 +417,19 @@ def small_screen_suite(browser, width: int, height: int, label: str, prefix: str
     context.close()
 
     # refresh keeps text + attachment bytes
-    context = browser.new_context(viewport={"width": width, "height": height})
+    context = new_context(browser, {"width": width, "height": height}, cookies)
     page = context.new_page()
     fresh(page)
     page.locator(".palette-btn", has_text="Text").click()
     page.locator(".block.is-open textarea").first.fill("Survives a reload")
     page.locator(".palette-btn", has_text="Attachments").click()
-    page.locator("input[type=file]").first.set_input_files(
-        os.path.join(REPO_ROOT, "prototype", "nero-editor", "tests", "fixtures", "pixel.png"))
-    page.wait_for_function("window.NeroProto.save().status === 'saved'", timeout=8000)
-    page.wait_for_function("window.NeroProto.attachmentBytes() > 0")
-    page.reload()
-    page.wait_for_function("window.NeroProto.save().status !== 'loading'")
-    page.wait_for_function("window.NeroProto.attachmentBytes() > 0")
+    page.locator("input[type=file]").first.set_input_files(PIXEL)
+    wait_expr(page, "window.NeroProto.save().status === 'saved'", timeout=8000)
+    wait_expr(page, "window.NeroProto.attachmentBytes() > 0")
+    page.reload(wait_until="domcontentloaded")
+    page.wait_for_selector("#palette .palette-btn")
+    wait_expr(page, "window.NeroProto.save().status !== 'loading'")
+    wait_expr(page, "window.NeroProto.attachmentBytes() > 0")
     check(f"{label}: text survives a refresh",
           page.evaluate("window.NeroProto.doc().blocks[0].text") == "Survives a reload")
     check(f"{label}: attachment metadata survives a refresh",
@@ -332,8 +447,9 @@ def main() -> int:
         return 2
     os.makedirs(SHOTS, exist_ok=True)
 
-    server = subprocess.Popen([sys.executable, SERVE, "--port", str(PORT)],
-                              cwd=REPO_ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    server = subprocess.Popen(
+        [sys.executable, SERVER, "--port", str(PORT), "--host", "127.0.0.1"],
+        cwd=REPO_ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     try:
         wait_for_port(PORT)
         with sync_playwright() as playwright:
@@ -341,9 +457,11 @@ def main() -> int:
                 executable_path=CHROMIUM,
                 args=["--no-sandbox", "--disable-dev-shm-usage"],
             )
-            desktop_suite(browser)
-            small_screen_suite(browser, 390, 844, "390px", "08-390")
-            small_screen_suite(browser, 320, 720, "320px", "09-320")
+            cookies = login(browser, {"width": 1440, "height": 1000})
+            shell_suite(browser, cookies)
+            desktop_suite(browser, cookies)
+            small_screen_suite(browser, cookies, 390, 844, "390px", "08-390")
+            small_screen_suite(browser, cookies, 320, 720, "320px", "09-320")
             browser.close()
     finally:
         server.terminate()

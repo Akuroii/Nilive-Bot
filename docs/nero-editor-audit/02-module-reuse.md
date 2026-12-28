@@ -42,11 +42,13 @@ prototype's only dependency on them is `discord-markdown.js` (read-only).
 - `discord-markdown.js` gains a new context; existing context output must stay
   byte-identical (`scripts/test_discord_markdown.js`).
 
-## What the prototype actually loads
+## What the preview build actually loads
 
-`prototype/nero-editor/index.html` loads exactly one shared dashboard module,
-unchanged: `dashboard/static/js/embed/discord-markdown.js`. Everything else in
-the prototype is new and self-contained, so it cannot regress `/embed-builder`
-or the shop designer. The prototype's `doc.js`, `preview.js` and `draft.js`
+`dashboard/templates/manage/embed_builder_preview.html` loads exactly one shared
+dashboard module, unchanged: `dashboard/static/js/embed/discord-markdown.js`.
+Everything else is new and self-contained
+(`dashboard/static/js/embed/nero/editor-{doc,fixtures,preview,draft,app}.js` +
+`dashboard/static/css/nero-editor.css`), so it cannot regress `/embed-builder`
+or the shop designer. `editor-doc.js`, `editor-preview.js` and `editor-draft.js`
 mirror the shapes of `model.js`, `preview.js` and `drafts.js` + `asset-store.js`
 so the production port is a move, not a rewrite.

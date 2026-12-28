@@ -92,7 +92,7 @@ Notes and limits enforced by the prototype:
 
 | Rule | Value | Where |
 | --- | --- | --- |
-| Total components (every node, accessories included) | 40 | `prototype/nero-editor/doc.js` `v2Budget()` |
+| Total components (every node, accessories included) | 40 | `dashboard/static/js/embed/nero/editor-doc.js` `v2Budget()` |
 | Text across `TextDisplay`s | 4000 characters | same |
 | Top-level components | 10 | same |
 | Nesting | Container/section/media/separator/rows/collapsible at top level; Container may not nest; Section holds only TextDisplay (≤3) + one accessory; Action Row holds buttons/selects only | `validate()` |

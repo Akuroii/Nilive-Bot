@@ -1394,6 +1394,29 @@ def _bot_identity_for_page(guild_id):
     return {"name": name or None, "avatar": avatar or None, "source": "stored"}
 
 
+def _stored_guild_name(guild_id):
+    """bot_guilds.name for a page label (SQLite only, never raises).
+
+    Same shape and same reasoning as _bot_identity_for_page: a page label is
+    not worth failing a render for, and it must never cost a Discord call.
+    """
+    if not guild_id:
+        return ""
+    try:
+        import sqlite3
+        conn = sqlite3.connect(DB_PATH, timeout=5.0)
+        try:
+            row = conn.execute(
+                "SELECT name FROM bot_guilds WHERE guild_id = ?",
+                (guild_id,)).fetchone()
+        finally:
+            conn.close()
+    except Exception as e:
+        print(f"[GUILDNAME] read failed: {e}")
+        return ""
+    return (row[0] or "") if row else ""
+
+
 @app.route("/embed-builder")
 @require_page("embedbuilder")
 def embed_builder():
@@ -1428,6 +1451,38 @@ def embed_builder_v2():
                   bot_identity=_bot_identity_for_page(ctx.get("guild_id")),
                   limits=limits_payload(),
                   **ctx)
+
+
+# ── Message editor preview build ──────────────────────────────────────────────
+# A THIRD route, for review only: the new block-list editor rendered inside
+# the real dashboard shell, so it can be judged in the place it will live.
+#
+# Why it is a normal dashboard page and not a local file:
+#   * it reuses the real session, guild, permission key ("embedbuilder"), CSRF
+#     token, sidebar and topbar — nothing is faked or bypassed, and there is
+#     no second login path to keep secure;
+#   * the draft is keyed by the session's guild, exactly as the send route
+#     will key it.
+#
+# What it deliberately does NOT do:
+#   * no send route, no database write, no Discord call — the editor keeps its
+#     draft in the browser's IndexedDB and renders its preview from the
+#     serialized payload (mock fixtures);
+#   * it is not in the navigation and nothing links to it, so it cannot be
+#     mistaken for the shipped editor while it is under review.
+#
+# The page module (data-page-module="nero-editor-preview") loads the editor's
+# own files and mounts them into a shadow root; see
+# dashboard/templates/manage/embed_builder_preview.html for why.
+@app.route("/embed-builder/preview")
+@require_page("embedbuilder")
+def embed_builder_preview():
+    ctx = get_current_user_context()
+    # The session carries the guild NAME only when the user picked a server in
+    # this session; a direct visit has the id alone. The stored name keeps the
+    # editor's draft label honest ("Nero Preview Server", not a mock name).
+    ctx["guild_name"] = ctx.get("guild_name") or _stored_guild_name(ctx.get("guild_id"))
+    return render("manage/embed_builder_preview.html", **ctx)
 
 
 # ── Reaction roles ─────────────────────────────────────────────────────────────

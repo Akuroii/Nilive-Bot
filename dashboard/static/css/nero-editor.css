@@ -1,14 +1,25 @@
 /* ═══════════════════════════════════════════════════════════════
-   Nero message editor — prototype styles.
+   Nero message editor — preview-build styles.
 
    Deliberately independent from dashboard/static/css/*: this is a new
    surface, not a restyle of /embed-builder. Layout contract:
      · ≥1100px: block list + sticky preview, two areas, no third column
      · ≤980px : one pane at a time (Edit / Preview tabs)
      · no fixed widths; every grid track is minmax(0, …)
+
+   CONTAINMENT: this sheet is loaded inside the editor's shadow root
+   (dashboard/static/js/embed/nero/editor-app.js), never into the
+   dashboard document, so nothing here can restyle the shell — no
+   `.btn` / `h1` / `*` rule escapes the page. That is why the document
+   selectors below are `:host` instead of `html` / `body`.
+
+   THE SHELL OFFSETS: `--ne-topbar-h` is the live dashboard topbar
+   height, written onto the host by the page module. It keeps the sticky
+   editor header, the phone tabs and the sticky preview just below the
+   dashboard's own sticky topbar instead of underneath it.
    ═══════════════════════════════════════════════════════════════ */
 
-:root {
+:host {
     color-scheme: dark;
     --bg: #0a0c13;
     --surface: #11141e;
@@ -37,16 +48,16 @@
 
 [hidden] { display: none !important; }
 
-html { -webkit-text-size-adjust: 100%; }
-
-body {
-    margin: 0;
-    background: radial-gradient(1200px 600px at 15% -10%, #1a1630 0%, var(--bg) 60%) no-repeat, var(--bg);
+:host {
+    display: block;
+    /* Flat surface, same value as the dashboard background: the editor
+       reads as part of the page, not as a floating panel. */
+    background: var(--bg);
     color: var(--text);
     font-family: var(--font);
     font-size: 15px;
     line-height: 1.45;
-    min-height: 100vh;
+    min-height: calc(100dvh - var(--ne-topbar-h, 66px));
     overflow-wrap: anywhere;
 }
 
@@ -87,7 +98,7 @@ button { font: inherit; color: inherit; }
 /* ── header ─────────────────────────────────────────────────── */
 .app-header {
     position: sticky;
-    top: 0;
+    top: var(--ne-topbar-h, 0px);
     z-index: 20;
     display: flex;
     flex-wrap: wrap;
@@ -522,9 +533,9 @@ select.input, .input {
 @media (min-width: 981px) {
     .pane-preview {
         position: sticky;
-        top: 92px;
+        top: calc(var(--ne-topbar-h, 0px) + 16px);
         align-self: start;
-        max-height: calc(100vh - 120px);
+        max-height: calc(100dvh - var(--ne-topbar-h, 0px) - 44px);
         overflow-y: auto;
         overscroll-behavior: contain;
         padding-right: 2px;
@@ -778,7 +789,9 @@ select.input, .input {
 /* ── status bar ─────────────────────────────────────────────── */
 .statusbar {
     position: fixed;
-    left: 0;
+    /* The dashboard sidebar is fixed underneath us; the status bar starts
+       where the content area starts (--sidebar-w is 0px on phones). */
+    left: var(--sidebar-w, 0px);
     right: 0;
     bottom: 0;
     z-index: 25;
@@ -893,7 +906,7 @@ dialog::backdrop { background: rgba(4, 5, 9, 0.7); }
 }
 
 @media (max-width: 520px) {
-    body { font-size: 14.5px; }
+    :host { font-size: 14.5px; }
     /* Narrow screens: the accessory moves under the text instead of
        squeezing it into a column two words wide. */
     .dc-section { flex-direction: column; align-items: stretch; gap: 8px; }
@@ -913,6 +926,12 @@ dialog::backdrop { background: rgba(4, 5, 9, 0.7); }
 @media (max-width: 430px) {
     .block-head { gap: 4px; }
     .type-chip { padding: 2px 5px; font-size: 9.5px; }
+}
+
+/* Inside the dashboard the phone tab bar has to clear the dashboard's own
+   sticky topbar — the same offset the editor header uses. */
+@media (max-width: 980px) {
+    :host([data-embedded]) .mobile-tabs { top: var(--ne-topbar-h, 0px); }
 }
 
 @media (prefers-reduced-motion: reduce) {

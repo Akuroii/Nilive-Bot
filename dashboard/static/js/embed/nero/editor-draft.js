@@ -1,5 +1,5 @@
 /* ═══════════════════════════════════════════════════════════════
-   Prototype draft store — IndexedDB, per guild AND per format.
+   Preview draft store — IndexedDB, per guild AND per format.
 
    Production equivalent: dashboard/static/js/embed/drafts.js (document
    envelope, debounced save, reported failures) plus
@@ -14,7 +14,7 @@
 (function (root) {
     'use strict';
 
-    const DB_NAME = 'nero_proto_editor';
+    const DB_NAME = 'nero_editor_preview';
     const DB_VERSION = 1;
     const DRAFTS = 'drafts';
     const ASSETS = 'assets';
@@ -27,7 +27,7 @@
     // code path.
     const params = new URLSearchParams(root.location.search);
     const forced = params.get('failSave') === '1' ||
-        (root.localStorage && root.localStorage.getItem('nero-proto-fail-save') === '1');
+        (root.localStorage && root.localStorage.getItem('nero-preview-fail-save') === '1');
     let forcedRemaining = forced ? Number(params.get('failSaveCount') || 1) : 0;
 
     function openDb() {

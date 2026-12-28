@@ -1,5 +1,9 @@
 /* ═══════════════════════════════════════════════════════════════
-   Nero message editor — PROTOTYPE behaviour (local, mock data).
+   Nero message editor — preview-build behaviour (local, mock data).
+
+   Mounted as the page module `nero-editor-preview`
+   (dashboard/templates/manage/embed_builder_preview.html) through
+   nav-lifecycle.js, so it gets init(root, ctx) / destroy(root, ctx).
 
    Layout rule this file implements:
      · desktop: one block list (inline editing) + one sticky preview.
@@ -7,8 +11,15 @@
      · blocks start collapsed, with a one-line summary.
      · every block can be moved up/down; nested blocks move inside their parent.
 
-   Nothing here sends, fetches or touches the real dashboard. Drafts live in
-   IndexedDB per (guild, format) through draft.js.
+   THE SHADOW ROOT: the shell markup (<template id="nero-editor-shell">) and
+   dashboard/static/css/nero-editor.css are rendered inside a shadow root.
+   That containment is deliberate — the editor ships its own tokens and
+   element rules (`*`, `h1`, `.btn`, `.field`), and a preview must not
+   restyle the dashboard it is being previewed in. Every query below goes
+   through `root` (the shadow root), never `document`.
+
+   Nothing here sends, fetches or touches the database. Drafts live in
+   IndexedDB per (guild, format) through editor-draft.js.
    ═══════════════════════════════════════════════════════════════ */
 (function () {
     'use strict';
@@ -17,11 +28,25 @@
     const F = window.NeroFixtures;
     const P = window.NeroPreview;
 
-    const $ = id => document.getElementById(id);
     const SAVE_DELAY = 700;
+
+    let host = null;               // light-DOM element carrying data-page-module
+    let root = null;               // shadow root that contains the editor
+    let bound = [];                // [target, type, handler, opts] for teardown
+    let toastTimer = null;
+
+    const $ = id => (root ? root.getElementById(id) : null);
+
+    function listen(target, type, handler, opts) {
+        if (!target || !target.addEventListener) return handler;
+        target.addEventListener(type, handler, opts);
+        bound.push([target, type, handler, opts]);
+        return handler;
+    }
 
     const state = {
         guildId: null,
+        lockedGuild: false,
         format: 'classic',
         doc: null,
         assets: new Map(),          // assetId -> Blob
@@ -36,6 +61,24 @@
         saveSeq: 0,
         booted: false,
     };
+
+    function resetState() {
+        state.guildId = null;
+        state.lockedGuild = false;
+        state.format = 'classic';
+        state.doc = null;
+        state.assets = new Map();
+        state.urls = new Map();
+        state.open = new Set();
+        state.mobileTab = 'edit';
+        state.scroll = { edit: 0, preview: 0 };
+        state.issues = [];
+        state.payload = null;
+        state.save = { status: 'loading', error: null, at: null };
+        state.saveTimer = null;
+        state.saveSeq = 0;
+        state.booted = false;
+    }
 
     // ── small helpers ────────────────────────────────────────────
     function h(tag, className, text) {
@@ -688,11 +731,11 @@
     }
 
     function updateSummaries() {
-        document.querySelectorAll('[data-summary-for]').forEach(node => {
+        root.querySelectorAll('[data-summary-for]').forEach(node => {
             const found = findBlock(node.dataset.summaryFor);
             if (found) node.textContent = D.describe(found.block, state.doc);
         });
-        document.querySelectorAll('[data-counter-for]').forEach(node => {
+        root.querySelectorAll('[data-counter-for]').forEach(node => {
             if (typeof node.updateCount === 'function') node.updateCount();
         });
     }
@@ -827,7 +870,7 @@
         $('draft-meta').textContent = guild.name + ' · ' +
             (state.format === 'v2' ? 'Components V2' : 'Classic') + ' · ' +
             (files ? files + ' attachment' + (files === 1 ? '' : 's') : 'no attachments') +
-            ' · local prototype';
+            ' · preview build';
     }
 
     function scheduleSave() {
@@ -877,7 +920,7 @@
     function toggleBlock(id) {
         if (state.open.has(id)) state.open.delete(id);
         else state.open.add(id);
-        const article = document.querySelector('[data-block-id="' + id + '"]');
+        const article = root.querySelector('[data-block-id="' + id + '"]');
         const found = findBlock(id);
         if (!article || !found) {
             renderBlocks();
@@ -937,7 +980,7 @@
         state.open.add(block.id);
         renderBlocks();
         commit();
-        const node = document.querySelector('[data-block-id="' + block.id + '"]');
+        const node = root.querySelector('[data-block-id="' + block.id + '"]');
         if (node) node.scrollIntoView({ block: 'center', behavior: 'smooth' });
     }
 
@@ -979,7 +1022,7 @@
         const found = findBlock(blockId);
         if (!found) return;
         state.open.add(blockId);
-        const old = document.querySelector('[data-block-id="' + blockId + '"]');
+        const old = root.querySelector('[data-block-id="' + blockId + '"]');
         if (!old) {
             renderBlocks();
             return;
@@ -1054,16 +1097,16 @@
         $('pane-preview').classList.toggle('is-active', preview);
         $('tab-edit').setAttribute('aria-selected', String(!preview));
         $('tab-preview').setAttribute('aria-selected', String(preview));
-        document.body.dataset.pane = state.mobileTab;
+        if (host) host.dataset.pane = state.mobileTab;
         if (scroll) {
             // The pane that just became visible has to lay out before the
             // document is tall enough to scroll to the saved offset,
             // otherwise the browser clamps the restore to 0.
-            void document.body.offsetHeight;
+            void host.offsetHeight;
             const y = state.scroll[state.mobileTab] || 0;
             window.requestAnimationFrame(() => {
                 window.scrollTo(0, y);
-                void document.body.offsetHeight;
+                void host.offsetHeight;
             });
         }
     }
@@ -1080,7 +1123,16 @@
         fillGuilds();
         fillTargets();
         bindEvents();
-        state.guildId = readPref('guild') || D.GUILDS[0].id;
+        if (state.lockedGuild) {
+            // The page is rendered for ONE real guild (server-side, from the
+            // session). The fake second server from the prototype is not
+            // offered, and the picker is hidden rather than faked.
+            state.guildId = String(host.dataset.guildId);
+            const control = $('guild-select').closest('.control');
+            if (control) control.hidden = true;
+        } else {
+            state.guildId = readPref('guild') || D.GUILDS[0].id;
+        }
         state.format = readPref('format') === 'v2' ? 'v2' : 'classic';
         $('guild-select').value = state.guildId;
         markModeButtons();
@@ -1357,16 +1409,16 @@
                 removeDocItem(id, arr, Number(button.dataset.index));
                 break;
             case 'pick-files': {
-                const input = document.querySelector('[data-file-input-for="' + id + '"]');
+                const input = root.querySelector('[data-file-input-for="' + id + '"]');
                 if (input) input.click();
                 break;
             }
             case 'goto-block': {
                 state.open.add(id);
                 renderBlocks();
-                const node = document.querySelector('[data-block-id="' + id + '"]');
+                const node = root.querySelector('[data-block-id="' + id + '"]');
                 if (node) node.scrollIntoView({ block: 'center' });
-                const area = document.querySelector('[data-block-id="' + id + '"] .block-body');
+                const area = root.querySelector('[data-block-id="' + id + '"] .block-body');
                 if (area) area.scrollIntoView({ block: 'center' });
                 break;
             }
@@ -1381,10 +1433,10 @@
     }
 
     function bindEvents() {
-        $('blocks').addEventListener('input', onFieldInput);
-        $('blocks').addEventListener('change', onFieldInput);
-        $('blocks').addEventListener('click', onClick);
-        $('blocks').addEventListener('change', event => {
+        listen($('blocks'), 'input', onFieldInput);
+        listen($('blocks'), 'change', onFieldInput);
+        listen($('blocks'), 'click', onClick);
+        listen($('blocks'), 'change', event => {
             const target = event.target;
             if (target.dataset && target.dataset.fileInputFor) {
                 addFiles(target.dataset.fileInputFor, target.files).then(() => {
@@ -1393,35 +1445,35 @@
             }
         });
 
-        $('palette').addEventListener('click', onClick);
+        listen($('palette'), 'click', onClick);
 
-        $('tab-edit').addEventListener('click', () => setTab('edit'));
-        $('tab-preview').addEventListener('click', () => setTab('preview'));
+        listen($('tab-edit'), 'click', () => setTab('edit'));
+        listen($('tab-preview'), 'click', () => setTab('preview'));
 
-        $('guild-select').addEventListener('change', event => switchGuild(event.target.value));
-        $('mode-classic').addEventListener('click', () => switchFormat('classic'));
-        $('mode-v2').addEventListener('click', () => switchFormat('v2'));
-        $('target-select').addEventListener('change', event => {
+        listen($('guild-select'), 'change', event => switchGuild(event.target.value));
+        listen($('mode-classic'), 'click', () => switchFormat('classic'));
+        listen($('mode-v2'), 'click', () => switchFormat('v2'));
+        listen($('target-select'), 'change', event => {
             state.doc.target.channelId = event.target.value;
             commit();
         });
 
-        $('fixtures-btn').addEventListener('click', () => {
+        listen($('fixtures-btn'), 'click', () => {
             if ($('fixtures-menu').hidden) openFixtures();
             else closeFixtures();
         });
-        $('fixtures-menu').addEventListener('click', event => {
+        listen($('fixtures-menu'), 'click', event => {
             const button = event.target.closest('[data-fixture]');
             if (button) loadFixture(button.dataset.fixture);
         });
 
-        $('copy-v2').addEventListener('click', openLossDialog);
-        $('loss-dialog').addEventListener('close', () => {
+        listen($('copy-v2'), 'click', openLossDialog);
+        listen($('loss-dialog'), 'close', () => {
             if ($('loss-dialog').returnValue === 'confirm') confirmConversion();
         });
 
-        $('retry-save').addEventListener('click', saveNow);
-        $('copy-payload').addEventListener('click', async () => {
+        listen($('retry-save'), 'click', saveNow);
+        listen($('copy-payload'), 'click', async () => {
             const text = JSON.stringify(D.toPayload(state.doc), null, 2);
             try {
                 await navigator.clipboard.writeText(text);
@@ -1431,49 +1483,117 @@
             }
         });
 
-        document.addEventListener('visibilitychange', () => {
+        listen(document, 'visibilitychange', () => {
             if (document.visibilityState === 'hidden') flushSave();
         });
-        window.addEventListener('pagehide', () => flushSave());
-        window.addEventListener('beforeunload', event => {
+        listen(window, 'pagehide', () => flushSave());
+        listen(window, 'beforeunload', event => {
             if (state.save.status === 'dirty' || state.save.status === 'error') {
                 event.preventDefault();
                 event.returnValue = '';
             }
         });
-        window.addEventListener('scroll', () => {
+        listen(window, 'scroll', () => {
             state.scroll[state.mobileTab] = window.scrollY;
         }, { passive: true });
+        listen(window, 'resize', measureTopbar);
     }
 
     // ── toast ────────────────────────────────────────────────────
-    let toastTimer = null;
     function toast(message) {
         const node = $('toast');
+        if (!node) return;
         node.textContent = message;
         node.hidden = false;
         clearTimeout(toastTimer);
         toastTimer = setTimeout(() => { node.hidden = true; }, 2600);
     }
 
-    // ── test/debug surface (read-only) ───────────────────────────
-    window.NeroProto = {
-        payload: () => D.toPayload(state.doc),
-        doc: () => state.doc,
-        issues: () => state.issues.slice(),
-        save: () => Object.assign({}, state.save),
-        tab: () => state.mobileTab,
-        openBlocks: () => Array.from(state.open),
-        attachmentNames: () => D.attachmentsOf(state.doc).map(f => f.name),
-        attachmentBytes: () => state.assets.size,
-        componentCount: () => D.v2Budget(D.toPayload(state.doc)).components,
-        textChars: () => D.v2Budget(D.toPayload(state.doc)).textChars,
-        flush: () => flushSave(),
-        previewSourceHash: () => $('preview').dataset.payloadHash,
-        payloadHash: () => P.hash(JSON.stringify(D.toPayload(state.doc))),
-        previewComponentCount: () => Number($('preview').dataset.componentCount),
-        scrolls: () => Object.assign({}, state.scroll),
-    };
+    // ── dashboard shell integration ──────────────────────────────
+    // The dashboard topbar is sticky and belongs to the shell, not to this
+    // page. Its measured height is published as a custom property so the
+    // editor's sticky header, phone tabs and sticky preview stop just below
+    // it instead of sliding underneath.
+    function measureTopbar() {
+        if (!host) return;
+        const topbar = document.querySelector('.topbar');
+        const height = topbar ? Math.round(topbar.getBoundingClientRect().height) : 0;
+        host.style.setProperty('--ne-topbar-h', (height || 66) + 'px');
+    }
 
-    boot();
+    function init(hostEl, ctx) {
+        if (host) destroy();
+        host = hostEl;
+        root = host.attachShadow({ mode: 'open' });
+        const template = host.querySelector('template');
+        if (!template) throw new Error('nero editor: <template id="nero-editor-shell"> is missing');
+        root.appendChild(template.content.cloneNode(true));
+
+        resetState();
+        state.lockedGuild = Boolean(host.dataset.guildId);
+        if (state.lockedGuild) {
+            const primary = D.GUILDS[0];
+            primary.id = String(host.dataset.guildId);
+            if (host.dataset.guildName) primary.name = host.dataset.guildName;
+        }
+        host.dataset.embedded = '1';
+        delete host.dataset.pane;
+        measureTopbar();
+
+        window.NeroProto = debugSurface();
+        boot();
+        return ctx;
+    }
+
+    function destroy() {
+        bound.slice().forEach(entry => {
+            try { entry[0].removeEventListener(entry[1], entry[2], entry[3]); } catch (error) { /* detached */ }
+        });
+        bound = [];
+        clearTimeout(state.saveTimer);
+        clearTimeout(toastTimer);
+        state.urls.forEach(url => {
+            try { URL.revokeObjectURL(url); } catch (error) { /* already gone */ }
+        });
+        state.urls.clear();
+        if (root) root.innerHTML = '';
+        root = null;
+        if (host) {
+            delete host.dataset.embedded;
+            delete host.dataset.pane;
+            host.style.removeProperty('--ne-topbar-h');
+        }
+        host = null;
+        if (window.NeroProto && window.NeroProto.__neroPreview) delete window.NeroProto;
+        resetState();
+    }
+
+    // ── test/debug surface (read-only) ───────────────────────────
+    function debugSurface() {
+        return {
+            __neroPreview: true,
+            payload: () => D.toPayload(state.doc),
+            doc: () => state.doc,
+            issues: () => state.issues.slice(),
+            save: () => Object.assign({}, state.save),
+            tab: () => state.mobileTab,
+            openBlocks: () => Array.from(state.open),
+            attachmentNames: () => D.attachmentsOf(state.doc).map(f => f.name),
+            attachmentBytes: () => state.assets.size,
+            componentCount: () => D.v2Budget(D.toPayload(state.doc)).components,
+            textChars: () => D.v2Budget(D.toPayload(state.doc)).textChars,
+            flush: () => flushSave(),
+            previewSourceHash: () => $('preview').dataset.payloadHash,
+            payloadHash: () => P.hash(JSON.stringify(D.toPayload(state.doc))),
+            previewComponentCount: () => Number($('preview').dataset.componentCount),
+            scrolls: () => Object.assign({}, state.scroll),
+            guildId: () => state.guildId,
+        };
+    }
+
+    window.NERO = window.NERO || {};
+    window.NERO.pages = window.NERO.pages || {};
+    window.NERO.pages['nero-editor-preview'] = { init: init, destroy: destroy };
+    // Kept for the preview's own tests and for calling init() directly.
+    window.NeroEditorApp = { init: init, destroy: destroy };
 })();

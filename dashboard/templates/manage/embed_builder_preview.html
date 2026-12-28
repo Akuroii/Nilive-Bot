@@ -1,0 +1,157 @@
+{% extends "base.html" %}
+
+{# ═══════════════════════════════════════════════════════════════════════════
+   Message editor — PREVIEW BUILD (page shell only).
+
+   This is the new Nero message editor, rendered inside the real dashboard
+   shell so it can be reviewed where it will live. It is reachable by URL
+   only (nothing links to it), it sends nothing, and it writes no database
+   rows: drafts live in the browser's IndexedDB, per (guild, format).
+
+   What lives here and nowhere else:
+     * the mount point + the page-module declaration
+       (data-page-module + data-page-script) that nav-lifecycle.js uses to
+       load the editor's files IN ORDER and call init(root, ctx);
+     * the editor markup, kept inside <template id="nero-editor-shell">.
+       editor-app.js clones it into a shadow root, together with
+       css/nero-editor.css, so the editor's own tokens and element rules
+       (`*`, `h1`, `.btn`, `.field`) cannot restyle the dashboard around it.
+       A preview must not change the shell it is previewed in.
+     * the guild the draft namespace is keyed by, server-rendered from the
+       session — the same value the two existing builder routes use.
+
+   Access: same permission key as /embed-builder ("embedbuilder"), so the
+   preview never widens who can open the real editor. There is no separate
+   login path: the normal dashboard session is the only way in, exactly like
+   every other page.
+   ═══════════════════════════════════════════════════════════════════════ #}
+
+{% block title %}Embed Builder{% endblock %}
+
+{% block extra_head %}
+<style>
+    /* The editor owns the whole content area, edge to edge: its sticky header
+       sits directly under the dashboard topbar instead of a page padding
+       below it. Scoped with :has() so it stops applying on the next htmx
+       navigation, without touching another page's layout. */
+    #content-area:has(> #nero-editor) { padding: 0; }
+</style>
+{% endblock %}
+
+{% block content %}
+<div id="nero-editor"
+     class="ne-embed"
+     data-page-module="nero-editor-preview"
+     data-guild-id="{{ guild_id or '' }}"
+     data-guild-name="{{ guild_name or '' }}"
+     data-page-script="{{ url_for('static', filename='js/embed/discord-markdown.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-doc.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-fixtures.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-preview.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-draft.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-app.js', v='20261228') }}">
+    <template id="nero-editor-shell">
+        <link rel="stylesheet" href="{{ url_for('static', filename='css/nero-editor.css', v='20261228') }}">
+
+        <a class="skip-link" href="#blocks">Skip to blocks</a>
+
+        <header class="app-header">
+            <div class="brand">
+                <span class="brand-mark" aria-hidden="true">N</span>
+                <div class="brand-text">
+                    <h1>Message editor</h1>
+                    <p class="brand-sub">Preview build · mock data · nothing is sent</p>
+                </div>
+            </div>
+
+            <div class="toolbar">
+                <label class="control">
+                    <span>Server</span>
+                    <select id="guild-select" aria-label="Draft server"></select>
+                </label>
+
+                <div class="mode-switch" role="tablist" aria-label="Message format">
+                    <button type="button" role="tab" id="mode-classic" data-mode="classic" aria-selected="true">Classic</button>
+                    <button type="button" role="tab" id="mode-v2" data-mode="v2" aria-selected="false">Components V2</button>
+                </div>
+
+                <div class="menu-wrap">
+                    <button type="button" id="fixtures-btn" class="btn ghost" aria-expanded="false" aria-controls="fixtures-menu">Fixtures</button>
+                    <div id="fixtures-menu" class="menu" hidden></div>
+                </div>
+
+                <button type="button" id="copy-v2" class="btn secondary">Copy Classic to V2</button>
+            </div>
+        </header>
+
+        <div class="mobile-tabs" role="tablist" aria-label="Editor panes">
+            <button type="button" role="tab" id="tab-edit" data-pane="edit" aria-selected="true" aria-controls="pane-edit">Edit</button>
+            <button type="button" role="tab" id="tab-preview" data-pane="preview" aria-selected="false" aria-controls="pane-preview">Preview</button>
+        </div>
+
+        <main class="layout">
+            <section class="pane pane-edit is-active" id="pane-edit" role="tabpanel" aria-labelledby="tab-edit">
+                <div class="pane-head">
+                    <div>
+                        <h2>Blocks</h2>
+                        <p class="hint" id="scope-hint">Message, top to bottom. Every block edits in place.</p>
+                    </div>
+                    <p class="budget" id="budget"></p>
+                </div>
+
+                <div id="blocks" class="blocks" aria-live="off"></div>
+
+                <nav class="palette" id="palette" aria-label="Add a block"></nav>
+
+                <div class="target">
+                    <label class="control">
+                        <span>Send to <em>(mock — nothing is sent)</em></span>
+                        <select id="target-select"></select>
+                    </label>
+                </div>
+            </section>
+
+            <aside class="pane pane-preview" id="pane-preview" role="tabpanel" aria-labelledby="tab-preview">
+                <div class="preview-head">
+                    <div class="preview-title">
+                        <h2>Preview</h2>
+                        <span class="badge">Approximate</span>
+                    </div>
+                    <p class="hint">Rendered from the serialized payload — what sending would later use.</p>
+                    <div class="issues" id="issues" aria-live="polite"></div>
+                </div>
+
+                <div class="preview-mount" id="preview"></div>
+
+                <details class="payload">
+                    <summary>Serialized payload</summary>
+                    <div class="payload-actions">
+                        <button type="button" class="btn ghost small" id="copy-payload">Copy JSON</button>
+                        <span class="hint" id="payload-meta"></span>
+                    </div>
+                    <pre id="payload-json"></pre>
+                </details>
+            </aside>
+        </main>
+
+        <footer class="statusbar">
+            <span class="dot" id="save-dot" aria-hidden="true"></span>
+            <span id="save-status" role="status" aria-live="polite">Loading draft…</span>
+            <button type="button" class="btn small secondary" id="retry-save" hidden>Retry save</button>
+            <span class="statusbar-right" id="draft-meta"></span>
+        </footer>
+
+        <dialog id="loss-dialog" aria-labelledby="loss-title">
+            <form method="dialog" class="dialog-card">
+                <h2 id="loss-title">Copy Classic to Components V2</h2>
+                <p>A new V2 draft is created. The Classic draft is left untouched.</p>
+                <h3>What changes</h3>
+                <ul id="change-list"></ul>
+                <h3>What is lost</h3>
+                <ul id="loss-list"></ul>
+                <div class="dialog-actions">
+                    <button value="cancel" class="btn ghost" id="loss-cancel">Cancel</button>
+                    <button value="confirm" class="btn primary" id="loss-confirm">Create V2 draft</button>
+                </div>
+            </form>
+        </dialog>
+
+        <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+    </template>
+</div>
+{% endblock %}

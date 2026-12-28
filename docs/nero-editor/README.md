@@ -1,14 +1,17 @@
-# Nero message editor — audit + interactive prototype
+# Nero message editor — audit + preview build
 
-Status: **prototype only, awaiting approval.** Nothing is merged, deployed or
+Status: **preview build, awaiting approval.** Nothing is merged, deployed or
 opened as a pull request. The old editor (`/embed-builder`), its template,
-`embed-composer.js` and every backend route are **unchanged**; the prototype is
-not in the navigation and writes nothing to the database.
+`embed-composer.js` and every backend route are **unchanged**; `base.html`,
+the login page and every production route are **unchanged** too. The new page
+is reachable by URL only (it is not in the navigation), it sends nothing and
+it writes no database rows.
 
 Recorded tree: `main` at `3426c8fa2c76b075e86a48455ae0651514666a05`
-(branch `arena/c13682d3-nilive-bot`, branched from that commit).
-`git status` before the work: clean; after it: only the new directories
-`prototype/` and `docs/nero-editor*/`.
+(branch `arena/c13682d3-nilive-bot`, branched from that commit), plus
+`b9ce969` (audit + standalone prototype) and the commit that follows it
+(this preview build). `git status` was clean before that commit; the paths it
+adds are listed below.
 
 ## What is in this folder
 
@@ -18,39 +21,88 @@ Recorded tree: `main` at `3426c8fa2c76b075e86a48455ae0651514666a05`
 | `docs/nero-editor-audit/02-module-reuse.md` | Reuse/replace decision for every `dashboard/static/js/embed/*` module |
 | `docs/nero-editor-audit/03-document-model.md` | Classic vs Components V2, one envelope, extension of `model.js` |
 | `docs/nero-editor-audit/04-known-traps.md` | The traps, verified on this HEAD, with file:line evidence |
-| `docs/nero-editor/screenshots/` | 1440 / 390 / 320 screenshots from the acceptance run |
-| `prototype/nero-editor/` | The prototype: static page, mock data, IndexedDB drafts, tests |
+| `docs/nero-editor/screenshots/` | 1440 / 390 / 320 screenshots from the acceptance run, taken inside the dashboard |
+| `prototype/nero-editor/tests/` | The Playwright acceptance suite (+ its `pixel.png` fixture) |
+
+The editor itself lives in the dashboard now — it is a real page, not a
+standalone file:
+
+| Path | What it is |
+| --- | --- |
+| `dashboard/templates/manage/embed_builder_preview.html` | The page: mount point, page-module declaration, editor markup in a `<template>` |
+| `dashboard/static/js/embed/nero/editor-doc.js` | Document model, block types, serialization, validation, Classic→V2 |
+| `dashboard/static/js/embed/nero/editor-fixtures.js` | The mock fixtures (classic, role buttons, action menus, nested 40, …) |
+| `dashboard/static/js/embed/nero/editor-preview.js` | Renders **only** the serialized payload |
+| `dashboard/static/js/embed/nero/editor-draft.js` | IndexedDB drafts: per (guild, format), attachment bytes included |
+| `dashboard/static/js/embed/nero/editor-app.js` | Page module: mounts the editor into a shadow root, `init`/`destroy` |
+| `dashboard/static/css/nero-editor.css` | The editor's own sheet, loaded **inside** that shadow root |
+| `scripts/run_preview_server.py` | Local launcher: throw-away DB + the project's env-gated review login |
 
 ## Run it
 
 ```bash
-python prototype/nero-editor/serve.py --port 8123
-# → http://localhost:8123/prototype/nero-editor/index.html
+python scripts/run_preview_server.py --port 8111
+# 1) http://127.0.0.1:8111/demo-login            <- creates the review session
+# 2) http://127.0.0.1:8111/embed-builder/preview <- the editor
 ```
 
-No Flask, no bot token, no database, no network calls. The page loads the
-repository's real `dashboard/static/js/embed/discord-markdown.js` (unchanged)
-from the repo root, which is why the server is rooted at the repository.
+The launcher does three things and nothing else: it points `DATABASE_PATH` at
+a **temp** SQLite file, seeds one guild plus one manual `owner` grant for a
+fixed demo reviewer, and starts the real Flask app. It sets
+`DASHBOARD_DEMO_LOGIN=1`, which is the dashboard's **existing** env-gated
+local review login (`/demo-login` is a 404 unless that flag is set; the same
+route `scripts/preview_minigames_dashboard.py` uses). That is a dev-script
+flag, not a new login page and not an auth bypass in the product.
+
+The page itself is a normal dashboard page: it sits behind the normal session
+and `@require_page("embedbuilder")` — the same permission key as
+`/embed-builder` and `/embed-builder/v2`. An anonymous visit redirects to the
+real login page (asserted in the suite). The route reads no query string and
+writes nothing.
 
 ### Open it on your phone
 
 Same Wi-Fi:
 
-1. `python prototype/nero-editor/serve.py --port 8123 --host 0.0.0.0`
+1. `python scripts/run_preview_server.py --port 8111 --host 0.0.0.0`
 2. Find the computer's LAN address (`ip addr` / `ipconfig`).
-3. On the phone: `http://<that-ip>:8123/prototype/nero-editor/index.html`
+3. On the phone: `http://<that-ip>:8111/demo-login`, then
+   `http://<that-ip>:8111/embed-builder/preview`.
 
-Arena live preview: the local server started for this session is bound to
-`0.0.0.0:8123`; the session's preview URL serves the same page
-(`https://8123-<sandbox>.e2b.app/prototype/nero-editor/index.html`). The page
-uses only relative URLs, so it works behind that proxy unchanged.
+Arena live preview: the server started for this session is bound to
+`0.0.0.0:8111`, so the session's preview URL serves the same page
+(`https://8111-<sandbox>.e2b.app/embed-builder/preview`). Use `/demo-login`
+first — the session cookie is per browser, so it must be created there.
 
-Phone behaviour to look for: **Edit/Preview** tabs under the toolbar (one pane
+Phone behaviour to look for: **Edit/Preview** tabs under the topbar (one pane
 at a time), the tab's scroll position is restored when you come back, and the
-block you had open stays open. The header scrolls away so the tabs are always
-reachable.
+block you had open stays open. The editor header scrolls away on phones; the
+tabs stick directly under the dashboard's own topbar.
 
-## What the prototype does
+## Why it looks like it belongs (and why that is safe)
+
+- The page extends `base.html`, so the sidebar, topbar, command palette, CSRF
+  token, guild badge and theme are the real ones. Only the content area is the
+  editor's, edge to edge (`#content-area:has(> #nero-editor) { padding: 0 }`).
+- The editor's markup and CSS are contained in a **shadow root**
+  (`editor-app.js` clones `<template id="nero-editor-shell">` and appends
+  `nero-editor.css`). The editor ships its own tokens and element rules (`*`,
+  `h1`, `.btn`, `.field`); without that boundary, previewing it would restyle
+  the dashboard around it. The suite asserts the sheet never appears in the
+  dashboard document.
+- The dashboard topbar's measured height is published to the host as
+  `--ne-topbar-h`, so the editor's sticky header, phone tabs and sticky
+  preview stop just below it instead of sliding underneath.
+- Mounting goes through `nav-lifecycle.js` (`data-page-module` +
+  `data-page-script`), the same mechanism `message_builder.html` and
+  `shopdesigner.html` use, so htmx navigation mounts and destroys the page
+  properly. `destroy()` removes every listener, timer and object URL and
+  empties the shadow root.
+- Containment is a preview-stage decision. Production integration inlines the
+  same markup and sheet behind the same page module with a scoped selector
+  prefix (see "Next step").
+
+## What the preview build does
 
 - **Desktop:** one list of blocks edited inline + one sticky preview. No third
   column, no inspector.
@@ -72,12 +124,12 @@ reachable.
 - **Limits enforced**: 40 components, 4000 text characters, 10 top-level
   components, legal nesting, plus the classic limits (2000 content, 10 embeds,
   6000 embed characters, 5 rows, 25 buttons, 25 options, 10 attachments).
-- **Draft autosave per (server, format)**, including attachment bytes; the
-  status bar names the failure and offers **Retry save**.
+- **Draft autosave per (session guild, format)**, including attachment bytes;
+  the status bar names the failure and offers **Retry save**.
 - **Copy Classic to V2** creates a *new* draft and lists what changes and what
   is lost; the Classic draft is untouched (asserted).
 
-## Prototype acceptance tests
+## Preview acceptance tests
 
 ```bash
 python -m venv .venv && . .venv/bin/activate
@@ -85,21 +137,37 @@ pip install playwright
 python -m playwright install chromium          # skipped in this sandbox, see below
 
 CHROMIUM_EXECUTABLE=/path/to/chromium \
-  python prototype/nero-editor/tests/test_prototype.py
+  python prototype/nero-editor/tests/test_preview.py
 ```
+
+The suite starts `scripts/run_preview_server.py` itself on
+`NERO_PREVIEW_PORT` (default 8137), logs in through `/demo-login`, and reuses
+that cookie for every context. It checks, at 1440 / 390 / 320:
+
+- **shell:** anonymous visit → `/login`; 200 in place; topbar title; sidebar
+  present; editor mounted with no `data-page-error`; shadow root present; the
+  editor sheet absent from `document.styleSheets`; published topbar height
+  matches the real one; no script errors; the draft is keyed by the session
+  guild;
+- **desktop:** load, inline edit → payload, move up/down, Action Menu
+  settings, 40-component V2 fixture (40/40 components, 0 issues, `flags`
+  32768, blocks collapsed), nested edit, validation over 40, Classic → V2 copy
+  with losses and an untouched Classic draft, save failure + Retry;
+- **390/320:** one pane at a time, tab switch keeps scroll and the open block,
+  refresh restores text **and** attachment bytes, no horizontal overflow.
 
 Exact command used here (this sandbox has no browser; see the note below):
 
 ```bash
-LD_LIBRARY_PATH=/tmp/nssstub .venv/bin/python prototype/nero-editor/tests/test_prototype.py
-# 56 passed, 0 failed   — exit 0, ~45 s
+LD_LIBRARY_PATH=/tmp/nssstub .venv/bin/python prototype/nero-editor/tests/test_preview.py
+# 66 passed, 0 failed   — exit 0, ~53 s
 ```
 
-The run covers 1440×1000, 390×844 and 320×720: load, inline edit → payload,
-move up/down, tab switch with scroll retention, refresh with text **and**
-attachment bytes restored, 40-component fixture, validation over 40, Classic →
-V2 copy, save failure + retry, and `scrollWidth <= innerWidth` in both panes at
-every width.
+One implementation detail the shell forced: Playwright's
+`page.wait_for_function` compiles its predicate with `eval()`, which the
+dashboard's CSP blocks (no `'unsafe-eval'`). The suite polls with
+`page.evaluate` instead (`wait_expr()`), and the editor itself is written
+without `eval`/`new Function` for the same reason.
 
 ### Browser note (this sandbox only)
 
@@ -118,8 +186,8 @@ needs only `CHROMIUM_EXECUTABLE` and a real Chromium. Nothing was added to
 ## Existing repository tests (unchanged by this work)
 
 ```bash
-python scripts/run_python_tests.py -j 4 --timeout 300     # full Python suite
-npm test                                                  # JS harnesses
+.venv/bin/python scripts/run_python_tests.py -j 4 --timeout 300   # full Python suite
+npm test                                                          # JS harnesses
 ```
 
 Results recorded on this tree (details and deviations below):
@@ -127,34 +195,42 @@ Results recorded on this tree (details and deviations below):
 - **Python suite** — command as above, exit code **1**:
 
   ```
-  199 files | skipped 2 | passed 178 | known failing 17 | NEW failing 2 | remaining 0
-    NEW fail: tests/test_command_groups.py
-    NEW fail: tests/test_supervisor_start_sh.py
+  199 files | skipped 2 | passed 177 | known failing 17 | NEW failing 3 | remaining 0
+    NEW timeout: tests/test_background_task_lifecycle.py
+    NEW fail:    tests/test_command_groups.py
+    NEW fail:    tests/test_supervisor_start_sh.py
   ```
+
+  (Run the runner with the **venv** interpreter: with the bare `python` on
+  `PATH` every pytest-style file reports "No module named pytest".)
 
 - **`npm test`** (with `.venv` active, jsdom installed) — exit code **1**:
   `40 harness(es), 1 failure(s): scripts/test_dashboard_streak_prestige_mvp.js`,
   which `docs/TESTING.md` lists as failing on `main` already.
 
-Both "NEW" Python failures are environment, not product or prototype failures:
+All three "NEW" Python results are environment/timing, not product or preview
+failures — each one passes alone on this same tree:
 
+- `tests/test_background_task_lifecycle.py` **passes alone in 3.7 s** (`-j 1`);
+  under `-j 4` it sat behind the 200-second suites and hit the 300 s timeout.
 - `tests/test_supervisor_start_sh.py` **passes alone** (6 tests OK; exit 0) and
   through the runner with `-j 1`; it only failed under `-j 4`, i.e. a
   parallel-execution flake while it drives real `start.sh` subprocesses.
 - `tests/test_command_groups.py` needs a real history (`git show d8402387…`)
-  and this clone has exactly one commit, so the object does not exist. The
-  failure reproduces alone and is documented as a requirement in
-  `docs/TESTING.md`. No test file was edited; the work adds only new
-  `prototype/` and `docs/` paths.
+  and this clone has one commit, so the object does not exist. The failure
+  reproduces alone and is documented as a requirement in `docs/TESTING.md`.
 
-The remaining 17 failures are the files marked `known` in
-`scripts/test_expectations.txt` (same set `docs/TESTING.md` records for
-`main`). No test file was edited and no existing file changed.
+No test file was edited to pass, and no existing page, template, module or
+route changed behaviour: the work adds one route, one template, one stylesheet,
+five editor modules, one dev script and the tests/screenshots.
 
 ## Screenshots
 
+All of them are the real page inside the dashboard shell (sidebar + topbar).
+
 | File | Shows |
 | --- | --- |
+| `10-inapp-shell.png` | 1440: the empty editor in the shell, topbar/sticky offsets |
 | `01-desktop-classic-editor.png` | 1440: classic draft, text block open, preview from payload |
 | `02-desktop-role-buttons.png` | 1440: role-button block with every setting + panel modes |
 | `03-desktop-action-menu.png` | 1440: Action Menu options and Action Sets |
@@ -173,26 +249,31 @@ boxes in the screenshots; the payload and layout are unaffected.
 1. **Discord acceptance of the V2 payload.** Nothing was sent. The payload
    follows the documented component ids for Container/Section/TextDisplay/
    MediaGallery/Separator/ActionRow, but **Collapsible's type number, label
-   field and collapse semantics are an assumption** (`doc.js` `T.COLLAPSIBLE`),
-   and no live Discord call validated the tree.
+   field and collapse semantics are an assumption** (`editor-doc.js`
+   `T.COLLAPSIBLE`), and no live Discord call validated the tree.
 2. **Overflow select** is not modelled (no public component table was
    consulted; discord.py 2.7.1 has neither Collapsible nor Overflow).
 3. **Custom-id rewrite for V2** is designed (keep the post-send PATCH away
    from the tree) but not implemented — there is no send path.
-4. **Attachment upload to Discord** is not exercised; the prototype only
+4. **Attachment upload to Discord** is not exercised; the preview only
    persists bytes locally.
 5. **Undo/redo, template CRUD, JSON import, emoji/mention pickers** are not in
-   the prototype (listed as out of scope in the parity table).
+   the preview (listed as out of scope in the parity table).
 6. **A11y and phone checks** are automated only for the tested paths
    (tabs, scroll, overflow); no screen-reader or real-device pass was run.
-7. **The old editor's phone defect** is verified by code inspection at HEAD;
+7. **Real Discord guild data** is not used: role/channel lists are the mock
+   fixtures, clearly labelled. Only the guild id/name come from the session
+   and the database.
+8. **The old editor's phone defect** is verified by code inspection at HEAD;
    the originally cited commit `c8afe31` is not present in this clone.
-8. **Production performance** of a 40-component document in the real v2 page
-   was not measured; the prototype is a static page.
+9. **htmx navigation** into and out of the page is exercised only by the page
+   module lifecycle (`init`/`destroy` are wired through `nav-lifecycle.js`);
+   the click-through path was not scripted.
 
 ## Next step
 
 Stage B stops here. Production integration (send route with raw REST JSON for
 V2, per-message error handling in `restore_views`, `allowed_mentions`,
-`normalize_template_doc` discriminator, reusing `drafts.js`+`asset-store.js`)
-is a separate task and needs explicit approval.
+`normalize_template_doc` discriminator, reusing `drafts.js`+`asset-store.js`,
+and moving this markup out of the shadow root behind a scoped page class) is a
+separate task and needs explicit approval.
