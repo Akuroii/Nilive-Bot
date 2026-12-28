@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
 """Local server for the new message editor's preview build.
 
-The page (`/embed-builder/preview`) is public on purpose: it is a review
-artefact, it needs no session, no OAuth and no Discord account, and it reads no
-database row, sends nothing and stores nothing. This launcher only gives the
-Flask app the environment it refuses to boot without, against a throw-away
-database, so the page can be opened on a review box or in a sandboxed preview.
+Discord OAuth cannot complete on a review box or inside a sandboxed preview
+(discord.com refuses the connection), so this launcher makes the whole
+dashboard reachable with NO login:
 
-What it does:
-  1. points DATABASE_PATH at a temp SQLite file (never production data);
-  2. supplies SECRET_KEY / OWNER_ID (required at import time) and removes real
-     credentials from the environment;
-  3. initialises the empty schema and starts the unmodified Flask app.
+  1. a throw-away SQLite database (temp directory by default) with one guild
+     and one manual `owner` grant for a fixed preview reviewer — the normal
+     permission path, not a code-level bypass;
+  2. a preview-only `before_request` hook, added to the app object HERE (never
+     in dashboard/), that silently creates the session that hook would need:
+     the preview reviewer in the preview guild. So `/`, `/members`, the
+     editor — every page just opens;
+  3. the unmodified Flask app.
+
+Nothing in `dashboard/` is bypassed: `require_page`, `login_required` and the
+CSRF checks all still run, and a plain `dashboard.app` (without this hook)
+still redirects every page to /login — the acceptance suite asserts exactly
+that in a clean subprocess.
 
 It deliberately does NOT enable the dashboard's local review login
 (`DASHBOARD_DEMO_LOGIN`) — there is no login page on this path at all.
@@ -20,21 +26,27 @@ Run:
     python3 scripts/run_preview_server.py [--port 8111] [--host 0.0.0.0]
 
 Then open:
-    http://127.0.0.1:8111/embed-builder/preview
+    http://127.0.0.1:8111/                              (the dashboard)
+    http://127.0.0.1:8111/embed-builder/preview         (the new editor)
 """
 from __future__ import annotations
 
 import argparse
 import asyncio
 import os
+import sqlite3
 import sys
 import tempfile
+import time
+from datetime import datetime, timezone
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.dirname(_HERE)
 sys.path.insert(0, _ROOT)
 
 OWNER_ID = 900000000000000001
+PREVIEW_USER = 900000000000000002
+PREVIEW_GUILD = 900000000000000003
 
 
 def prepare_environment(db_path: str) -> None:
@@ -56,6 +68,56 @@ def prepare_environment(db_path: str) -> None:
         os.environ.pop(name, None)
 
 
+def seed_preview_guild(db_path: str) -> None:
+    """One guild + one manual owner grant — the same rows an invited owner
+    would have, so `require_page` resolves a real level with no bypass."""
+    now = datetime.now(timezone.utc).isoformat()
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            """INSERT OR REPLACE INTO bot_guilds
+               (guild_id, name, icon, owner_id, member_count, synced_at)
+               VALUES (?, ?, NULL, ?, ?, ?)""",
+            (PREVIEW_GUILD, "Nero Preview Server", PREVIEW_USER, 24, now))
+        conn.execute(
+            """INSERT OR IGNORE INTO dashboard_users
+               (guild_id, user_id, permission_level, added_by, added_by_name,
+                enabled, added_at)
+               VALUES (?, ?, 'owner', ?, 'preview-build', 1, ?)""",
+            (PREVIEW_GUILD, PREVIEW_USER, PREVIEW_USER, now))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def install_preview_session(app) -> None:
+    """Create the review session for every request that lacks one.
+
+    This hook lives in the launcher, not in dashboard/: the product's guards
+    are untouched, and an app imported without this file behaves exactly as
+    before. A browser that opens any URL lands signed in as the preview
+    reviewer in the preview guild.
+    """
+    from flask import request, session
+    from dashboard.auth import create_session
+    from dashboard.permissions import set_session_guild
+
+    @app.before_request
+    def _preview_session():                      # pragma: no cover - dev only
+        if request.path.startswith("/static/"):
+            return None
+        user = session.get("user") or {}
+        if user.get("id") == PREVIEW_USER and time.time() < session.get("expires_at", 0):
+            return None
+        create_session({
+            "id": PREVIEW_USER,
+            "username": "Preview reviewer",
+            "avatar": None,
+        })
+        set_session_guild(PREVIEW_GUILD)
+        return None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--port", type=int, default=8111)
@@ -74,15 +136,19 @@ def main() -> int:
 
     from database import init_db            # noqa: E402  (env must be set first)
     asyncio.run(init_db())
+    seed_preview_guild(db_path)
 
     from dashboard.app import app           # noqa: E402
+    install_preview_session(app)
 
     print("=" * 72)
-    print("Nero message editor — preview build")
+    print("Nero dashboard + message editor — preview build")
     print(f"  database : {db_path} (throw-away)")
+    print(f"  reviewer : {PREVIEW_USER} (preview session, no login page)")
     print()
-    print("  open the editor (no login, no account needed):")
-    print(f"    http://127.0.0.1:{args.port}/embed-builder/preview")
+    print("  open (no login, no account, no Discord):")
+    print(f"    http://127.0.0.1:{args.port}/                           (dashboard)")
+    print(f"    http://127.0.0.1:{args.port}/embed-builder/preview      (new editor)")
     print()
     print("  Nothing is sent and no production data is touched.")
     print("=" * 72)

@@ -7,20 +7,29 @@ the login page and every production route are **unchanged** too. The new page
 is reachable by URL only (it is not in the navigation), it sends nothing and
 it writes no database rows.
 
-Access is deliberately different from every other page, in two steps:
+No login is needed anywhere in the preview environment — Discord OAuth cannot
+complete on a review box (discord.com refuses the connection), so the launcher
+makes the whole dashboard reachable:
 
-- the route is **only registered when `NERO_PREVIEW_BUILD=1`** — the launcher
-  sets it. Without the flag `/embed-builder/preview` does not exist at all, so
-  the dashboard keeps its "every page is behind a permission check" invariant
-  (the route audit in `tests/test_dashboard_developer_gate.py` walks `url_map`
-  and is right to demand it — that test passes unchanged);
-- when registered it has **no `@require_page`**, so it opens by URL with no
-  account and no Discord OAuth round-trip. Every other page keeps its gate
-  (asserted in the suite: `/`, `/embed-builder` and `/members` still redirect
-  to `/login`).
+- the launcher adds a preview-only `before_request` hook **to the app object it
+  starts** (never in `dashboard/`): any request without a session gets one, as
+  a fixed "Preview reviewer" with a seeded manual `owner` grant in the seeded
+  preview guild. `/`, `/members`, `/embed-builder`, the editor — everything
+  just opens;
+- the editor route is **only registered when `NERO_PREVIEW_BUILD=1`** (the
+  launcher sets it) and has no `@require_page`, so `/embed-builder/preview`
+  works even if a session is somehow missing. Without the flag the route does
+  not exist at all, which keeps the dashboard's "every page is behind a
+  permission check" invariant (the route audit in
+  `tests/test_dashboard_developer_gate.py` walks `url_map` and is right to
+  demand it — that test passes unchanged);
+- none of the real guards were touched. The suite proves it in a clean
+  subprocess: the same app imported **without** the launcher's hook still
+  sends `/`, `/embed-builder` and `/members` to `/login`.
 
-Before this editor becomes the real `/embed-builder`, that route goes back
-behind `require_page("embedbuilder")` or is removed — see "Next step".
+Before this editor becomes the real `/embed-builder`, the route goes back
+behind `require_page("embedbuilder")` or is removed, and the preview hook
+stays out of the deployment — see "Next step".
 
 Recorded tree: `main` at `3426c8fa2c76b075e86a48455ae0651514666a05`
 (branch `arena/c13682d3-nilive-bot`, branched from that commit), plus
@@ -57,20 +66,24 @@ standalone file:
 
 ```bash
 python scripts/run_preview_server.py --port 8111
-# → http://127.0.0.1:8111/embed-builder/preview
+# dashboard: http://127.0.0.1:8111/
+# editor:    http://127.0.0.1:8111/embed-builder/preview
 ```
 
-No login step, no account, no Discord OAuth. The launcher only gives the app
-the environment it refuses to boot without: `DATABASE_PATH` pointing at a
-**temp** SQLite file, `SECRET_KEY`/`OWNER_ID`, real credentials stripped, then
-`init_db()` and the unmodified Flask app. It also sets `NERO_PREVIEW_BUILD=1`,
-which registers the preview route (off by default; see the access note above).
-It deliberately does **not** enable the dashboard's local review login
-(`DASHBOARD_DEMO_LOGIN` stays off, so `/demo-login` is a 404).
+No login step, no account, no Discord OAuth, no cookie to arrange. The
+launcher gives the app the environment it refuses to boot without
+(`DATABASE_PATH` at a **temp** SQLite file, `SECRET_KEY`/`OWNER_ID`, real
+credentials stripped), seeds one guild + one manual owner grant, calls
+`init_db()`, installs the preview session hook, and starts the unmodified
+Flask app. It also sets `NERO_PREVIEW_BUILD=1` for the editor route (off by
+default; see the access note above). It deliberately does **not** enable the
+dashboard's local review login (`DASHBOARD_DEMO_LOGIN` stays off, so
+`/demo-login` is a 404).
 
 Running the page inside your own dashboard instead: start it with
 `NERO_PREVIEW_BUILD=1` in the environment and open
-`/embed-builder/preview` — signed in, it then uses your real guild id and name.
+`/embed-builder/preview` after your normal login — it then uses your real
+guild id and name.
 
 Without a session the page renders a fixed preview guild
 (`Nero Preview Server`, id `900000000000000003`) and a "Preview reviewer /
@@ -163,12 +176,13 @@ The suite starts `scripts/run_preview_server.py` itself on
 `NERO_PREVIEW_PORT` (default 8137) with no cookies in any context, so every
 check runs as a signed-out visitor. It checks, at 1440 / 390 / 320:
 
-- **shell:** opens with **no session at all** (no redirect); `/`,
-  `/embed-builder` and `/members` still redirect to `/login`; `/demo-login`
-  404; topbar title; sidebar present; editor mounted with no
-  `data-page-error`; shadow root present; the editor sheet absent from
-  `document.styleSheets`; published topbar height matches the real one; no
-  script errors; the draft is keyed by the preview guild;
+- **shell:** opens with **no session at all** (no redirect); so do `/`,
+  `/members` and the old `/embed-builder`; `/demo-login` is 404; and a plain
+  `dashboard.app` imported without the launcher's hook still redirects all
+  three to `/login` (clean subprocess); topbar title; sidebar present; editor
+  mounted with no `data-page-error`; shadow root present; the editor sheet
+  absent from `document.styleSheets`; published topbar height matches the real
+  one; no script errors; the draft is keyed by the preview guild;
 - **desktop:** load, inline edit → payload, move up/down, Action Menu
   settings, 40-component V2 fixture (40/40 components, 0 issues, `flags`
   32768, blocks collapsed), nested edit, validation over 40, Classic → V2 copy
@@ -180,7 +194,7 @@ Exact command used here (this sandbox has no browser; see the note below):
 
 ```bash
 LD_LIBRARY_PATH=/tmp/nssstub .venv/bin/python prototype/nero-editor/tests/test_preview.py
-# 71 passed, 0 failed   — exit 0, ~54 s
+# 74 passed, 0 failed   — exit 0, ~54 s
 ```
 
 One implementation detail the shell forced: Playwright's

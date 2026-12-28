@@ -5,8 +5,10 @@ This is the SAME suite the standalone prototype had, retargeted at the real
 dashboard page (`/embed-builder/preview`), plus the shell-integration checks
 that make it a preview you can rely on:
 
-  shell   · the preview opens with NO session at all (it is the one public
-            review page), and the rest of the dashboard is still guarded
+  shell   · the preview opens with NO session at all; in the preview
+            environment the rest of the dashboard does too (the launcher
+            installs a review session), while a plain dashboard.app still
+            redirects every page to /login — checked in a clean subprocess
           · it renders INSIDE the dashboard shell (sidebar, topbar title)
           · the editor's CSS/markup are contained in a shadow root — nothing
             leaks into the dashboard document, and the topbar height reaches
@@ -116,6 +118,39 @@ def shot(page, name: str, full_page: bool = False) -> None:
     print(f"[shot] {os.path.relpath(path, REPO_ROOT)}")
 
 
+GUARD_PROBE = """
+import os, sys
+sys.path.insert(0, os.environ["NERO_PROBE_ROOT"])
+from dashboard.app import app
+client = app.test_client()
+for path in ("/", "/embed-builder", "/members"):
+    response = client.get(path, follow_redirects=False)
+    print("PROBE", path, response.status_code, response.headers.get("Location", ""))
+"""
+
+
+def guard_statuses() -> dict:
+    """Status/Location for guarded pages on an app imported WITHOUT the
+    launcher's preview-session hook — the exact thing the preview must not
+    change. Runs in its own process so this suite's env cannot mask it."""
+    import tempfile
+    env = dict(os.environ)
+    env.pop("NERO_PREVIEW_BUILD", None)
+    env.pop("DASHBOARD_DEMO_LOGIN", None)
+    env["NERO_PROBE_ROOT"] = REPO_ROOT
+    env["SECRET_KEY"] = "preview-probe-secret-0123456789abcdefghij"
+    env["OWNER_ID"] = "900000000000000001"
+    env["DATABASE_PATH"] = os.path.join(tempfile.mkdtemp(prefix="nero_probe_"), "probe.db")
+    out = subprocess.run([sys.executable, "-c", GUARD_PROBE], cwd=REPO_ROOT,
+                         env=env, capture_output=True, text=True, timeout=180)
+    found = {}
+    for line in out.stdout.splitlines():
+        if line.startswith("PROBE "):
+            _, path, status, location = line.split(" ", 3)
+            found[path] = (int(status), location.strip())
+    return found
+
+
 def shadow_eval(page, body: str):
     """Run `body` with `root` bound to the editor's shadow root.
 
@@ -178,15 +213,23 @@ def shell_suite(browser) -> None:
     page.wait_for_selector("#palette .palette-btn")
     check("shell: the anonymous page still mounts the editor",
           page.evaluate(f"!!document.getElementById('{HOST_ID}').shadowRoot"))
-    # ...while every real page keeps its own gate, which is the part that
-    # matters: removing the gate here must not remove it anywhere else.
-    for guarded in ("/", "/embed-builder", "/members"):
-        page.goto(BASE + guarded, wait_until="domcontentloaded")
-        check(f"shell: {guarded} is still redirected to the login page",
-              page.url.rstrip("/").endswith("/login"), page.url)
+    # ...and so does the rest of the dashboard in this environment: Discord
+    # OAuth cannot complete here, so the launcher installs a review session.
+    for opened in ("/", "/members", "/embed-builder"):
+        page.goto(BASE + opened, wait_until="domcontentloaded")
+        check(f"shell: the preview environment opens {opened} without a login",
+              urllib.parse.urlparse(page.url).path == opened, page.url)
     review_login = context.request.get(BASE + "/demo-login")
     check("shell: no local review login route is exposed by the launcher",
           review_login.status == 404, str(review_login.status))
+
+    # The guards themselves are untouched: the same app, imported WITHOUT the
+    # launcher's review-session hook, still sends every page to /login.
+    guard = guard_statuses()
+    for guarded in ("/", "/embed-builder", "/members"):
+        status, location = guard.get(guarded, (None, ""))
+        check(f"shell: a plain dashboard still redirects {guarded} to /login",
+              status == 302 and "/login" in location, f"{status} {location}")
 
     context = new_context(browser, {"width": 1440, "height": 1000})
     page = context.new_page()
