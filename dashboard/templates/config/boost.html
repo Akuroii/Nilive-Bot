@@ -92,7 +92,7 @@
     <div class="card-title"><svg class="card-title-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#nero-i-info"></use></svg> How Boost Roles Work</div>
     <div style="display:flex;flex-direction:column;gap:10px;font-size:13px;color:var(--text2);">
         <div>• A new boost session earns the <strong>1st boost role</strong>. Nero uses boost messages in the System Messages Channel to verify the <strong>2nd boost role</strong>.</div>
-        <div>• If you remove a custom reward, Nero won’t restore it in the same boost session, even after a restart. For existing boosters, missing roles without a delivery record need manual review.</div>
+        <div>• If a delivered reward role is removed while the member still qualifies, Nero restores it in the same boost session (also after a restart) and warns the configured warning channel. A member with an active boost and no delivery record receives the 1st boost role; the 2nd boost role is only given when Nero can verify it.</div>
         <div>• <strong>Discord API limitation:</strong> Discord does not send bot events when a member drops from 2 boosts to 1 while still boosting, so the 2nd boost role stays until all of their boosts end; boosters whose historical system messages are unavailable or deleted are kept as unknown rather than guessed</div>
         <div>• When all boosts end, Nero clears that session’s boost messages from its ledger. Auto-remove only takes away roles the member no longer owns through another feature.</div>
         <div>• Color roles are managed via <strong>/boostcolor</strong> and <strong>Reaction Roles</strong> with the booster_only flag</div>

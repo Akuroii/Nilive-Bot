@@ -216,7 +216,7 @@
                 <div class="form-group">
                     <label class="form-label">Send to channel or thread</label>
                     <select class="nero-channel-picker form-input" id="eb-send-channel" data-channels-threads="1" data-allowed-channel-types="0,5,10,11,12" data-channel-resolve="1"></select>
-                    <div class="text-muted text-sm" style="margin-top:6px;">Only text/news channels and threads can be sent to. If a destination isn't listed, type or paste its ID into the search and choose “Use this ID”. Archived threads reopen when sent to, and archive again after 7 days without messages.</div>
+                    <div class="text-muted text-sm" style="margin-top:6px;">Only text/news channels and threads can be sent to. If a destination isn't listed, type or paste its ID into the search and choose “Use this ID”. Archived threads reopen when sent to; Nero then tries to extend their auto-archive window to 7 days.</div>
                 </div>
                 <div class="form-group">
                     <label class="form-label">Save as template</label>
@@ -2575,7 +2575,7 @@ function setStatus(msg, ok) {
     } else {
         el.textContent = msg;
     }
-    el.style.color = ok ? 'var(--success)' : 'var(--danger)';
+    el.style.color = ok ? 'var(--success-text)' : 'var(--danger-text)';
     setTimeout(() => { el.textContent = ''; }, 4000);
 }
 
@@ -2673,7 +2673,9 @@ document.getElementById('eb-send-btn').addEventListener('click', async () => {
             if (data.success) {
                 pendingSend = null;
                 setStatus(data.thread_unarchived
-                    ? 'Sent! (archived thread reopened — it will archive again after 7 days without messages)'
+                    ? (data.auto_archive_extended
+                        ? 'Sent! (archived thread reopened — it will archive again after 7 days without messages)'
+                        : 'Sent! (archived thread reopened — it may archive again sooner than before)')
                     : 'Sent!', true);
                 showToast('Message sent to Discord!');
                 // Attachments are one-shot — the Files just got uploaded and

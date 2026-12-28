@@ -17,7 +17,7 @@
     {{ ui.stat_card('Bot Status', '● Online' if is_online else '● Offline',
                      sub=('last heartbeat ' ~ (seconds_since_hb|int) ~ 's ago') if seconds_since_hb is not none else 'no heartbeat recorded',
                      modifier='stat-success' if is_online else 'stat-danger',
-                     value_style='font-size:18px;color:' ~ ('var(--success)' if is_online else 'var(--danger)')) }}
+                     value_style='font-size:18px;color:' ~ ('var(--success-text)' if is_online else 'var(--danger-text)')) }}
     {{ ui.stat_card('Uptime', uptime_str, sub='since last restart', modifier='stat-accent', value_style='font-size:20px;') }}
     {{ ui.stat_card('Guilds', row.guild_count or 0) }}
     {{ ui.stat_card('Gateway Latency', (row.latency_ms or 0) ~ 'ms',
