@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nero message editor — prototype</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body class="proto">
+
+<a class="skip-link" href="#blocks">Skip to blocks</a>
+
+<header class="app-header">
+    <div class="brand">
+        <span class="brand-mark" aria-hidden="true">N</span>
+        <div class="brand-text">
+            <h1>Message editor</h1>
+            <p class="brand-sub">Prototype · mock data · nothing is sent</p>
+        </div>
+    </div>
+
+    <div class="toolbar">
+        <label class="control">
+            <span>Server</span>
+            <select id="guild-select" aria-label="Draft server"></select>
+        </label>
+
+        <div class="mode-switch" role="tablist" aria-label="Message format">
+            <button type="button" role="tab" id="mode-classic" data-mode="classic" aria-selected="true">Classic</button>
+            <button type="button" role="tab" id="mode-v2" data-mode="v2" aria-selected="false">Components V2</button>
+        </div>
+
+        <div class="menu-wrap">
+            <button type="button" id="fixtures-btn" class="btn ghost" aria-expanded="false" aria-controls="fixtures-menu">Fixtures</button>
+            <div id="fixtures-menu" class="menu" hidden></div>
+        </div>
+
+        <button type="button" id="copy-v2" class="btn secondary">Copy Classic to V2</button>
+    </div>
+</header>
+
+<div class="mobile-tabs" role="tablist" aria-label="Editor panes">
+    <button type="button" role="tab" id="tab-edit" data-pane="edit" aria-selected="true" aria-controls="pane-edit">Edit</button>
+    <button type="button" role="tab" id="tab-preview" data-pane="preview" aria-selected="false" aria-controls="pane-preview">Preview</button>
+</div>
+
+<main class="layout">
+    <section class="pane pane-edit is-active" id="pane-edit" role="tabpanel" aria-labelledby="tab-edit">
+        <div class="pane-head">
+            <div>
+                <h2>Blocks</h2>
+                <p class="hint" id="scope-hint">Message, top to bottom. Every block edits in place.</p>
+            </div>
+            <p class="budget" id="budget"></p>
+        </div>
+
+        <div id="blocks" class="blocks" aria-live="off"></div>
+
+        <nav class="palette" id="palette" aria-label="Add a block"></nav>
+
+        <div class="target">
+            <label class="control">
+                <span>Send to <em>(mock — nothing is sent)</em></span>
+                <select id="target-select"></select>
+            </label>
+        </div>
+    </section>
+
+    <aside class="pane pane-preview" id="pane-preview" role="tabpanel" aria-labelledby="tab-preview">
+        <div class="preview-head">
+            <div class="preview-title">
+                <h2>Preview</h2>
+                <span class="badge">Approximate</span>
+            </div>
+            <p class="hint">Rendered from the serialized payload — what sending would later use.</p>
+            <div class="issues" id="issues" aria-live="polite"></div>
+        </div>
+
+        <div class="preview-mount" id="preview"></div>
+
+        <details class="payload">
+            <summary>Serialized payload</summary>
+            <div class="payload-actions">
+                <button type="button" class="btn ghost small" id="copy-payload">Copy JSON</button>
+                <span class="hint" id="payload-meta"></span>
+            </div>
+            <pre id="payload-json"></pre>
+        </details>
+    </aside>
+</main>
+
+<footer class="statusbar">
+    <span class="dot" id="save-dot" aria-hidden="true"></span>
+    <span id="save-status" role="status" aria-live="polite">Loading draft…</span>
+    <button type="button" class="btn small secondary" id="retry-save" hidden>Retry save</button>
+    <span class="statusbar-right" id="draft-meta"></span>
+</footer>
+
+<dialog id="loss-dialog" aria-labelledby="loss-title">
+    <form method="dialog" class="dialog-card">
+        <h2 id="loss-title">Copy Classic to Components V2</h2>
+        <p>A new V2 draft is created. The Classic draft is left untouched.</p>
+        <h3>What changes</h3>
+        <ul id="change-list"></ul>
+        <h3>What is lost</h3>
+        <ul id="loss-list"></ul>
+        <div class="dialog-actions">
+            <button value="cancel" class="btn ghost" id="loss-cancel">Cancel</button>
+            <button value="confirm" class="btn primary" id="loss-confirm">Create V2 draft</button>
+        </div>
+    </form>
+</dialog>
+
+<div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+<script src="../../dashboard/static/js/embed/discord-markdown.js"></script>
+<script src="doc.js"></script>
+<script src="fixtures.js"></script>
+<script src="preview.js"></script>
+<script src="draft.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

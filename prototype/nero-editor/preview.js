@@ -1,0 +1,342 @@
+/* ═══════════════════════════════════════════════════════════════
+   Prototype preview — renders ONLY the serialized payload.
+
+   Input:  { payload, mode, attachmentUrls }
+   Output: DOM mounted under the given node.
+
+   The preview deliberately knows nothing about the editor model, so a
+   block that serializes wrongly is visible here immediately. It is an
+   approximation of Discord's client (spacing, fonts, exact bubble chrome),
+   which the UI states in the pane header.
+   ═══════════════════════════════════════════════════════════════ */
+(function (root) {
+    'use strict';
+
+    const md = root.NERO && root.NERO.embed && root.NERO.embed.discordMarkdown;
+    const VS = { 1: 'blurple', 2: 'gray', 3: 'green', 4: 'red' };
+
+    function h(tag, className, text) {
+        const node = document.createElement(tag);
+        if (className) node.className = className;
+        if (text !== undefined && text !== null) node.textContent = String(text);
+        return node;
+    }
+
+    function mediaNode(url, attachmentUrls, className, alt) {
+        const box = h('div', className);
+        if (!url) {
+            box.appendChild(h('span', 'media-empty', alt || 'No image'));
+            return box;
+        }
+        const resolved = attachmentUrls && attachmentUrls[url] ? attachmentUrls[url] : url;
+        if (/^(https?:|blob:|data:)/i.test(resolved)) {
+            const img = document.createElement('img');
+            img.src = resolved;
+            img.alt = alt || '';
+            img.loading = 'lazy';
+            img.addEventListener('error', () => {
+                box.textContent = '';
+                box.appendChild(h('span', 'media-empty', alt || 'Image unavailable'));
+            });
+            box.appendChild(img);
+        } else {
+            box.appendChild(h('span', 'media-empty', alt || 'Image reference'));
+        }
+        return box;
+    }
+
+    function renderMarkup(text, context) {
+        if (!text) return '';
+        if (md) return md.render(text, { context: context }).html;
+        return String(text).replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+    }
+
+    function renderContent(text) {
+        const node = h('div', 'dc-content');
+        node.innerHTML = renderMarkup(text, 'content');
+        return node;
+    }
+
+    // Components V2 text displays accept Discord's full markdown, including
+    // the #/##/### headings and -# subtext that message content does not.
+    // The shared discord-markdown module (unchanged, also used by the shop
+    // designer) only implements the content subset, so the prototype adds
+    // the block-level pass here instead of editing shared code.
+    function renderTextDisplayMarkup(text) {
+        const lines = String(text == null ? '' : text).split('\n');
+        const blocks = [];
+        let paragraph = [];
+        const flush = () => {
+            if (!paragraph.length) return;
+            const value = paragraph.join('\n');
+            blocks.push('<div class="dc-para">' + renderMarkup(value, 'content') + '</div>');
+            paragraph = [];
+        };
+        lines.forEach(line => {
+            const heading = line.match(/^(#{1,3})\s+(.*)$/);
+            const subtext = line.match(/^\s*-#\s+(.*)$/);
+            if (heading) {
+                flush();
+                const level = heading[1].length;
+                blocks.push('<div class="dc-h' + level + '">' +
+                    renderMarkup(heading[2], 'title') + '</div>');
+            } else if (subtext) {
+                flush();
+                blocks.push('<div class="dc-subtext">' + renderMarkup(subtext[1], 'footer') + '</div>');
+            } else {
+                paragraph.push(line);
+            }
+        });
+        flush();
+        return blocks.join('');
+    }
+
+    function renderEmbed(embed, attachmentUrls) {
+        const card = h('div', 'dc-embed');
+        if (typeof embed.color === 'number') {
+            card.style.borderLeftColor = '#' + embed.color.toString(16).padStart(6, '0');
+        }
+        const body = h('div', 'dc-embed-body');
+        if (embed.author) {
+            const author = h('div', 'dc-embed-author');
+            if (embed.author.icon_url) author.appendChild(mediaNode(embed.author.icon_url, attachmentUrls, 'dc-avatar xs'));
+            author.appendChild(h('span', null, embed.author.name || ''));
+            body.appendChild(author);
+        }
+        if (embed.title) {
+            const title = h('div', 'dc-embed-title');
+            title.innerHTML = renderMarkup(String(embed.title), 'title');
+            body.appendChild(title);
+        }
+        if (embed.description) {
+            const description = h('div', 'dc-embed-desc');
+            description.innerHTML = renderMarkup(String(embed.description), 'description');
+            body.appendChild(description);
+        }
+        if (embed.fields && embed.fields.length) {
+            const grid = h('div', 'dc-fields');
+            embed.fields.forEach(field => {
+                const cell = h('div', field.inline ? 'dc-field inline' : 'dc-field');
+                const name = h('div', 'dc-field-name');
+                name.innerHTML = renderMarkup(String(field.name || ''), 'fieldName');
+                const value = h('div', 'dc-field-value');
+                value.innerHTML = renderMarkup(String(field.value || ''), 'fieldValue');
+                cell.appendChild(name);
+                cell.appendChild(value);
+                grid.appendChild(cell);
+            });
+            body.appendChild(grid);
+        }
+        if (embed.image && embed.image.url) body.appendChild(mediaNode(embed.image.url, attachmentUrls, 'dc-image', 'Image'));
+        if (embed.thumbnail && embed.thumbnail.url) {
+            card.appendChild(mediaNode(embed.thumbnail.url, attachmentUrls, 'dc-thumb', 'Thumbnail'));
+        }
+        if (embed.footer) {
+            const footer = h('div', 'dc-embed-footer');
+            if (embed.footer.icon_url) footer.appendChild(mediaNode(embed.footer.icon_url, attachmentUrls, 'dc-avatar xs'));
+            footer.appendChild(h('span', null, embed.footer.text || ''));
+            body.appendChild(footer);
+        }
+        card.appendChild(body);
+        return card;
+    }
+
+    function renderButton(comp) {
+        const button = h('button', 'dc-button style-' + (VS[comp.style] || 'blurple'));
+        button.type = 'button';
+        button.disabled = true;
+        if (comp.emoji) {
+            const emoji = h('span', 'dc-button-emoji');
+            emoji.textContent = comp.emoji.name || '';
+            button.appendChild(emoji);
+        }
+        button.appendChild(h('span', null, comp.label || 'Button'));
+        return button;
+    }
+
+    function renderSelect(comp) {
+        const select = h('div', 'dc-select');
+        select.appendChild(h('span', 'dc-select-placeholder', comp.placeholder || 'Make a selection'));
+        select.appendChild(h('span', 'dc-select-caret', '▾'));
+        const count = (comp.options || []).length;
+        select.title = count + ' option' + (count === 1 ? '' : 's');
+        return select;
+    }
+
+    function renderActionRow(row) {
+        const wrap = h('div', 'dc-row');
+        (row.components || []).forEach(comp => {
+            if (comp.type === 2) wrap.appendChild(renderButton(comp));
+            else if (comp.type === 3) wrap.appendChild(renderSelect(comp));
+        });
+        return wrap;
+    }
+
+    function renderTextDisplay(node) {
+        const el = h('div', 'dc-text');
+        el.innerHTML = renderTextDisplayMarkup(node.content);
+        return el;
+    }
+
+    function renderSeparator(node) {
+        const wrap = h('div', 'dc-sep-wrap ' + (node.spacing === 2 ? 'large' : 'small'));
+        if (node.divider) wrap.appendChild(h('div', 'dc-sep'));
+        return wrap;
+    }
+
+    function renderMediaGallery(node, attachmentUrls) {
+        const grid = h('div', 'dc-gallery');
+        (node.items || []).forEach((item, index) => {
+            const url = item.media && item.media.url;
+            const cell = mediaNode(url, attachmentUrls, 'dc-gallery-item', 'Image ' + (index + 1));
+            if (item.description) cell.title = item.description;
+            grid.appendChild(cell);
+        });
+        return grid;
+    }
+
+    function renderAccessory(accessory, attachmentUrls) {
+        if (!accessory) return null;
+        if (accessory.type === 11) {
+            return mediaNode(accessory.media && accessory.media.url, attachmentUrls, 'dc-thumb section-thumb', 'Thumbnail');
+        }
+        if (accessory.type === 2) {
+            const wrap = h('div', 'dc-section-accessory');
+            wrap.appendChild(renderButton(accessory));
+            return wrap;
+        }
+        return null;
+    }
+
+    function renderSection(node, attachmentUrls) {
+        const section = h('div', 'dc-section');
+        const texts = h('div', 'dc-section-text');
+        (node.components || []).forEach(child => {
+            if (child.type === 10) texts.appendChild(renderTextDisplay(child));
+        });
+        section.appendChild(texts);
+        const accessory = renderAccessory(node.accessory, attachmentUrls);
+        if (accessory) section.appendChild(accessory);
+        return section;
+    }
+
+    function renderContainer(node, attachmentUrls) {
+        const box = h('div', 'dc-container');
+        if (typeof node.accent_color === 'number') {
+            box.style.setProperty('--dc-accent', '#' + node.accent_color.toString(16).padStart(6, '0'));
+        }
+        (node.components || []).forEach(child => {
+            const rendered = renderV2Node(child, attachmentUrls);
+            if (rendered) box.appendChild(rendered);
+        });
+        return box;
+    }
+
+    function renderCollapsible(node, attachmentUrls) {
+        const details = document.createElement('details');
+        details.className = 'dc-collapsible';
+        details.open = !node.collapsed;
+        const summary = document.createElement('summary');
+        summary.textContent = node.label || (node.collapsed ? 'Show details' : 'Hide details');
+        details.appendChild(summary);
+        (node.components || []).forEach(child => {
+            const rendered = renderV2Node(child, attachmentUrls);
+            if (rendered) details.appendChild(rendered);
+        });
+        return details;
+    }
+
+    function renderV2Node(node, attachmentUrls) {
+        switch (node.type) {
+            case 1: return renderActionRow(node);
+            case 9: return renderSection(node, attachmentUrls);
+            case 10: return renderTextDisplay(node);
+            case 12: return renderMediaGallery(node, attachmentUrls);
+            case 14: return renderSeparator(node);
+            case 17: return renderContainer(node, attachmentUrls);
+            case 18: return renderCollapsible(node, attachmentUrls);
+            default: return null;
+        }
+    }
+
+    function renderAttachments(payload, attachmentUrls) {
+        const files = payload.attachments || [];
+        if (!files.length) return null;
+        const list = h('div', 'dc-files');
+        files.forEach(file => {
+            const chip = h('div', 'dc-file');
+            const url = attachmentUrls && attachmentUrls[file.filename];
+            if (url && /^image\//.test((file.mime || '')) ) {
+                chip.appendChild(mediaNode(file.filename, attachmentUrls, 'dc-file-thumb', ''));
+            }
+            chip.appendChild(h('span', 'dc-file-name', file.filename));
+            list.appendChild(chip);
+        });
+        return list;
+    }
+
+    function render(mount, payload, options) {
+        options = options || {};
+        const attachmentUrls = options.attachmentUrls || {};
+        mount.textContent = '';
+        const message = h('div', 'dc-message');
+
+        const avatar = h('div', 'dc-avatar');
+        avatar.textContent = 'N';
+        const body = h('div', 'dc-message-body');
+        const header = h('div', 'dc-message-head');
+        header.appendChild(h('span', 'dc-username', 'Nero'));
+        const bot = h('span', 'dc-bot-tag', 'APP');
+        header.appendChild(bot);
+        header.appendChild(h('span', 'dc-time', 'Today at 12:00'));
+        body.appendChild(header);
+
+        if (payload.content) body.appendChild(renderContent(payload.content));
+        (payload.embeds || []).forEach(embed => body.appendChild(renderEmbed(embed, attachmentUrls)));
+
+        const isV2 = (Number(payload.flags) & 32768) === 32768;
+        if (isV2) {
+            (payload.components || []).forEach(node => {
+                const rendered = renderV2Node(node, attachmentUrls);
+                if (rendered) body.appendChild(rendered);
+            });
+        } else {
+            (payload.components || []).forEach(row => body.appendChild(renderActionRow(row)));
+        }
+
+        const files = renderAttachments(payload, attachmentUrls);
+        if (files) body.appendChild(files);
+
+        message.appendChild(avatar);
+        message.appendChild(body);
+        mount.appendChild(message);
+
+        mount.dataset.payloadHash = hash(JSON.stringify(payload));
+        mount.dataset.componentCount = String(countComponents(payload));
+    }
+
+    function countComponents(payload) {
+        let count = 0;
+        function walk(node) {
+            if (!node || typeof node !== 'object') return;
+            count += 1;
+            (node.components || []).forEach(walk);
+            if (node.accessory) walk(node.accessory);
+        }
+        (payload.components || []).forEach(walk);
+        return count;
+    }
+
+    // Small, non-cryptographic hash: the test asserts the preview's source
+    // payload equals the current payload without shipping a crypto lib.
+    function hash(text) {
+        let h1 = 0x811c9dc5;
+        for (let i = 0; i < text.length; i += 1) {
+            h1 ^= text.charCodeAt(i);
+            h1 = Math.imul(h1, 0x01000193) >>> 0;
+        }
+        return h1.toString(16);
+    }
+
+    root.NeroPreview = { render: render, hash: hash, countComponents: countComponents };
+})(window);
