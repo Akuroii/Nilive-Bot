@@ -183,10 +183,14 @@ def _prepare_thread_destination(channel_id: str, bot_token: str, meta: dict):
         if meta.get("locked"):
             return False, "Thread destination is locked and archived, and Nero cannot unarchive it. Give Nero the Manage Threads permission, or unlock the thread, then retry.", 403, False
         return True, None, 200, False
+    # Best effort; record whether Discord actually accepted it so the UI never
+    # promises a 7-day window that was not confirmed.
+    meta["auto_archive_extended"] = False
     try:
-        _req.patch(
+        ext = _req.patch(
             f"https://discord.com/api/v10/channels/{channel_id}",
             headers=headers, json={"auto_archive_duration": 10080}, timeout=10)
+        meta["auto_archive_extended"] = 200 <= ext.status_code < 300
     except Exception:
         pass
     return True, None, 200, True
@@ -582,6 +586,16 @@ def api_embedbuilder_send():
     # Thread destinations: resolve archived/locked state at send time and
     # unarchive when necessary and permitted. No parent-channel fallback,
     # no success reported unless Discord actually accepts the message below.
+    # Pure request validation (per-file size) runs BEFORE the thread is
+    # touched, so a request that is going to be rejected never reopens or
+    # reconfigures the destination.
+    file_limit = None
+    if files:
+        file_limit, _ = _guild_upload_limit(guild_id, bot_token)
+        for _, name, size in file_info:
+            if size > file_limit:
+                return jsonify({"success": False, "error": f"{name} exceeds this server's per-file limit of {file_limit // (1024 * 1024)} MiB."}), 400
+
     thread_unarchived = False
     if dest_meta.get("is_thread"):
         th_ok, th_err, th_status, thread_unarchived = _prepare_thread_destination(
@@ -592,10 +606,7 @@ def api_embedbuilder_send():
     uploads = []
     use_multipart = False
     if files:
-        file_limit, _ = _guild_upload_limit(guild_id, bot_token)
-        for _, name, size in file_info:
-            if size > file_limit:
-                return jsonify({"success": False, "error": f"{name} exceeds this server's per-file limit of {file_limit // (1024 * 1024)} MiB."}), 400
+        # (per-file limit already enforced above, before any thread mutation)
         # The official multipart fallback is allowed only within the legacy file
         # budget, before any file PUT or message creation. Its complete body
         # is checked separately against Discord's 25 MiB request limit.
@@ -1029,7 +1040,8 @@ def api_embedbuilder_send():
     log_action(guild_id, f"Sent embed builder message to channel {channel_id}", "embedbuilder")
     return jsonify({"success": True, "message_id": msg_id,
                     "destination_type": "thread" if dest_meta.get("is_thread") else "channel",
-                    "thread_unarchived": bool(thread_unarchived)})
+                    "thread_unarchived": bool(thread_unarchived),
+                    "auto_archive_extended": bool(dest_meta.get("auto_archive_extended"))})
 
 
 # ── Action Sets CRUD (guild-scoped, stored in guild_settings_kv) ────────

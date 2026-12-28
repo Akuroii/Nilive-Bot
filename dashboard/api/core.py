@@ -225,8 +225,13 @@ def get_guild_channels():
             except Exception:
                 pass
 
+            rate_limited = False  # first 429 ends the whole scan (no hammering)
+
             def collect_archived(pid, suffix, cursor_kind):
                 """Page one archived list to completion (capped); True if capped out."""
+                nonlocal rate_limited
+                if rate_limited:
+                    return True
                 before = None
                 for page_i in range(ARCHIVED_THREAD_PAGE_CAP):
                     url = f"https://discord.com/api/v10/channels/{pid}/{suffix}?limit=100"
@@ -236,6 +241,9 @@ def get_guild_channels():
                         resp = _req.get(url, headers=_headers, timeout=8)
                     except Exception:
                         return False
+                    if resp.status_code == 429:
+                        rate_limited = True
+                        return True
                     if resp.status_code != 200:
                         return False
                     try:
@@ -286,16 +294,25 @@ def get_guild_channels():
             # error excludes the thread — unverified is never treated as access.
             checks = 0
             for tid, t in list(seen.items()):
-                if t.get("type") != 12 or checks >= 100:
+                if t.get("type") != 12:
                     continue
                 meta = t.get("thread_metadata") or {}
                 if meta.get("archived"):
                     continue  # came from the bot's own joined list
+                if checks >= 100 or rate_limited:
+                    # Check budget spent (or Discord is rate limiting us): unverified is never access. Drop the
+                    # thread (it stays reachable via /guild/channels/resolve)
+                    # and say the list is partial.
+                    seen.pop(tid, None)
+                    truncated = True
+                    continue
                 checks += 1
                 try:
                     mresp = _req.get(
                         f"https://discord.com/api/v10/channels/{tid}/thread-members/@me",
                         headers=_headers, timeout=8)
+                    if mresp.status_code == 429:
+                        rate_limited = True
                     if mresp.status_code != 200:
                         seen.pop(tid, None)
                 except Exception:
