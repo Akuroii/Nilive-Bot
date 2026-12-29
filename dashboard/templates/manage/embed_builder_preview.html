@@ -49,7 +49,7 @@
      data-page-module="nero-editor-preview"
      data-guild-id="{{ guild_id or '' }}"
      data-guild-name="{{ guild_name or '' }}"
-     data-page-script="{{ url_for('static', filename='js/embed/discord-markdown.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-doc.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-legacy.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-fixtures.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-preview.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-panel.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-draft.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-app.js', v='20261228') }}">
+     data-page-script="{{ url_for('static', filename='js/embed/discord-markdown.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-doc.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-legacy.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-fixtures.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-starters.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-preview.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-panel.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-draft.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-app.js', v='20261228') }}">
     <template id="nero-editor-shell">
         <link rel="stylesheet" href="{{ url_for('static', filename='css/nero-editor.css', v='20261228') }}">
 
@@ -103,6 +103,7 @@
                             <div class="menu-group">
                                 <button type="button" class="menu-item" id="templates-btn">Templates…</button>
                                 <button type="button" class="menu-item" id="drafts-btn">Drafts… <span class="menu-note" id="draft-note">1</span></button>
+                                <button type="button" class="menu-item" id="starters-btn">New from starter…</button>
                                 <button type="button" class="menu-item" id="json-btn">Import / Export…</button>
                                 <button type="button" class="menu-item" id="actionsets-btn">
                                     Action Sets… <span class="menu-note">server-wide</span>
@@ -403,6 +404,22 @@
                 <p class="dialog-status" id="draft-status" role="status" aria-live="polite"></p>
                 <div class="dialog-actions">
                     <button type="button" class="btn secondary" id="new-draft-btn">New draft</button>
+                    <button class="btn ghost" value="close">Close</button>
+                </div>
+            </form>
+        </dialog>
+
+        {# ── Starters: ready examples, each opened as a draft of its own ──── #}
+        <dialog id="starters-dialog" aria-labelledby="starters-title">
+            <form method="dialog" class="dialog-card wide">
+                <h2 id="starters-title">New from starter</h2>
+                <p class="hint">
+                    A starter opens as a new draft of its own. Nothing already saved on this
+                    server, and no other draft on this device, is replaced.
+                </p>
+                <div class="starter-list" id="starter-list"></div>
+                <p class="dialog-status" id="starter-status" role="status" aria-live="polite"></p>
+                <div class="dialog-actions">
                     <button class="btn ghost" value="close">Close</button>
                 </div>
             </form>

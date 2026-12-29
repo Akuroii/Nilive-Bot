@@ -50,6 +50,11 @@ list; `02-round2-parity.md` §6 repeats it next to the parity table:
    `NERO_PREVIEW_BUILD`, and `inject_preview_build()`.
 3. `scripts/run_preview_server.py` — the launcher, above all
    `install_preview_session(app)`, the only reason pages open without a login.
+   **Round 7 removed all four in the Draft PR branch** (`nero-editor-draft-pr`,
+   see `07-round7-owner-notes.md` §6), together with the mock guild/roles/
+   channels data and `editor-fixtures.js`; the copy's route is a normal page
+   behind `require_page("embedbuilder")` and its roles come from
+   `/api/guild/roles`.
 4. `prototype/nero-editor/tests/test_preview.py` — the nav-entry and
    "no route without the flag" checks (they test the scaffold), plus the
    `NERO_PREVIEW_BUILD` mentions in these docs.
@@ -69,6 +74,7 @@ adds are listed below.
 | `docs/nero-editor/04-round4-safety.md` | Round 4: the five-entry menu + Dev panel, the workspace bar, honest save/offline/session wording, two-tab conflict, the restorable copy, preview interactions, the three bugs found on the way |
 | `docs/nero-editor/05-round5-save.md` | Round 5: Save as a named template (Ctrl+S, overwrite guard, V2 refusal), several named drafts, one "Button does" choice, the one-line problems strip, sticky parent headers, the phone bar |
 | `docs/nero-editor/06-round6-templates.md` | Round 6: templates must survive — every key carried through load → save (unknown ones too), title URL / author URL / timestamp inputs, the lossless round-trip guard + `Save as new`, the row kept before an overwrite, binding across a reload, field-by-field row tests and the read-only audit script |
+| `docs/nero-editor/07-round7-owner-notes.md` | Round 7: starter messages, the Add → Embed fix (a sticky head and a skipped smooth scroll), the owner's confirmation wording, attachments proved with real files, the phone walk and the Draft PR without the preview scaffold |
 | `docs/nero-editor-audit/01-parity.md` | Old `/embed-builder` UI → API → Discord parity table |
 | `docs/nero-editor-audit/02-module-reuse.md` | Reuse/replace decision for every `dashboard/static/js/embed/*` module |
 | `docs/nero-editor-audit/03-document-model.md` | Classic vs Components V2, one envelope, extension of `model.js` |
@@ -402,6 +408,12 @@ All of them are the real page inside the dashboard shell (sidebar + topbar).
 | `47-r6-kept-1440.png` | 1440: Title URL / Author URL / Timestamp fields filled from the row, the title drawn as a link, the timestamp beside the footer, `Template “r6 row” · saved` |
 | `48-r6-templates-1440.png` | 1440: Templates dialog — `Restore previous` and the kept copy from before the last save |
 | `49-r6-phone-390.png` | 390: the same dialog on a phone, actions wrapped inside the card |
+| `50-r7-starters-1440.png` | 1440: `New from starter` — three named examples, each with one line of what it makes |
+| `51-r7-add-embed-1440.png` | 1440: Add → Embed, with the new block's fields on screen (before the fix: `window.scrollY` stayed 0) |
+| `52-r7-v2-embed-disabled-1440.png` | 1440: in V2 the Add menu shows `Embed` disabled — `V2 uses Container instead` |
+| `53-r7-confirmation-1440.png` | 1440: the role panel's row reads "Require confirmation before giving or removing roles" |
+| `54-r7-attachments-1440.png` | 1440: ten real files attached, the usage line naming all three limits |
+| `55-r7-starters-390.png` / `-320.png` | 390 / 320: the starter dialog fits, its Close stays reachable and (at 320) the list scrolls inside the card |
 
 The headless container has **no emoji font**, so emoji glyphs render as
 boxes in the screenshots; the payload and layout are unaffected.
@@ -470,6 +482,14 @@ boxes in the screenshots; the payload and layout are unaffected.
 17. **The template line hides on a 390 px phone** while the draft
    `Restore previous draft` button is showing — the bar cannot hold both, and
    the Save button's colour still says saved vs unsaved.
+18. **The new editor still cannot send**, and the browser suite lives outside
+   the Draft PR (it drives the preview launcher). The PR carries the node and
+   pytest proof only.
+19. **The second prototype was never read.** Its branch
+   (`proto/nero-message-editor-audit`) is not on the remote, so round 7 says so
+   instead of guessing what it does better.
+20. **A starter seeds the first three roles of the server**, which can look
+   staff-ish on some servers; the owner swaps them in the editor.
 
 ## Next step
 

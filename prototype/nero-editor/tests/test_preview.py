@@ -2342,6 +2342,353 @@ def round6_suite(browser) -> None:
     page.close()
     context.close()
 
+def round7_suite(browser) -> None:
+    """Round 7: starters, "Add → Embed", the two owner settings, the phone."""
+    MB = 1024 * 1024
+
+    def open_menu(page, item):
+        """Open the ⋯ menu and choose one of its entries."""
+        page.click("#more-btn")
+        page.wait_for_timeout(200)
+        page.click(item)
+        page.wait_for_timeout(300)
+
+    # ── 1. New from starter ──────────────────────────────────────
+    context = new_context(browser, {"width": 1440, "height": 1000})
+    page = context.new_page()
+    errors: list[str] = []
+    page.on("pageerror", lambda exc: errors.append(str(exc)))
+    fresh(page)
+
+    page.click("#more-btn")
+    page.wait_for_timeout(250)
+    more_ids = shadow_eval(page, """
+        return [...root.querySelectorAll('#more-menu .menu-item')].map(n => n.id);
+    """)
+    check("round 7 starters: the entry sits next to Drafts",
+          "starters-btn" in more_ids and more_ids.index("starters-btn") == more_ids.index("drafts-btn") + 1,
+          str(more_ids))
+    page.click("#starters-btn")
+    page.wait_for_selector("#starters-dialog[open]")
+    names = shadow_eval(page, """
+        return [...root.querySelectorAll('#starter-list .starter-name')].map(n => n.textContent);
+    """)
+    check("round 7 starters: classic offers three named examples",
+          names == ["Role panel", "Actions menu", "Announcement with files"], str(names))
+    check("round 7 starters: each one says what it makes",
+          shadow_eval(page, """
+              return [...root.querySelectorAll('#starter-list .starter-note')]
+                  .every(n => n.textContent.trim().length > 20);
+          """))
+    check("round 7 starters: the 40-component tree is not offered",
+          shadow_eval(page, """
+              return ![...root.querySelectorAll('#starter-list .starter')]
+                  .some(card => card.dataset.starter === 'stress-40');
+          """))
+    check("round 7 starters: the offered list and the developer list are different",
+          page.evaluate("window.NeroProto.starters()") == ["role-panel", "actions-menu", "announcement-files"]
+          and page.evaluate("window.NeroStarters.developerList().map(e => e.id)") == ["stress-40"])
+    shot(page, "50-r7-starters-1440.png")
+
+    # "Loading one creates a new draft and overwrites nothing."
+    page.click("#starters-dialog button[value='close']")
+    page.wait_for_timeout(200)
+    page.click("#add-btn")
+    page.click("#add-menu [data-type='text']")
+    page.wait_for_timeout(300)
+    page.locator(".block textarea").first.fill("keep me")
+    wait_expr(page, "window.NeroProto.save().status === 'saved'")
+    before_drafts = page.evaluate("window.NeroProto.drafts()")
+    before_templates = page.evaluate("window.NeroProto.templates()")
+    open_menu(page, "#starters-btn")
+    page.wait_for_selector("#starters-dialog[open]")
+    page.click("#starter-list [data-starter='role-panel']")
+    wait_expr(page, "window.NeroProto.dialogOpen().length === 0")
+    wait_expr(page, "window.NeroProto.doc().blocks.length === 2")
+    after_drafts = page.evaluate("window.NeroProto.drafts()")
+    check("round 7 starters: starting one opens a draft of its own",
+          len(after_drafts) == len(before_drafts) + 1
+          and any(d["name"] == "Role panel" and d["hasDoc"] for d in after_drafts), str(after_drafts))
+    check("round 7 starters: the draft holds the example",
+          page.evaluate("window.NeroProto.doc().blocks.map(b => b.type)") == ["text", "role_buttons"]
+          and page.evaluate("window.NeroProto.doc().blocks[1].buttons.length") == 3)
+    check("round 7 starters: the panels' roles come from this server's list",
+          page.evaluate("window.NeroProto.doc().blocks[1].buttons.every(b => !!b.roleId)"))
+    check("round 7 starters: it tells you nothing was replaced",
+          "nothing was replaced" in shadow_eval(page, "return root.getElementById('toast').textContent;"),
+          shadow_eval(page, "return root.getElementById('toast').textContent;"))
+    check("round 7 starters: no server template was written",
+          page.evaluate("window.NeroProto.templates()") == before_templates,
+          str(page.evaluate("window.NeroProto.templates()")))
+    open_menu(page, "#drafts-btn")
+    page.wait_for_selector("#drafts-dialog[open]")
+    page.wait_for_timeout(300)
+    page.locator("#draft-list [data-action='open-draft']").first.click()
+    wait_expr(page, "window.NeroProto.draft().name !== 'Role panel'")
+    page.wait_for_timeout(400)
+    check("round 7 starters: the draft that was open is still there, word for word",
+          page.evaluate("window.NeroProto.draft().name") != "Role panel"
+          and page.evaluate("(window.NeroProto.doc().blocks[0] || {}).text") == "keep me",
+          str(page.evaluate("window.NeroProto.doc().blocks")))
+
+    # V2 offers only what V2 can carry.
+    page.click("#mode-v2")
+    page.wait_for_timeout(700)
+    open_menu(page, "#starters-btn")
+    page.wait_for_selector("#starters-dialog[open]")
+    v2_names = shadow_eval(page, """
+        return [...root.querySelectorAll('#starter-list .starter-name')].map(n => n.textContent);
+    """)
+    check("round 7 starters: V2 offers the two it can carry, not the embed one",
+          v2_names == ["Role panel", "Actions menu"], str(v2_names))
+    page.click("#starters-dialog button[value='close']")
+    page.wait_for_timeout(200)
+    page.click("#mode-classic")
+    page.wait_for_timeout(600)
+
+    # ── 2. Add → Embed ───────────────────────────────────────────
+    fresh(page)
+    page.click("#add-btn")
+    page.wait_for_timeout(200)
+    page.click("#add-menu [data-type='embed']")
+    page.wait_for_timeout(900)
+    add = shadow_eval(page, """
+        const blocks = [...root.querySelectorAll('.block')];
+        const block = blocks[blocks.length - 1];
+        const field = block.querySelector('.block-body input');
+        const rect = block.getBoundingClientRect();
+        const fieldRect = field ? field.getBoundingClientRect() : null;
+        return {
+            type: block.dataset.blockType || '',
+            open: block.classList.contains('is-open'),
+            headVisible: rect.top >= 0 && rect.top < window.innerHeight,
+            fieldVisible: !!fieldRect && fieldRect.top >= 0 && fieldRect.bottom <= window.innerHeight,
+            scrolled: window.scrollY,
+            toast: root.getElementById('toast').textContent,
+        };
+    """)
+    check("round 7 add: Add → Embed adds an embed block", add["type"] == "embed", str(add))
+    check("round 7 add: the new block is open, not just added", add["open"] is True, str(add))
+    check("round 7 add: its fields are on screen, not below the fold", add["fieldVisible"] is True, str(add))
+    check("round 7 add: it says what happened",
+          "Embed added" in add["toast"], add["toast"])
+    shot(page, "51-r7-add-embed-1440.png")
+
+    page.click("#mode-v2")
+    page.wait_for_timeout(600)
+    page.click("#add-btn")
+    page.wait_for_timeout(300)
+    unavailable = shadow_eval(page, """
+        const button = [...root.querySelectorAll('#add-menu .menu-item')]
+            .find(item => item.dataset.unavailable === 'embed');
+        if (!button) return null;
+        return { disabled: button.disabled, aria: button.getAttribute('aria-disabled'),
+                 text: button.textContent, title: button.title,
+                 items: root.querySelectorAll('#add-menu .menu-item').length };
+    """)
+    check("round 7 add: V2 shows Embed, disabled, instead of hiding it",
+          unavailable is not None and unavailable["disabled"] is True
+          and unavailable["aria"] == "true", str(unavailable))
+    check("round 7 add: V2 says what to use instead",
+          unavailable and "V2 uses Container instead" in unavailable["text"], str(unavailable))
+    before = page.evaluate("window.NeroProto.doc().blocks.length")
+    shadow_eval(page, """
+        [...root.querySelectorAll('#add-menu .menu-item')]
+            .filter(item => item.dataset.unavailable === 'embed')
+            .forEach(item => item.click());
+        return true;
+    """)
+    page.wait_for_timeout(400)
+    check("round 7 add: tapping the disabled Embed adds nothing",
+          page.evaluate("window.NeroProto.doc().blocks.length") == before)
+    shot(page, "52-r7-v2-embed-disabled-1440.png")
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(200)
+    page.click("#mode-classic")
+    page.wait_for_timeout(500)
+
+    # ── 3a. the confirmation setting ─────────────────────────────
+    fresh(page)
+    page.click("#add-btn")
+    page.click("#add-menu [data-type='role_buttons']")
+    page.wait_for_timeout(800)
+    confirm = shadow_eval(page, """
+        const block = [...root.querySelectorAll('.block')]
+            .find(node => node.dataset.blockType === 'role_buttons');
+        const row = block.querySelector('.field-check');
+        const text = row ? row.textContent.replace(/\\s+/g, ' ').trim() : '';
+        const box = row ? row.getBoundingClientRect() : null;
+        const input = row ? row.querySelector('input[type=checkbox]') : null;
+        return { text: text, checked: !!(input && input.checked),
+                 onScreen: !!box && box.top >= 0 && box.bottom <= window.innerHeight,
+                 width: box ? Math.round(box.width) : 0 };
+    """)
+    check("round 7 confirmation: the setting reads the owner's sentence, word for word",
+          "Require confirmation before giving or removing roles" in confirm["text"], confirm["text"])
+    check("round 7 confirmation: it is on screen when the block opens, not buried",
+          confirm["onScreen"] is True and confirm["width"] > 200, str(confirm))
+    check("round 7 confirmation: it is off on a fresh panel", confirm["checked"] is False, str(confirm))
+    page.locator(".field-check input[type=checkbox]").check()
+    page.wait_for_timeout(600)
+    check("round 7 confirmation: turning it on is saved in the row the old editor reads",
+          page.evaluate("window.NeroProto.legacy().panel_config.require_confirmation") is True)
+    # Findable from the collapsed row too: give the panel a button, collapse
+    # it, and read the summary line the owner actually sees.
+    page.click("[data-action='add-item'][data-factory='button']")
+    page.wait_for_timeout(500)
+    page.click(".block[data-block-type='role_buttons'] .block-toggle")
+    page.wait_for_timeout(400)
+    summary = shadow_eval(page, """
+        const block = [...root.querySelectorAll('.block')]
+            .find(node => node.dataset.blockType === 'role_buttons');
+        return block.querySelector('.block-summary') ? block.querySelector('.block-summary').textContent : '';
+    """)
+    check("round 7 confirmation: the collapsed row says the panel asks first",
+          "confirmation" in summary.lower(), summary[:120])
+    shot(page, "53-r7-confirmation-1440.png")
+
+    # ── 3b. attachments: 10 files, 100 MiB, the server's per-file cap ──
+    server_limits = context.request.get(BASE + "/api/embedbuilder/upload-limit").json()
+    page.click("#add-btn")
+    page.click("#add-menu [data-type='attachments']")
+    page.wait_for_timeout(600)
+    check("round 7 attachments: the per-file cap is the server's number, not a copy",
+          page.evaluate("window.NeroProto.limits()['fileBytesMax']") == server_limits["file_bytes_max"]
+          and page.evaluate("window.NeroProto.limits()['totalBytesMax']") == server_limits["total_bytes_max"],
+          str(page.evaluate("window.NeroProto.limits()")))
+
+    def attach(files):
+        with page.expect_file_chooser() as chooser:
+            page.click("[data-action='pick-files']")
+        chooser.value.set_files(files)
+        page.wait_for_timeout(1200)
+        return {
+            "toast": shadow_eval(page, "return root.getElementById('toast').textContent;"),
+            "names": page.evaluate("window.NeroProto.attachmentNames()"),
+            "bytes": page.evaluate("window.NeroProto.attached().reduce((s, f) => s + f.size, 0)"),
+            "usage": shadow_eval(page, "return root.querySelector('[data-attach-usage]').textContent;"),
+        }
+
+    too_big = attach([{"name": "over.bin", "mimeType": "application/octet-stream",
+                       "buffer": b"0" * (server_limits["file_bytes_max"] + 1)}])
+    check("round 7 attachments: a real file over the per-file cap is refused, with the cap named",
+          too_big["names"] == [] and "per file" in too_big["toast"], str(too_big["toast"]))
+    at_cap = attach([{"name": "at-cap.bin", "mimeType": "application/octet-stream",
+                      "buffer": b"0" * server_limits["file_bytes_max"]}])
+    check("round 7 attachments: a file exactly at the cap is accepted",
+          len(at_cap["names"]) == 1
+          and at_cap["bytes"] == server_limits["file_bytes_max"], str(at_cap))
+    nine = attach([{"name": f"part{i}.bin", "mimeType": "application/octet-stream",
+                    "buffer": b"1" * (1 * MB)} for i in range(1, 10)])
+    check("round 7 attachments: ten files fit", len(nine["names"]) == 10, str(nine["names"]))
+    eleventh = attach([{"name": "eleventh.bin", "mimeType": "application/octet-stream",
+                        "buffer": b"2" * 1024}])
+    check("round 7 attachments: the eleventh is refused by the ten-file limit",
+          len(eleventh["names"]) == 10 and "10 files max" in eleventh["toast"], eleventh["toast"])
+    check("round 7 attachments: the usage line states all three limits",
+          "10 / 10 files" in eleventh["usage"] and "100.0 MB total" in eleventh["usage"]
+          and "per file" in eleventh["usage"], eleventh["usage"])
+    shot(page, "54-r7-attachments-1440.png")
+
+    # The 100 MiB ceiling itself, through the same change handler. The bytes
+    # here are one each and the size is declared, because the rule is a size
+    # comparison: no byte of a 95 MiB file is ever read. (iOS/Chromium both
+    # report a real file's size the same way; the per-file and ten-file cases
+    # above use real bytes.)
+    # A fresh attachments block: the one above is already full, so the count
+    # limit would answer before the total could.
+    fresh(page)
+    page.click("#add-btn")
+    page.click("#add-menu [data-type='attachments']")
+    page.wait_for_timeout(600)
+    declared = shadow_eval(page, """
+        const input = root.querySelector('[data-file-input-for]');
+        const transfer = new DataTransfer();
+        for (let i = 0; i < 6; i += 1) {
+            const file = new File([new Uint8Array(8)], 'declared' + i + '.bin',
+                { type: 'application/octet-stream' });
+            Object.defineProperty(file, 'size', { value: 19 * 1024 * 1024 });
+            transfer.items.add(file);
+        }
+        input.files = transfer.files;
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+        return true;
+    """)
+    page.wait_for_timeout(1500)
+    total = {
+        "toast": shadow_eval(page, "return root.getElementById('toast').textContent;"),
+        "names": page.evaluate("window.NeroProto.attachmentNames()"),
+    }
+    check("round 7 attachments: the file that would pass 100 MiB is refused at the total",
+          "100.0 MB total" in total["toast"] and len(total["names"]) == 5,
+          str(total["toast"]))
+    check("round 7 attachments: the five that fit are stored, the sixth is not",
+          page.evaluate("window.NeroProto.attached().reduce((s, f) => s + f.size, 0)") == 5 * 19 * MB
+          and "declared5.bin" not in total["names"], str(total["names"]))
+
+    # ── 5. what the phone walk found ─────────────────────────────
+    fresh(page)
+    page.click("#save-btn")
+    page.wait_for_selector("#save-name-dialog[open]")
+    page.click("#save-name-dialog button[value='cancel']")
+    page.wait_for_timeout(400)
+    check("round 7 phone: the save dialog's Cancel actually cancels",
+          page.evaluate("window.NeroProto.dialogOpen()") == [],
+          str(page.evaluate("window.NeroProto.dialogOpen()")))
+    check("round 7: no page errors", not errors, "; ".join(errors[:3]))
+    page.close()
+    context.close()
+
+    # ── phones ───────────────────────────────────────────────────
+    for width, height in ((390, 844), (320, 640)):
+        phone = new_context(browser, {"width": width, "height": height})
+        page = phone.new_page()
+        phone_errors: list[str] = []
+        page.on("pageerror", lambda exc: phone_errors.append(str(exc)))
+        fresh(page)
+
+        page.click("#add-btn")
+        page.wait_for_timeout(200)
+        page.click("#add-menu [data-type='embed']")
+        page.wait_for_timeout(1000)
+        visible = shadow_eval(page, """
+            const block = [...root.querySelectorAll('.block')].pop();
+            const field = block.querySelector('.block-body input');
+            const rect = field ? field.getBoundingClientRect() : null;
+            return !!rect && rect.top >= 0 && rect.bottom <= window.innerHeight;
+        """)
+        check(f"round 7 {width}px: Add → Embed puts the new embed's first field on screen",
+              visible is True)
+        check(f"round 7 {width}px: adding a block does not scroll the page sideways",
+              page.evaluate("document.scrollingElement.scrollWidth - window.innerWidth") <= 1,
+              str(page.evaluate("document.scrollingElement.scrollWidth - window.innerWidth")))
+
+        page.click("#more-btn")
+        page.wait_for_timeout(150)
+        page.click("#starters-btn")
+        page.wait_for_selector("#starters-dialog[open]")
+        dialog = page.evaluate(
+            """() => { const d = document.getElementById('nero-editor').shadowRoot
+                   .getElementById('starters-dialog');
+                   const card = d.querySelector('.dialog-card').getBoundingClientRect();
+                   const close = d.querySelector("button[value='close']").getBoundingClientRect();
+                   const list = d.querySelector('#starter-list');
+                   return { top: card.top, bottom: card.bottom, vh: window.innerHeight,
+                            closeBottom: close.bottom,
+                            listScrolls: list.scrollHeight > list.clientHeight + 2 }; }""")
+        check(f"round 7 {width}px: the starter dialog fits the screen",
+              dialog["top"] >= -1 and dialog["bottom"] <= dialog["vh"] + 1, str(dialog))
+        check(f"round 7 {width}px: its Close button is reachable without scrolling the page",
+              dialog["closeBottom"] <= dialog["vh"] + 1, str(dialog))
+        if width == 320:
+            check("round 7 320px: the starter list scrolls inside the card, not the page",
+                  dialog["listScrolls"] is True, str(dialog))
+        shot(page, f"55-r7-starters-{width}.png")
+        check(f"round 7 {width}px: no page errors", not phone_errors, "; ".join(phone_errors[:3]))
+        page.close()
+        phone.close()
+
+
 def main() -> int:
     if not os.path.isfile(CHROMIUM):
         print(f"Chromium not found at {CHROMIUM}. Set CHROMIUM_EXECUTABLE.", file=sys.stderr)
@@ -2371,6 +2718,7 @@ def main() -> int:
             round4_suite(browser)
             round5_suite(browser)
             round6_suite(browser)
+            round7_suite(browser)
             small_screen_suite(browser, 390, 844, "390px", "08-390")
             small_screen_suite(browser, 320, 720, "320px", "09-320")
             browser.close()

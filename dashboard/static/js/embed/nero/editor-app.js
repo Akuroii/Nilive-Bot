@@ -529,14 +529,23 @@
 
     function bodyRoleButtons(block) {
         const wrap = h('div', 'stack');
-        const panel = h('div', 'grid three panel-grid');
+        const panel = h('div', 'grid two panel-grid');
         panel.appendChild(field('Panel mode', selectInput(block, ['panel', 'exclusive'], [
             { value: 0, label: 'Normal' },
             { value: 1, label: 'Exclusive' },
         ])));
         panel.appendChild(field('Max roles', textInput(block, ['panel', 'maxRoles'], { type: 'number', min: 0, max: 25 })));
-        panel.appendChild(field('Confirmation', checkInput(block, ['panel', 'requireConfirmation'], 'Ask before granting')));
         wrap.appendChild(panel);
+        // The wording is the owner's, word for word: this is the one setting
+        // that changes what the bot does to a member's roles, so it says so in
+        // full instead of "confirm?", on its own full-width row that does not
+        // wrap mid-sentence in a phone column.
+        const confirmRow = h('div', 'field field-check');
+        confirmRow.appendChild(checkInput(block, ['panel', 'requireConfirmation'],
+            'Require confirmation before giving or removing roles'));
+        confirmRow.appendChild(h('span', 'field-hint',
+            'The member taps again to confirm, and the bot changes nothing until they do.'));
+        wrap.appendChild(confirmRow);
 
         const items = h('div', 'items');
         items.appendChild(h('h4', 'items-title', 'Buttons'));
@@ -906,6 +915,9 @@
         // A parent's header pins while its children scroll past it.
         if ((block.children || []).length) article.classList.add('has-children');
         article.dataset.blockId = block.id;
+        // A stable hook for CSS, the acceptance suite and anyone reading the
+        // DOM: the type chip is a label, not something to match on.
+        article.dataset.blockType = block.type;
         article.style.setProperty('--depth', String(depth || 0));
 
         const head = h('div', 'block-head');
@@ -1023,18 +1035,30 @@
     }
 
     // ── the single, grouped Add menu ─────────────────────────────
+    // What a block type is replaced by in the other format. Shown, not hidden:
+    // an owner who taps Add → Embed in V2 must learn why there is no Embed.
+    const FORMAT_REASONS = {
+        embed: 'V2 uses Container instead',
+    };
+
     function renderAddMenu() {
         const menu = $('add-menu');
         if (!menu) return;
         menu.textContent = '';
         ADD_GROUPS.forEach(group => {
             if (group.v2 && state.format !== 'v2') return;
-            const types = group.types.filter(type => {
-                if (group.v2) return true;
+            const types = [];
+            const unavailable = [];
+            group.types.forEach(type => {
+                if (group.v2) { types.push(type); return; }
                 const info = D.BLOCK_TYPES[type] || {};
-                return info.format === 'both' || info.format === state.format;
+                if (info.format === 'both' || info.format === state.format) {
+                    types.push(type);
+                } else if (FORMAT_REASONS[type]) {
+                    unavailable.push(type);
+                }
             });
-            if (!types.length) return;
+            if (!types.length && !unavailable.length) return;
             menu.appendChild(h('p', 'menu-title', group.title));
             types.forEach(type => {
                 const info = D.BLOCK_TYPES[type] || {};
@@ -1045,6 +1069,20 @@
                 button.dataset.type = type;
                 button.appendChild(icon('add'));
                 button.appendChild(h('span', null, info.label || type));
+                menu.appendChild(button);
+            });
+            unavailable.forEach(type => {
+                const info = D.BLOCK_TYPES[type] || {};
+                const reason = FORMAT_REASONS[type];
+                const button = h('button', 'menu-item is-unavailable');
+                button.type = 'button';
+                button.disabled = true;
+                button.setAttribute('role', 'menuitem');
+                button.setAttribute('aria-disabled', 'true');
+                button.dataset.unavailable = type;
+                button.title = (info.label || type) + ' — ' + reason;
+                button.appendChild(h('span', null, info.label || type));
+                button.appendChild(h('span', 'menu-note', reason));
                 menu.appendChild(button);
             });
         });
@@ -1578,6 +1616,77 @@
         closeDialog('drafts-dialog');
         toast('New draft “' + name + '”');
         return id;
+    }
+
+    // ── starters: ready examples, each a draft of its own ──────────
+    // A starter never edits the open document and never touches a template:
+    // it creates a new draft, switches to it, and says so.
+    async function openStarters() {
+        starterStatus('');
+        renderStarters();
+        openDialog('starters-dialog');
+        const first = $('starter-list') && $('starter-list').querySelector('button.starter');
+        if (first) first.focus();
+    }
+
+    function renderStarters() {
+        const list = $('starter-list');
+        if (!list) return;
+        list.textContent = '';
+        const starters = window.NeroStarters ? window.NeroStarters.list(state.format) : [];
+        if (!starters.length) {
+            list.appendChild(h('p', 'hint', 'No starter fits this message format.'));
+            return;
+        }
+        starters.forEach(entry => {
+            const card = h('button', 'starter');
+            card.type = 'button';
+            card.dataset.starter = entry.id;
+            card.appendChild(h('span', 'starter-name', entry.label));
+            card.appendChild(h('span', 'starter-note', entry.note));
+            card.appendChild(h('span', 'starter-go', 'Start'));
+            list.appendChild(card);
+        });
+    }
+
+    function starterStatus(text, kind) {
+        const node = $('starter-status');
+        if (!node) return;
+        node.textContent = text || '';
+        node.className = 'dialog-status' + (kind ? ' ' + kind : '');
+    }
+
+    async function startFromStarter(id) {
+        const entry = window.NeroStarters ? window.NeroStarters.entry(id) : null;
+        if (!entry) return null;
+        if (entry.formats.indexOf(state.format) === -1) {
+            starterStatus('“' + entry.label + '” is not available in this format.', 'error');
+            return null;
+        }
+        if (state.draftList.length >= 12) {
+            starterStatus('Twelve drafts is the limit for one server; delete one first.', 'error');
+            return null;
+        }
+        const doc = window.NeroStarters.build(id, state.guildId, state.format);
+        if (!doc) {
+            starterStatus('That starter could not be built.', 'error');
+            return null;
+        }
+        // The open draft is saved first, so starting a starter can never cost
+        // work that was already on screen.
+        await flushSave();
+        let draftId;
+        try {
+            draftId = await window.NeroDraft.createDraft(state.guildId, state.format, entry.label, doc);
+        } catch (error) {
+            starterStatus('Could not create the draft: ' + (error.message || error), 'error');
+            return null;
+        }
+        unbindTemplate();
+        await loadCurrent();
+        closeDialog('starters-dialog');
+        toast('New draft “' + entry.label + '” — nothing was replaced');
+        return draftId;
     }
 
     async function deleteDraftRow(button) {
@@ -2221,25 +2330,90 @@
         toast('Block removed');
     }
 
+    // Bring a block into view, head first.
+    //
+    // `scrollIntoView` is the obvious call and it is the wrong one: a block
+    // head is sticky, so the browser counts it as already visible and scrolls
+    // nothing — the owner pressed Add → Embed, the block was added below the
+    // fold, and the menu closing was the only thing that moved. This scrolls
+    // the block's own head just under the sticky chrome (or centres it when
+    // the whole block fits), in whatever element actually scrolls.
+    function scrollParentOf(node) {
+        let el = node.parentElement;
+        while (el) {
+            const style = getComputedStyle(el);
+            if (/(auto|scroll)/.test(style.overflowY) && el.scrollHeight > el.clientHeight + 2) return el;
+            el = el.parentElement;
+        }
+        return null;
+    }
+
+    function revealBlock(blockId) {
+        const outer = root.querySelector('[data-block-id="' + blockId + '"]');
+        if (!outer) return;
+        outer.classList.add('just-added');
+        setTimeout(() => outer.classList.remove('just-added'), 1600);
+        const scroller = scrollParentOf(outer);
+        const read = () => (scroller ? scroller.scrollTop : window.scrollY);
+        const move = (behavior, by) => {
+            const top = Math.max(0, read() + by);
+            if (scroller) scroller.scrollTo({ top: top, behavior: behavior });
+            else window.scrollTo({ top: top, behavior: behavior });
+        };
+        const compute = () => {
+            const sticky = parseFloat(getComputedStyle(host).getPropertyValue('--ne-sticky-top')) || 0;
+            const view = scroller
+                ? { height: scroller.clientHeight, top: scroller.getBoundingClientRect().top }
+                : { height: window.innerHeight, top: 0 };
+            const rect = outer.getBoundingClientRect();
+            const gap = sticky ? Math.max(8, sticky - view.top + 8) : 12;
+            const fits = rect.height + gap + 8 <= view.height;
+            const target = fits ? Math.max(gap, (view.height - rect.height) / 2) : gap;
+            return rect.top - view.top - target;
+        };
+        const first = compute();
+        if (Math.abs(first) < 2) return;
+        const before = read();
+        move('smooth', first);
+        // Smooth scrolling is an animation the browser is allowed to skip
+        // (headless engines, reduced motion, a busy tab). The block has to be
+        // on screen either way, so check, and jump if nothing moved. The
+        // owner's report was exactly this: Add → Embed, and nothing moved.
+        setTimeout(() => {
+            if (Math.abs(read() - before) > Math.abs(first) / 3) return;
+            const again = compute();
+            if (Math.abs(again) > 2) move('auto', again);
+        }, 340);
+    }
+
     function addBlock(type, parentId) {
+        const info = D.BLOCK_TYPES[type] || {};
+        if (info.format && info.format !== 'both' && info.format !== state.format) {
+            // Never add a block this format cannot carry: say why instead.
+            toast(info.label + ' is not available in this format.');
+            return null;
+        }
         pushHistory('add-block');
         const block = D.makeBlock(type);
         if (type === 'text') block.text = '';
         if (type === 'role_buttons') block.buttons = [];
         if (parentId) {
             const found = findBlock(parentId);
-            if (!found) return;
+            if (!found) return null;
             found.block.children = found.block.children || [];
             found.block.children.push(block);
             state.open.add(parentId);
         } else {
             state.doc.blocks.push(block);
         }
+        // Open it (its fields visible) *and* show it: a new block at the end of
+        // a long list otherwise looks exactly like the menu closing.
         state.open.add(block.id);
         renderBlocks();
         commit();
-        const node = root.querySelector('[data-block-id="' + block.id + '"]');
-        if (node) node.scrollIntoView({ block: 'center', behavior: 'smooth' });
+        revealBlock(block.id);
+        toast((info.label || 'Block') + ' added — its fields are open');
+        return block;
     }
 
     function addItem(blockId, arrPath, factoryName) {
@@ -4244,9 +4418,21 @@
         // ── menus → dialogs ──────────────────────────────────────
         listen($('templates-btn'), 'click', () => { closeMenus(); openTemplates(); });
         listen($('drafts-btn'), 'click', () => { closeMenus(); openDrafts(); });
+        listen($('starters-btn'), 'click', () => { closeMenus(); openStarters(); });
+        if ($('starter-list')) {
+            listen($('starter-list'), 'click', event => {
+                const card = event.target.closest('button.starter');
+                if (card) startFromStarter(card.dataset.starter);
+            });
+        }
         listen($('problems-close'), 'click', () => NP.close());
         listen($('save-name-confirm'), 'click', () => confirmSaveName());
         listen($('save-name-form'), 'submit', event => {
+            // Cancel is a submit button in a method="dialog" form: let the
+            // browser close the dialog. Preventing that submit (which this
+            // handler does for Enter) turned Cancel into "try to save with an
+            // empty name", so the only way out was Escape.
+            if (event.submitter && event.submitter.value === 'cancel') return;
             // Enter in the field must save, not just close the dialog.
             event.preventDefault();
             confirmSaveName();
@@ -4512,6 +4698,8 @@
                 return parsed.ok ? L.fromLegacy(parsed.value, { guildId: state.guildId }).report : parsed;
             },
             limits: () => Object.assign({}, state.limits),
+            starters: () => (window.NeroStarters ? window.NeroStarters.list(state.format).map(e => e.id) : []),
+            startStarter: (id) => startFromStarter(id),
             history: () => ({ past: state.history.past.length, future: state.history.future.length }),
             undo: () => undo(),
             redo: () => redo(),

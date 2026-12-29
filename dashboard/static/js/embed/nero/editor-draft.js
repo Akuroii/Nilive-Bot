@@ -121,7 +121,10 @@
         return out;
     }
 
-    async function createDraft(guildId, format, name) {
+    // `doc` is optional: a starter opens a draft that already holds a message.
+    // The record is written in the same transaction as the empty one, so a
+    // starter draft never exists for a moment without its document.
+    async function createDraft(guildId, format, name, doc) {
         const db = await openDb();
         const id = 'd' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
         const transaction = tx(db, [DRAFTS], 'readwrite');
@@ -131,7 +134,7 @@
             format: format === 'v2' ? 'v2' : 'classic',
             name: String(name || DEFAULT_NAME).slice(0, 60),
             updatedAt: new Date().toISOString(),
-            doc: null,
+            doc: doc || null,
         });
         await new Promise((resolve, reject) => {
             transaction.oncomplete = resolve;

@@ -279,9 +279,22 @@
                 if (!block.files.length) return 'No files attached';
                 return block.files.map(f => f.name).join(', ');
             case 'role_buttons': {
-                if (!block.buttons.length) return 'No buttons';
-                return block.buttons.length + ' button' + (block.buttons.length === 1 ? '' : 's') + ' · ' +
-                    block.buttons.map(b => b.label || b.roleName).slice(0, 3).join(', ');
+                // The panel's own settings belong in the collapsed row: the
+                // confirmation switch changes what the bot does to a member's
+                // roles, and it should not take opening the block to notice.
+                const panel = block.panel || {};
+                const mode = [];
+                if (panel.exclusive) mode.push('exclusive');
+                if (panel.maxRoles) mode.push('max ' + panel.maxRoles + (panel.maxRoles === 1 ? ' role' : ' roles'));
+                if (panel.requireConfirmation) mode.push('asks for confirmation first');
+                const bits = [];
+                if (!block.buttons.length) {
+                    bits.push('No buttons');
+                } else {
+                    bits.push(block.buttons.length + ' button' + (block.buttons.length === 1 ? '' : 's'));
+                    bits.push(block.buttons.map(b => b.label || b.roleName).slice(0, 3).join(', '));
+                }
+                return bits.concat(mode).join(' · ');
             }
             case 'role_select': {
                 const n = block.options.length;

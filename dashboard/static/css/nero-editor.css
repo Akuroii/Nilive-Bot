@@ -183,6 +183,12 @@ select.input, .input {
     cursor: pointer;
     white-space: nowrap;
 }
+/* A phone thumb needs about 32px; the switch was 27. Only the height grows,
+   the bar keeps one line. */
+@media (max-width: 980px) {
+    .mode-switch button { min-height: 32px; padding: 6px 12px; }
+    .bar-actions .btn { min-height: 32px; }
+}
 .mode-switch button[aria-selected="true"] {
     background: var(--accent-soft);
     color: var(--text);
@@ -996,6 +1002,10 @@ dialog {
     padding: 0;
     width: min(560px, calc(100vw - 28px));
     box-shadow: var(--shadow);
+    /* A dialog taller than the screen must scroll, never hang off the top
+       edge where its Close button is unreachable. */
+    max-height: calc(100vh - 20px);
+    overflow: auto;
 }
 dialog::backdrop { background: rgba(4, 5, 9, 0.7); }
 .dialog-card { padding: 20px; display: flex; flex-direction: column; gap: 10px; }
@@ -1549,7 +1559,10 @@ button.dc-select { font: inherit; text-align: left; color: #949ba4; }
         gap: 6px;
     }
     .ws-field { flex: 1 1 110px; }
-    .ws-actions .btn { padding: 6px 8px; font-size: 12px; }
+    /* Thumb-sized: Classic / V2 / Add / Dev / ⋯ were 27px tall, under every
+       touch-target guideline. 32px is the smallest that still fits the bar. */
+    .ws-actions .btn { padding: 6px 10px; font-size: 12px; min-height: 32px; }
+    .ws-actions .menu-dots { min-width: 36px; }
     :host([data-writing]) .workspace-bar { display: none; }
 }
 
@@ -1620,6 +1633,81 @@ button.dc-select { font: inherit; text-align: left; color: #949ba4; }
 .draft-main .hint { font-size: 11px; }
 .draft-tools { display: flex; gap: 4px; flex: none; }
 .draft-row .btn { padding: 5px 9px; }
+
+/* ── starters: ready examples, one card each ─────────────────────
+   A card is one tap target with a name, one line of what it makes, and a
+   verb. On a phone the verb sits under the note instead of pushing it. */
+.starter-list {
+    display: flex; flex-direction: column; gap: 8px; margin: 6px 0 10px;
+    /* the list scrolls, not the dialog, so Close never moves away */
+    max-height: min(52vh, 420px);
+    overflow: auto;
+}
+
+.starter {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    gap: 2px 10px;
+    width: 100%;
+    text-align: left;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    background: var(--surface-2);
+    padding: 10px 12px;
+    cursor: pointer;
+    color: inherit;
+    font: inherit;
+}
+.starter:hover, .starter:focus-visible { border-color: var(--accent); background: var(--accent-soft); }
+.starter-name { font-size: 14px; font-weight: 600; }
+.starter-note { grid-column: 1; font-size: 12px; color: var(--muted); line-height: 1.35; }
+.starter-go {
+    grid-column: 2; grid-row: 1 / span 2; align-self: center;
+    font-size: 12px; color: var(--accent); white-space: nowrap;
+}
+@media (max-width: 560px) {
+    .starter { grid-template-columns: 1fr; padding: 12px; }
+    .starter-go { grid-column: 1; grid-row: auto; margin-top: 4px; }
+}
+
+/* a block type the current format does not have: shown, disabled, explained */
+.menu-item.is-unavailable { opacity: 0.55; cursor: default; }
+.menu-item.is-unavailable:hover { background: transparent; }
+.menu-item.is-unavailable .menu-note { float: right; margin-left: 8px; }
+
+/* a long menu on a phone: the line that says there is more below.
+   The Add menu in V2 has eleven entries; at 320 that is taller than the
+   screen, and a popover that ends mid-list looks complete. */
+@media (max-width: 560px) {
+    #add-menu, #more-menu {
+        max-height: min(68vh, 520px);
+        overflow-y: auto;
+        overscroll-behavior: contain;
+    }
+    #add-menu::after, #more-menu::after {
+        content: '';
+        position: sticky;
+        bottom: 0;
+        display: block;
+        height: 16px;
+        margin-top: -16px;
+        pointer-events: none;
+        background: linear-gradient(to bottom, transparent, var(--surface-2));
+    }
+}
+
+/* the block that was just added: a short ring so a long list still shows it */
+.block.just-added { animation: ne-just-added 1.6s ease-out; }
+@keyframes ne-just-added {
+    0% { box-shadow: 0 0 0 2px var(--accent); }
+    70% { box-shadow: 0 0 0 2px var(--accent); }
+    100% { box-shadow: 0 0 0 2px transparent; }
+}
+
+/* the confirmation setting: its own row, never squeezed into a column */
+.field-check { gap: 4px; }
+.field-check .checkbox { align-items: flex-start; }
+.field-check .checkbox span { line-height: 1.35; }
 
 /* "Button does": the choice and its fields */
 .does-fields { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
