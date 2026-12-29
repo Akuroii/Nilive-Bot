@@ -29,12 +29,8 @@
         MEDIA: 12,
         SEPARATOR: 14,
         CONTAINER: 17,
-        // Tentative: the brief names Collapsible as part of V2. Discord's
-        // public component table at the time of writing does not document a
-        // collapsible type number; discord.py 2.7.1 has no class for it.
-        // This constant is isolated here so the send path can be corrected
-        // in one place once the live payload is verified.
-        COLLAPSIBLE: 18,
+        // Discord Component Reference: Collapsible is type 24; type 18 is a modal Label.
+        COLLAPSIBLE: 24,
     };
 
     const IS_COMPONENTS_V2 = 1 << 15; // 32768
@@ -539,9 +535,11 @@
                 if (!children.length) return null;
                 return {
                     type: T.COLLAPSIBLE,
-                    label: block.label || 'Details',
-                    collapsed: !block.open,
-                    components: children,
+                    items: [{
+                        label: String(block.label || 'Details').slice(0, 100),
+                        expanded: !!block.open,
+                        components: children,
+                    }],
                 };
             }
             case 'role_buttons': {
@@ -568,7 +566,8 @@
 
     function toV2Payload(doc) {
         const components = doc.blocks.map(b => v2Node(b, 'root')).filter(Boolean);
-        const payload = { flags: IS_COMPONENTS_V2 };
+        // V2 text-display mentions do not ping unless an owner opts in later.
+        const payload = { flags: IS_COMPONENTS_V2, allowed_mentions: { parse: [] } };
         if (components.length) payload.components = components;
         const files = attachmentsOf(doc);
         if (files.length) payload.attachments = files.map((f, i) => ({ id: String(i), filename: f.name }));
@@ -584,6 +583,8 @@
         if (!node || typeof node !== 'object') return;
         visit(node);
         (node.components || []).forEach(child => walk(child, visit));
+        // Collapsible item objects are not components; their child components are.
+        (node.items || []).forEach(item => (item.components || []).forEach(child => walk(child, visit)));
         if (node.accessory) walk(node.accessory, visit);
     }
 
@@ -723,6 +724,10 @@
                     }
                     if (child.type === 'collapsible' && context !== 'root' && context !== 'container') {
                         add('error', 'A collapsible may only sit at the top level or in a container.', child.id);
+                    }
+                    if (context === 'collapsible' &&
+                        !['text', 'section', 'media', 'separator', 'role_buttons', 'role_select', 'action_menu'].includes(child.type)) {
+                        add('error', 'A collapsible can only contain Action Rows, Sections, Text Displays, Media Galleries, or Separators.', child.id);
                     }
                     checkChildren(child.children || [], child.type, child.id);
                 });

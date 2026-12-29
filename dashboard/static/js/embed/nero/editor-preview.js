@@ -318,17 +318,21 @@
     }
 
     function renderCollapsible(node, attachmentUrls) {
-        const details = document.createElement('details');
-        details.className = 'dc-collapsible';
-        details.open = !node.collapsed;
-        const summary = document.createElement('summary');
-        summary.textContent = node.label || (node.collapsed ? 'Show details' : 'Hide details');
-        details.appendChild(summary);
-        (node.components || []).forEach(child => {
-            const rendered = renderV2Node(child, attachmentUrls);
-            if (rendered) details.appendChild(rendered);
+        const box = document.createElement('div');
+        (node.items || []).forEach(item => {
+            const details = document.createElement('details');
+            details.className = 'dc-collapsible';
+            details.open = !!item.expanded;
+            const summary = document.createElement('summary');
+            summary.textContent = item.label || 'Details';
+            details.appendChild(summary);
+            (item.components || []).forEach(child => {
+                const rendered = renderV2Node(child, attachmentUrls);
+                if (rendered) details.appendChild(rendered);
+            });
+            box.appendChild(details);
         });
-        return details;
+        return box;
     }
 
     function renderV2Node(node, attachmentUrls) {
@@ -339,7 +343,7 @@
             case 12: return renderMediaGallery(node, attachmentUrls);
             case 14: return renderSeparator(node);
             case 17: return renderContainer(node, attachmentUrls);
-            case 18: return renderCollapsible(node, attachmentUrls);
+            case 24: return renderCollapsible(node, attachmentUrls);
             default: return null;
         }
     }
@@ -409,6 +413,7 @@
             if (!node || typeof node !== 'object') return;
             count += 1;
             (node.components || []).forEach(walk);
+            (node.items || []).forEach(item => (item.components || []).forEach(walk));
             if (node.accessory) walk(node.accessory);
         }
         (payload.components || []).forEach(walk);
