@@ -1,5 +1,11 @@
 # Round 6 — templates must survive
 
+> **Note on this branch.** The round notes below were written on
+> `arena/c13682d3-nilive-bot`, which shipped a preview launcher (a throw-away
+> database and an automatic reviewer session) so the editor could be reviewed
+> without Discord OAuth. This branch removes that launcher; its mentions below
+> are history, not what runs here. See `README.md` at the top of this folder.
+
 The report from the owner was short and exact: a template whose embed carries
 `url`, `timestamp` and `author.url` opened in the new editor, was saved, and
 all three were **gone from the row**. The load only showed a warning, and Save

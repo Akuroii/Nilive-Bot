@@ -320,18 +320,6 @@ def inject_check_icon():
 
 
 @app.context_processor
-def inject_preview_build():
-    """Whether the preview build is enabled (NERO_PREVIEW_BUILD=1).
-
-    base.html uses it for one extra navigation entry pointing at the new
-    message editor. The flag is read at import time next to the route itself,
-    so the link and the route always appear (or disappear) together; every
-    normal deployment keeps a byte-identical sidebar.
-    """
-    return {"nero_preview_build": os.getenv("NERO_PREVIEW_BUILD") == "1"}
-
-
-@app.context_processor
 def inject_currency():
     from dashboard.permissions import get_session_guild_id
     from dashboard.utils.currency_ctx import context as _currency_context
@@ -1465,59 +1453,26 @@ def embed_builder_v2():
                   **ctx)
 
 
-# ── Message editor preview build ──────────────────────────────────────────────
-# A THIRD route, for review only: the new block-list editor rendered inside
-# the real dashboard shell, so it can be judged in the place it will live.
+# ── The new message editor (not the default yet) ─────────────────────────
+# A THIRD page next to /embed-builder (Classic, the default) and
+# /embed-builder/v2: the block-list editor, inside the real dashboard shell.
 #
-# OFF BY DEFAULT, and PUBLIC WHEN ON — both on purpose.
-#   * The route is only REGISTERED when NERO_PREVIEW_BUILD=1 (set by
-#     scripts/run_preview_server.py). Without the flag it does not exist at all,
-#     so the dashboard keeps its invariant "every page is behind a permission
-#     check" — the route audit in tests/test_dashboard_developer_gate.py walks
-#     url_map and is right to demand that.
-#   * When registered it has no @require_page, so the editor can be opened by
-#     URL and reviewed without a Discord OAuth round-trip (impossible on a
-#     review box). It reads NO database row without a session, renders mock
-#     fixtures only, has no send route and writes nothing.
-# When the editor becomes the real /embed-builder, this route gains
-# require_page("embedbuilder") or is removed (see docs/nero-editor/README.md,
-# "Next step").
+# It is a normal page: the same permission as /embed-builder, the same
+# session, the same server. It reads roles and channels from
+# /api/guild/roles and /api/guild/channels — the two endpoints the old page
+# already calls — so it holds no fixture data of its own. It has no send
+# route and writes no database rows: the draft lives in this browser, and
+# templates go through the existing /api/embedbuilder/template routes.
 #
-# Signed in or not:
-#   * with a session: the real guild id/name (same key the send route will
-#     use for drafts), so a reviewer sees their own server label;
-#   * without one: a fixed preview guild id/name, so the sidebar, draft
-#     namespace and labels still render — and nothing real is read.
-#
-# What it deliberately does NOT do:
-#   * no send route, no database write, no Discord call — the editor keeps its
-#     draft in the browser's IndexedDB and renders its preview from the
-#     serialized payload (mock fixtures);
-#   * it is not in the navigation and nothing links to it, so it cannot be
-#     mistaken for the shipped editor while it is under review.
-#
-# The page module (data-page-module="nero-editor-preview") loads the editor's
-# own files and mounts them into a shadow root; see
-# dashboard/templates/manage/embed_builder_preview.html for why.
-PREVIEW_GUILD_ID = 900000000000000003
-PREVIEW_GUILD_NAME = "Nero Preview Server"
-
-
-if os.getenv("NERO_PREVIEW_BUILD") == "1":
-    @app.route("/embed-builder/preview")
-    def embed_builder_preview():
-        ctx = get_current_user_context()
-        if ctx.get("guild_id"):
-            # Signed in: prefer the name the session carries, else the stored one.
-            ctx["guild_name"] = ctx.get("guild_name") or _stored_guild_name(ctx.get("guild_id"))
-        else:
-            ctx.update({
-                "guild_id": PREVIEW_GUILD_ID,
-                "guild_name": PREVIEW_GUILD_NAME,
-                "user": {"id": 0, "username": "Preview reviewer", "avatar": None},
-                "user_level": "guest",
-            })
-        return render("manage/embed_builder_preview.html", **ctx)
+# When the owner accepts it, this becomes /embed-builder and the old page
+# retires (see docs/nero-editor/README.md).
+@app.route("/embed-builder/preview")
+@require_page("embedbuilder")
+def embed_builder_preview():
+    ctx = get_current_user_context()
+    if ctx.get("guild_id"):
+        ctx["guild_name"] = ctx.get("guild_name") or _stored_guild_name(ctx.get("guild_id"))
+    return render("manage/embed_builder_preview.html", **ctx)
 
 
 # ── Reaction roles ─────────────────────────────────────────────────────────────

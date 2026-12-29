@@ -184,10 +184,10 @@ The walk is not a substitute for the owner's phone: it can measure geometry,
 not feel. It is also how the Cancel bug was found — the suite had only ever
 closed that dialog with Escape or by saving.
 
-## 6. The Draft PR
+## 6. The Draft PR — and what this branch is
 
-Branch **`nero-editor-draft-pr`**, built as a copy of this branch's tip
-(`ad03a32` + the round-7 commit) with the preview scaffolding removed. It is a
+This **is** the Draft PR branch (`nero-editor-draft-pr`), built as a copy of
+the work branch's tip (`5a17b0f`) with the preview scaffolding removed. It is a
 Draft: no review requested, nothing merged, `/embed-builder` stays the default,
 and the new editor cannot send.
 
@@ -209,17 +209,20 @@ mock guild/roles/channels data.
   servers;
 * the starters build from those real roles.
 
-**The guard still holds**: a request without a session to
-`/embed-builder/preview` is redirected to `/login` — checked in the PR branch,
-not in this one (see its `tests/test_editor_route_guard.py`).
+**The guard holds here**: a request without a session to
+`/embed-builder/preview` is redirected to `/login` — checked by this branch's
+`tests/test_editor_route_guard.py`, together with the permission wrapper on the
+view and the fact that the rendered page carries the session's own server.
 
-**Tests run on the PR branch itself**, not on this one: the three node
-harnesses (`test_nero_roundtrip.js`, `test_nero_legacy.js`,
-`test_nero_starters.js`), the pytest files that cover the row contract, and the
-new route-guard test. The 435-check browser suite is **not** in the PR and
-could not run there — it drives the preview launcher, which is exactly what the
-PR must not contain. The PR description says so in the "what is unverified"
-section.
+**Tests run on this branch itself**, not on the work branch: the three node
+harnesses (`test_nero_roundtrip.js` 80, `test_nero_legacy.js` 71,
+`test_nero_starters.js` 43 — the developer stress tree is not here), the pytest
+files that cover the row contract (31), and `tests/test_editor_route_guard.py`
+(5), which pins "no session → `/login`", the permission wrapper, and that the
+rendered page carries the session's own server and none of the preview build's
+strings. The 435-check browser suite is **not** here and could not run here —
+it drives the preview launcher, which is exactly what this branch must not
+contain.
 
 ## 7. Honest gaps
 

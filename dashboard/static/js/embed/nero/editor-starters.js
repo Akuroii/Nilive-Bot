@@ -139,15 +139,9 @@
         },
     ];
 
-    // Not offered anywhere in the UI: a 40-component V2 tree is stress data,
-    // not something a server owner should paste into a live channel.
-    const DEVELOPER = [
-        { id: 'stress-40', label: '40 nested components (V2)', formats: ['v2'] },
-    ];
 
     function entryFor(id) {
-        return CATALOG.find(item => item.id === id) ||
-            DEVELOPER.find(item => item.id === id) || null;
+        return CATALOG.find(item => item.id === id) || null;
     }
 
     function list(format) {
@@ -160,12 +154,6 @@
         if (!entry) return null;
         let blocks = [];
         let sets = [];
-        if (id === 'stress-40') {
-            const doc = root.NeroFixtures ? root.NeroFixtures.nestedFixture(guildId) : null;
-            if (!doc) return null;
-            doc.format = 'v2';
-            return doc;
-        }
         const built = entry.build(guildId);
         if (Array.isArray(built)) {
             blocks = built;
@@ -183,6 +171,5 @@
         list: list,
         build: build,
         entry: entryFor,
-        developerList: () => DEVELOPER.slice(),
     };
 })(window);

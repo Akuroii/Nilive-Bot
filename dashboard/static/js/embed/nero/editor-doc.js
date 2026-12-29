@@ -193,37 +193,47 @@
         }, patch || {}), 'set');
     }
 
-    const GUILDS = [
-        {
-            id: '1001', name: 'Nero Demo Server',
-            roles: [
-                { id: '2001', name: 'Member', color: '#87909f' },
-                { id: '2002', name: 'Gamer', color: '#57F287' },
-                { id: '2003', name: 'Announcements', color: '#FEE75C' },
-                { id: '2004', name: 'Events', color: '#EB459E' },
-                { id: '2005', name: 'Booster', color: '#EB459E' },
-                { id: '2006', name: 'Verified', color: '#5865F2' },
-            ],
-            channels: [
-                { id: '3001', name: 'welcome', type: 'text' },
-                { id: '3002', name: 'roles', type: 'text' },
-                { id: '3003', name: 'announcements', type: 'announcement' },
-                { id: '3004', name: 'Support thread', type: 'thread' },
-            ],
-        },
-        {
-            id: '1002', name: 'Second Server',
-            roles: [
-                { id: '2101', name: 'Member', color: '#87909f' },
-                { id: '2102', name: 'Artist', color: '#57F287' },
-                { id: '2103', name: 'Booster', color: '#EB459E' },
-            ],
-            channels: [
-                { id: '3101', name: 'general', type: 'text' },
-                { id: '3102', name: 'roles', type: 'text' },
-            ],
-        },
-    ];
+    // The servers, roles and channels the editor knows about. Empty until the
+    // page hands over what the session already has (setContext below): the
+    // editor never invents a server, a role or a channel.
+    const EMPTY_GUILD = { id: '', name: '', roles: [], channels: [] };
+    let GUILDS = [EMPTY_GUILD];
+
+    function normalizeRole(role) {
+        if (!role || role.id == null) return null;
+        return {
+            id: String(role.id),
+            name: String(role.name || role.text || role.id),
+            color: role.color || null,
+            position: Number.isFinite(role.position) ? role.position : 0,
+            managed: !!role.managed,
+            assignable: role.assignable !== false,
+        };
+    }
+
+    function normalizeChannel(channel) {
+        if (!channel || channel.id == null) return null;
+        return {
+            id: String(channel.id),
+            name: String(channel.name || channel.text || channel.id),
+            type: channel.type == null ? 'text' : channel.type,
+        };
+    }
+
+    // Called once at boot with the session's own server (and again if the page
+    // ever switches server). Anything missing is simply absent — a picker with
+    // no roles says so instead of showing a demo guild.
+    function setContext(context) {
+        const list = Array.isArray(context) ? context : (context ? [context] : []);
+        GUILDS = list.map(entry => ({
+            id: String(entry.id || ''),
+            name: String(entry.name || ''),
+            roles: (entry.roles || []).map(normalizeRole).filter(Boolean),
+            channels: (entry.channels || []).map(normalizeChannel).filter(Boolean),
+        })).filter(entry => entry.id);
+        if (!GUILDS.length) GUILDS = [EMPTY_GUILD];
+        return GUILDS;
+    }
 
     function guildById(id) {
         return GUILDS.find(g => g.id === String(id)) || GUILDS[0];
@@ -875,7 +885,8 @@
         IS_COMPONENTS_V2: IS_COMPONENTS_V2,
         LIMITS: LIMITS,
         BLOCK_TYPES: BLOCK_TYPES,
-        GUILDS: GUILDS,
+        GUILDS: () => GUILDS,
+        setContext: setContext,
         guildById: guildById,
         newDocument: newDocument,
         cloneDoc: cloneDoc,

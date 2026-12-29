@@ -1,69 +1,47 @@
-# Nero message editor — audit + preview build
+# Nero message editor — the new block editor
 
-Status: **preview build, awaiting approval.** Round 6 fixes the reported data
-loss (see `06-round6-templates.md`): a template loaded and saved without edits
-comes back byte for byte, and a row that cannot be written back exactly offers
-`Save as new` instead of replacing it. Nothing is merged, deployed or
-opened as a pull request. The old editor (`/embed-builder`), its template,
-`embed-composer.js` and every backend route are **unchanged**; `base.html`,
-the login page and every production route are **unchanged** too. The new page
-is reachable by URL only (it is not in the navigation), it sends nothing and
-it writes no database rows.
+Status: **Draft PR. Not merged, not deployed, `/embed-builder` is still the
+default.** The new editor is a normal dashboard page at
+`/embed-builder/preview`, behind the same permission as `/embed-builder`
+(`require_page("embedbuilder")`). It sends nothing, writes no row of its own
+and holds no fixture data: its roles and channels come from this server
+(`/api/guild/roles`, `/api/guild/channels` — the two endpoints the old editor
+already calls), and drafts live in this browser's IndexedDB.
 
-No login is needed anywhere in the preview environment — Discord OAuth cannot
-complete on a review box (discord.com refuses the connection), so the launcher
-makes the whole dashboard reachable:
+The old editor (`dashboard/templates/manage/embedbuilder.html` and its
+scripts), `base.html` and every production route are unchanged. Nothing links
+to the new page yet, so no owner can land on it by accident.
 
-- the launcher adds a preview-only `before_request` hook **to the app object it
-  starts** (never in `dashboard/`): any request without a session gets one, as
-  a fixed "Preview reviewer" with a seeded manual `owner` grant in the seeded
-  preview guild. `/`, `/members`, `/embed-builder`, the editor — everything
-  just opens;
-- the editor route is **only registered when `NERO_PREVIEW_BUILD=1`** (the
-  launcher sets it) and has no `@require_page`, so `/embed-builder/preview`
-  works even if a session is somehow missing. Without the flag the route does
-  not exist at all, which keeps the dashboard's "every page is behind a
-  permission check" invariant (the route audit in
-  `tests/test_dashboard_developer_gate.py` walks `url_map` and is right to
-  demand it — that test passes unchanged);
-- **where to find it:** with the flag on, the sidebar shows a second Manage
-  entry under "Embed Builder" — `MESSAGE EDITOR` with a `preview` tag —
-  pointing at `/embed-builder/preview`. It is one extra `{% if %}` in
-  `base.html` next to the route's own flag, so a normal deployment renders the
-  identical sidebar and links nowhere new;
-- none of the real guards were touched. The suite proves it in a clean
-  subprocess: the same app imported **without** the launcher's hook still
-  sends `/`, `/embed-builder` and `/members` to `/login`.
+What this branch does **not** contain, because the review asked for the product
+and not the preview harness:
 
-Before this editor becomes the real `/embed-builder`, the route goes back
-behind `require_page("embedbuilder")` or is removed, and the preview hook
-stays out of the deployment — see "Next step".
+* `scripts/run_preview_server.py` and its `install_preview_session()` — the
+  launcher that gave every request a signed-in reviewer;
+* the `NERO_PREVIEW_BUILD` route flag (the route is registered always, behind
+  the permission);
+* the `MESSAGE EDITOR` sidebar entry in `base.html`;
+* `prototype/` — the Playwright harness and its fixtures;
+* `dashboard/static/js/embed/nero/editor-fixtures.js` and the mock guild /
+  roles / channels it carried, with the "Fixtures…" dialog that loaded them.
 
-## Must be removed before this is merged
+A request without a session gets `/login`, like every other page:
+`tests/test_editor_route_guard.py` pins it.
 
-The preview build is scaffolding, not the feature. These four are the complete
-list; `02-round2-parity.md` §6 repeats it next to the parity table:
+**Unverified in this branch:** the editor's JavaScript is exercised by the
+435-check browser suite on the work branch (`arena/c13682d3-nilive-bot`), which
+cannot run here because it drives the launcher this branch does not ship. What
+runs here: `scripts/test_nero_roundtrip.js`, `scripts/test_nero_legacy.js`,
+`scripts/test_nero_starters.js`, `tests/test_template_rows.py`,
+`tests/test_action_select_menus.py`, `tests/test_embed_footer_paths.py` and
+`tests/test_editor_route_guard.py`.
 
-1. `dashboard/templates/base.html` — the `MESSAGE EDITOR` sidebar entry and its
-   `preview` pill.
-2. `dashboard/app.py` — the `/embed-builder/preview` route under
-   `NERO_PREVIEW_BUILD`, and `inject_preview_build()`.
-3. `scripts/run_preview_server.py` — the launcher, above all
-   `install_preview_session(app)`, the only reason pages open without a login.
-   **Round 7 removed all four in the Draft PR branch** (`nero-editor-draft-pr`,
-   see `07-round7-owner-notes.md` §6), together with the mock guild/roles/
-   channels data and `editor-fixtures.js`; the copy's route is a normal page
-   behind `require_page("embedbuilder")` and its roles come from
-   `/api/guild/roles`.
-4. `prototype/nero-editor/tests/test_preview.py` — the nav-entry and
-   "no route without the flag" checks (they test the scaffold), plus the
-   `NERO_PREVIEW_BUILD` mentions in these docs.
+## How this branch relates to the work branch
 
-Recorded tree: `main` at `3426c8fa2c76b075e86a48455ae0651514666a05`
-(branch `arena/c13682d3-nilive-bot`, branched from that commit), plus
-`b9ce969` (audit + standalone prototype) and the commit that follows it
-(this preview build). `git status` was clean before that commit; the paths it
-adds are listed below.
+Every round of this editor was built and verified on
+`arena/c13682d3-nilive-bot`; this branch is a copy of its tip with the preview
+scaffolding removed and the page wired to real server data. The round notes
+below (`02`…`07`) describe the work as it was tested there; `07-round7-notes`
+§6 says exactly what differs here.
 
 ## What is in this folder
 
@@ -80,7 +58,6 @@ adds are listed below.
 | `docs/nero-editor-audit/03-document-model.md` | Classic vs Components V2, one envelope, extension of `model.js` |
 | `docs/nero-editor-audit/04-known-traps.md` | The traps, verified on this HEAD, with file:line evidence |
 | `docs/nero-editor/screenshots/` | 1440 / 390 / 320 screenshots from the acceptance run, taken inside the dashboard |
-| `prototype/nero-editor/tests/` | The Playwright acceptance suite (+ its `pixel.png` fixture) |
 
 The editor itself lives in the dashboard now — it is a real page, not a
 standalone file:
@@ -90,13 +67,11 @@ standalone file:
 | `dashboard/templates/manage/embed_builder_preview.html` | The page: mount point, page-module declaration, editor markup in a `<template>` |
 | `dashboard/static/js/embed/nero/editor-doc.js` | Document model, block types, serialization, validation, Classic→V2 |
 | `dashboard/static/js/embed/nero/editor-legacy.js` | The bridge between blocks and the old `embed_templates` document (templates, studio JSON, Discord payload import) |
-| `dashboard/static/js/embed/nero/editor-fixtures.js` | The mock fixtures (classic, role buttons, action menus, nested 40, …) |
 | `dashboard/static/js/embed/nero/editor-preview.js` | Renders **only** the serialized payload |
 | `dashboard/static/js/embed/nero/editor-panel.js` | The one floating-panel system: popovers on a desktop, sheets on a phone, geometry only |
 | `dashboard/static/js/embed/nero/editor-draft.js` | IndexedDB drafts: per (guild, format), attachment bytes included |
 | `dashboard/static/js/embed/nero/editor-app.js` | Page module: mounts the editor into a shadow root, `init`/`destroy` |
 | `dashboard/static/css/nero-editor.css` | The editor's own sheet, loaded **inside** that shadow root |
-| `scripts/run_preview_server.py` | Local launcher: throw-away DB + the project's env-gated review login |
 
 ## Run it
 
@@ -119,15 +94,10 @@ dashboard's local review login (`DASHBOARD_DEMO_LOGIN` stays off, so
 
 Running the page inside your own dashboard instead: start it with
 `NERO_PREVIEW_BUILD=1` in the environment and open
-`/embed-builder/preview` after your normal login — it then uses your real
-guild id and name.
-
-Without a session the page renders a fixed preview guild
-(`Nero Preview Server`, id `900000000000000003`) and a "Preview reviewer /
-Guest" identity so the real sidebar, topbar and draft namespace still work;
-it reads no database row in that case. If you do visit it inside a normal
-signed-in dashboard session, it uses your guild id and name instead. The route
-reads no query string and writes nothing.
+`/embed-builder/preview` after your normal login. The page uses the session's
+own server (id and name), its roles and its channels — there is no preview
+identity and no fixed guild: without a session the page is `/login`, like every
+other page. The route reads no query string and writes nothing.
 
 ### Open it on your phone
 
@@ -447,9 +417,9 @@ boxes in the screenshots; the payload and layout are unaffected.
 6. **A11y and phone checks** are automated only for the tested paths
    (tabs, scroll, overflow, focus); no screen-reader or real-device pass was
    run.
-7. **Real Discord guild data** is not used: role/channel lists are the mock
-   fixtures, clearly labelled. Guild id/name are the session's when signed in,
-   otherwise the fixed preview guild (`Nero Preview Server`).
+7. **Roles and channels are real but not cached**: they are read once at boot
+   from `/api/guild/roles` and `/api/guild/channels`; with no network the
+   pickers are empty and say they could not be read.
 8. **The old editor's phone defect** is verified by code inspection at HEAD;
    the originally cited commit `c8afe31` is not present in this clone.
 9. **Two tabs are proven in one browser context** (`BroadcastChannel`); two

@@ -1,5 +1,5 @@
 /* ═══════════════════════════════════════════════════════════════
-   Nero message editor — preview-build behaviour (local, mock data).
+   Nero message editor — the page's behaviour.
 
    Mounted as the page module `nero-editor-preview`
    (dashboard/templates/manage/embed_builder_preview.html) through
@@ -27,7 +27,6 @@
     const D = window.NeroDoc;
     const L = window.NeroLegacy;
     const NP = window.NeroPanel;
-    const F = window.NeroFixtures;
     const P = window.NeroPreview;
 
     const SAVE_DELAY = 700;
@@ -126,6 +125,7 @@
         saveDialog: { mode: 'name' },
         draftName: '',
         draftList: [],
+        contextProblem: null,   // roles/channels could not be read
         jsonTab: 'import',
         actionSets: [],            // server-side manager rows
         asEditing: null,
@@ -338,6 +338,9 @@
     function roleOptions(guildId, includeNone) {
         const roles = D.guildById(guildId).roles.map(r => ({ value: r.id, label: r.name }));
         if (includeNone) roles.unshift({ value: '', label: 'No requirement' });
+        if (!roles.length) {
+            roles.push({ value: '', label: state.contextProblem ? 'Roles could not be read' : 'No roles yet' });
+        }
         return roles;
     }
 
@@ -1731,7 +1734,7 @@
             (state.draftName ? 'draft “' + state.draftName + '” · ' : '') +
             (state.format === 'v2' ? 'Components V2' : 'Classic') + ' · ' +
             (files ? files + ' attachment' + (files === 1 ? '' : 's') : 'no attachments') +
-            ' · preview build';
+            '';
     }
 
     // ── save as a named template ─────────────────────────────────
@@ -2910,8 +2913,9 @@
         applyTabs(true);
     }
 
-    // ── mode / guild / fixtures / conversion ─────────────────────
+    // ── mode / server / conversion ───────────────────────────────
     async function boot() {
+        await loadServerContext();
         fillGuilds();
         fillTargets();
         bindEvents();
@@ -2923,7 +2927,7 @@
             // One real server: the picker shows it and stays shut.
             $('guild-select').disabled = true;
         } else {
-            state.guildId = readPref('guild') || D.GUILDS[0].id;
+            state.guildId = readPref('guild') || (D.GUILDS()[0] || {}).id || '';
         }
         state.format = readPref('format') === 'v2' ? 'v2' : 'classic';
         $('guild-select').value = state.guildId;
@@ -3017,9 +3021,38 @@
         return doc;
     }
 
+    // The editor knows one server: the one this page was rendered for. Its
+    // roles and channels come from the same two endpoints the old editor
+    // calls, with the session cookie the page already has. If they cannot be
+    // read, the pickers say so — no demo server is invented to fill them.
+    async function loadServerContext() {
+        const guildId = state.lockedGuild ? String(host.dataset.guildId || '') : '';
+        if (!guildId) return;
+        const name = host.dataset.guildName || '';
+        let roles = [];
+        let channels = [];
+        let problem = null;
+        try {
+            const [rolesResponse, channelsResponse] = await Promise.all([
+                fetch('/api/guild/roles', { credentials: 'same-origin', headers: { Accept: 'application/json' } }),
+                fetch('/api/guild/channels', { credentials: 'same-origin', headers: { Accept: 'application/json' } }),
+            ]);
+            if (rolesResponse.ok) roles = (await rolesResponse.json()).results || [];
+            if (channelsResponse.ok) channels = (await channelsResponse.json()).results || [];
+            if (!rolesResponse.ok || !channelsResponse.ok) {
+                problem = 'Some of this server\u2019s roles or channels could not be read.';
+            }
+        } catch (error) {
+            problem = 'This server\u2019s roles and channels could not be read \u2014 reload the page.';
+        }
+        D.setContext([{ id: guildId, name: name, roles: roles, channels: channels }]);
+        state.contextProblem = problem;
+        return { roles: roles.length, channels: channels.length };
+    }
+
     function fillGuilds() {
         const select = $('guild-select');
-        D.GUILDS.forEach(guild => {
+        D.GUILDS().forEach(guild => {
             const option = h('option', null, guild.name);
             option.value = guild.id;
             select.appendChild(option);
@@ -3035,7 +3068,7 @@
         if (!select || !state.doc) return;
         select.textContent = '';
         const channels = D.guildById(state.guildId).channels;
-        const none = h('option', null, 'Pick a channel or thread (mock)');
+        const none = h('option', null, 'Pick a channel or thread');
         none.value = '';
         select.appendChild(none);
         channels.forEach(channel => {
@@ -3076,39 +3109,6 @@
         await loadCurrent();
     }
 
-    async function loadFixture(id) {
-        const doc = F.load(id, state.guildId, state.format);
-        if (!doc) return;
-        await keepRestorable('before the fixture');
-        state.doc = normalizeDoc(doc);
-        state.assets = new Map();
-        state.open = new Set();
-        rebuildUrls();
-        renderAddMenu();
-        renderBlocks();
-        commit({ save: false });
-        await saveNow();
-        toast('Fixture loaded: ' + (F.CATALOG.find(f => f.id === id) || {}).label);
-        closeFixtures();
-    }
-
-    function openFixtures() {
-        const list = $('fixtures-menu');
-        list.textContent = '';
-        F.CATALOG.filter(entry => entry.formats.indexOf(state.format) !== -1).forEach(entry => {
-            const button = h('button', 'menu-item', entry.label);
-            button.type = 'button';
-            button.dataset.fixture = entry.id;
-            list.appendChild(button);
-        });
-        const note = h('p', 'hint', 'Fixtures replace this draft with mock content.');
-        list.appendChild(note);
-        openDialog('fixtures-dialog');
-    }
-
-    function closeFixtures() {
-        closeDialog('fixtures-dialog');
-    }
 
     function openLossDialog() {
         const result = D.classicToV2(state.doc);
@@ -4444,7 +4444,6 @@
             createDraftFromDialog();
         });
         listen($('json-btn'), 'click', () => { closeMenus(); openJson(); });
-        listen($('fixtures-btn'), 'click', () => { closeMenus(); openFixtures(); });
         listen($('payload-btn'), 'click', () => { closeMenus(); openDeveloper(); });
         listen($('reset-draft'), 'click', () => { closeMenus(); resetDraft(); });
         listen($('copy-v2'), 'click', () => { closeMenus(); openLossDialog(); });
@@ -4452,10 +4451,6 @@
         listen($('as-add-action'), 'click', addActionDraft);
         listen($('as-save'), 'click', saveActionSet);
         listen($('as-new'), 'click', () => { editActionSet(null); $('as-status').textContent = 'New Action Set'; $('as-name').focus(); });
-        listen($('fixtures-menu'), 'click', event => {
-            const button = event.target.closest('[data-fixture]');
-            if (button) loadFixture(button.dataset.fixture);
-        });
 
         // ── templates ────────────────────────────────────────────
         listen($('template-save'), 'click', saveTemplate);
@@ -4632,9 +4627,12 @@
         resetState();
         state.lockedGuild = Boolean(host.dataset.guildId);
         if (state.lockedGuild) {
-            const primary = D.GUILDS[0];
-            primary.id = String(host.dataset.guildId);
-            if (host.dataset.guildName) primary.name = host.dataset.guildName;
+            D.setContext([{
+                id: String(host.dataset.guildId),
+                name: host.dataset.guildName || '',
+                roles: [],
+                channels: [],
+            }]);
         }
         host.dataset.embedded = '1';
         delete host.dataset.pane;

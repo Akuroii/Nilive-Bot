@@ -1,5 +1,11 @@
 # Round 4 — fewer things, honest saving, and a preview that answers
 
+> **Note on this branch.** The round notes below were written on
+> `arena/c13682d3-nilive-bot`, which shipped a preview launcher (a throw-away
+> database and an automatic reviewer session) so the editor could be reviewed
+> without Discord OAuth. This branch removes that launcher; its mentions below
+> are history, not what runs here. See `README.md` at the top of this folder.
+
 > Rule for this round: **the page must tell the truth about what it saved, and
 > nothing in it may send or reload.**
 > Branch `arena/c13682d3-nilive-bot`. No merge, no pull request, no deploy, no

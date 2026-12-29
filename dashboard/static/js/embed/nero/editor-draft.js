@@ -272,7 +272,7 @@
     }
 
     // ONE restorable copy of the draft that was on screen before a
-    // destructive step (import, template load, Reset, fixture). Same store,
+    // destructive step (import, template load, Reset). Same store,
     // separate key, overwritten by the next destructive step.
     async function saveRestore(guildId, format, doc, label) {
         const db = await openDb();

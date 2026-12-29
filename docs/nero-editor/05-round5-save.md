@@ -1,5 +1,11 @@
 # Round 5 — a Save button, several named drafts, one choice per button
 
+> **Note on this branch.** The round notes below were written on
+> `arena/c13682d3-nilive-bot`, which shipped a preview launcher (a throw-away
+> database and an automatic reviewer session) so the editor could be reviewed
+> without Discord OAuth. This branch removes that launcher; its mentions below
+> are history, not what runs here. See `README.md` at the top of this folder.
+
 > Rule for this round: **the message is still the only thing on screen, and
 > every new control must be able to say what it did.**
 > Branch `arena/c13682d3-nilive-bot`, on top of `9352912`. No merge, no pull

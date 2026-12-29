@@ -1,12 +1,13 @@
 {% extends "base.html" %}
 
 {# ═══════════════════════════════════════════════════════════════════════════
-   Message editor — PREVIEW BUILD (page shell only).
+   Message editor — the new editor, at /embed-builder/preview (page shell only).
 
-   This is the new Nero message editor, rendered inside the real dashboard
-   shell so it can be reviewed where it will live. It is reachable by URL
-   only (nothing links to it), it sends nothing, and it writes no database
-   rows: drafts live in the browser's IndexedDB, per (guild, format).
+   The block-list editor, rendered inside the real dashboard shell. It sits
+   behind the same permission as /embed-builder, which stays the default until
+   the owner accepts this one. It sends nothing and writes no database row of
+   its own: drafts live in the browser's IndexedDB, per (guild, format), and
+   templates go through the existing /api/embedbuilder/template routes.
 
    What lives here and nowhere else:
      * the mount point + the page-module declaration
@@ -49,7 +50,7 @@
      data-page-module="nero-editor-preview"
      data-guild-id="{{ guild_id or '' }}"
      data-guild-name="{{ guild_name or '' }}"
-     data-page-script="{{ url_for('static', filename='js/embed/discord-markdown.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-doc.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-legacy.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-fixtures.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-starters.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-preview.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-panel.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-draft.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-app.js', v='20261228') }}">
+     data-page-script="{{ url_for('static', filename='js/embed/discord-markdown.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-doc.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-legacy.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-starters.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-preview.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-panel.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-draft.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-app.js', v='20261228') }}">
     <template id="nero-editor-shell">
         <link rel="stylesheet" href="{{ url_for('static', filename='css/nero-editor.css', v='20261228') }}">
 
@@ -81,14 +82,13 @@
                     </div>
 
                         <div class="menu-wrap">
-                        {# Developer tools exist only in the preview build. #}
+                        {# The payload inspector: what would be sent, and the limits. #}
                         <button type="button" id="dev-btn" class="btn ghost dev-trigger"
                                 aria-haspopup="true" aria-expanded="false" aria-controls="developer-panel"
-                                title="Developer tools (preview build only)">Dev</button>
+                                title="Payload and limits">Dev</button>
                         <div id="developer-panel" class="menu ne-panel dev-menu" role="menu"
                              aria-label="Developer tools" data-panel="developer" data-anchor="dev-btn" hidden>
-                            <p class="menu-title">Preview build only</p>
-                            <button type="button" class="menu-item" id="fixtures-btn">Fixtures…</button>
+                            <p class="menu-title">Inspect</p>
                             <button type="button" class="menu-item" id="payload-btn">Serialized payload…</button>
                             <button type="button" class="menu-item" id="copy-payload">Copy payload JSON</button>
                         </div>
@@ -288,17 +288,6 @@
                     <button type="button" class="btn ghost small" id="payload-download">Download .json</button>
                 </div>
                 <pre id="payload-json" class="payload-json"></pre>
-                <div class="dialog-actions">
-                    <button class="btn ghost" value="close">Close</button>
-                </div>
-            </form>
-        </dialog>
-
-        {# ── Fixtures ────────────────────────────────────────────────────── #}
-        <dialog id="fixtures-dialog" aria-labelledby="fixtures-title">
-            <form method="dialog" class="dialog-card">
-                <h2 id="fixtures-title">Fixtures</h2>
-                <div id="fixtures-menu" class="menu-list"></div>
                 <div class="dialog-actions">
                     <button class="btn ghost" value="close">Close</button>
                 </div>
