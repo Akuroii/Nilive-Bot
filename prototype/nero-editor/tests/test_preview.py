@@ -583,7 +583,14 @@ def canon_legacy(leg: dict) -> dict:
         },
     }
     if leg.get("action_select_menus"):
-        out["action_select_menus"] = leg["action_select_menus"]
+        # The save route owns a menu's row index (docs/nero-editor/
+        # 08-template-save-contract.md): it is recomputed from the buttons and
+        # role selects above it, so it is compared by the server-side tests,
+        # not here.
+        out["action_select_menus"] = [
+            {key: value for key, value in menu.items() if key != "row_index"}
+            for menu in leg["action_select_menus"]
+        ]
         referenced = {o.get("action_set_id") for m in leg["action_select_menus"]
                       for o in m.get("options", [])}
         out["action_sets"] = [s for s in (leg.get("action_sets") or []) if s.get("id") in referenced]
@@ -2109,8 +2116,11 @@ def round6_suite(browser) -> None:
     headers = {"X-CSRF-Token": page.evaluate("window.__CSRF_TOKEN__")}
 
     # ── the owner's repro, end to end ─────────────────────────────
-    seeded = context.request.post(BASE + "/api/embedbuilder/template/save",
-                                  data={"name": "r6 row", **ROUND6_ROW}, headers=headers)
+    # A row that ALREADY exists, written as-is: the new editor has to write it
+    # back, so seeding it through the save route would be testing the wrong
+    # thing (a first save has nothing to preserve from).
+    seeded = context.request.post(BASE + "/__preview/seed-template",
+                                  data={"name": "r6 row", "data": ROUND6_ROW}, headers=headers)
     check("round 6: the owner's row is seeded", seeded.status == 200, seeded.text()[:120])
 
     page.evaluate("window.NeroProto.refreshTemplates()"
@@ -2207,8 +2217,8 @@ def round6_suite(browser) -> None:
     page.click("#templates-dialog button[value='close']")
 
     # ── a flat row stays flat, strings stay strings ───────────────
-    flat = context.request.post(BASE + "/api/embedbuilder/template/save",
-                                data={"name": "r6 flat", **ROUND6_FLAT_ROW, "flat": True},
+    flat = context.request.post(BASE + "/__preview/seed-template",
+                                data={"name": "r6 flat", "data": ROUND6_FLAT_ROW},
                                 headers=headers)
     check("round 6 flat: a bare-embed row is seeded", flat.status == 200, flat.text()[:120])
     flat_row = row_of(context, headers, "r6 flat")
@@ -2253,11 +2263,10 @@ def round6_suite(browser) -> None:
         "id": f"sel_{i}", "placeholder": f"Pick {i}", "min_values": 1, "max_values": 1,
         "options": [{"id": f"o_{i}", "label": f"Role {i}", "role_id": f"30{i:02d}"}],
     } for i in range(6)]
-    seeded_blocked = context.request.post(BASE + "/api/embedbuilder/template/save",
-                                          data={"name": "r6 blocked", "content": "Six selects",
-                                                "embeds": [], "buttons": [],
-                                                "select_menus": six_selects,
-                                                "panel_config": {}},
+    seeded_blocked = context.request.post(BASE + "/__preview/seed-template",
+                                          data={"name": "r6 blocked", "data": {
+                                              "content": "Six selects", "embeds": [], "buttons": [],
+                                              "select_menus": six_selects, "panel_config": {}}},
                                           headers=headers)
     check("round 6 blocked: a row Discord cannot hold is seeded", seeded_blocked.status == 200,
           seeded_blocked.text()[:140])

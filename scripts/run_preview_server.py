@@ -90,6 +90,41 @@ def seed_preview_guild(db_path: str) -> None:
         conn.close()
 
 
+def install_seed_route(app) -> None:
+    """A preview-only way to put a ROW in `embed_templates`, exactly as given.
+
+    The suite needs rows that already exist: rows an older editor wrote, rows
+    the new editor has to write back unchanged. Saving through the product
+    route cannot create those — that is precisely the contract — so the
+    launcher (never `dashboard/`) writes the row straight to the database.
+    """
+    import json as _json
+    from flask import jsonify, request
+    from dashboard.permissions import get_session_guild_id
+
+    @app.route("/__preview/seed-template", methods=["POST"])
+    def _seed_template():                       # pragma: no cover - dev only
+        payload = request.get_json(silent=True) or request.form or {}
+        name = str(payload.get("name") or "").strip().lower()
+        doc = payload.get("data")
+        if isinstance(doc, str):
+            try:
+                doc = _json.loads(doc)
+            except Exception:
+                doc = None
+        if not name or not isinstance(doc, dict):
+            return jsonify({"success": False, "error": "name and data are required"}), 400
+        conn = sqlite3.connect(os.environ["DATABASE_PATH"])
+        try:
+            conn.execute(
+                "INSERT OR REPLACE INTO embed_templates (guild_id, name, data) VALUES (?, ?, ?)",
+                (get_session_guild_id(), name, _json.dumps(doc)))
+            conn.commit()
+        finally:
+            conn.close()
+        return jsonify({"success": True, "name": name})
+
+
 def install_preview_session(app) -> None:
     """Create the review session for every request that lacks one.
 
@@ -140,6 +175,7 @@ def main() -> int:
 
     from dashboard.app import app           # noqa: E402
     install_preview_session(app)
+    install_seed_route(app)
 
     print("=" * 72)
     print("Nero dashboard + message editor — preview build")
