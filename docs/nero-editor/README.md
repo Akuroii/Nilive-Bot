@@ -1,6 +1,9 @@
 # Nero message editor — audit + preview build
 
-Status: **preview build, awaiting approval.** Nothing is merged, deployed or
+Status: **preview build, awaiting approval.** Round 6 fixes the reported data
+loss (see `06-round6-templates.md`): a template loaded and saved without edits
+comes back byte for byte, and a row that cannot be written back exactly offers
+`Save as new` instead of replacing it. Nothing is merged, deployed or
 opened as a pull request. The old editor (`/embed-builder`), its template,
 `embed-composer.js` and every backend route are **unchanged**; `base.html`,
 the login page and every production route are **unchanged** too. The new page
@@ -65,6 +68,7 @@ adds are listed below.
 | `docs/nero-editor/03-round3-space.md` | Round 3: the one panel system, phone writing mode, autosizing, summaries, long labels, the Action Sets manager, geometry results |
 | `docs/nero-editor/04-round4-safety.md` | Round 4: the five-entry menu + Dev panel, the workspace bar, honest save/offline/session wording, two-tab conflict, the restorable copy, preview interactions, the three bugs found on the way |
 | `docs/nero-editor/05-round5-save.md` | Round 5: Save as a named template (Ctrl+S, overwrite guard, V2 refusal), several named drafts, one "Button does" choice, the one-line problems strip, sticky parent headers, the phone bar |
+| `docs/nero-editor/06-round6-templates.md` | Round 6: templates must survive — every key carried through load → save (unknown ones too), title URL / author URL / timestamp inputs, the lossless round-trip guard + `Save as new`, the row kept before an overwrite, binding across a reload, field-by-field row tests and the read-only audit script |
 | `docs/nero-editor-audit/01-parity.md` | Old `/embed-builder` UI → API → Discord parity table |
 | `docs/nero-editor-audit/02-module-reuse.md` | Reuse/replace decision for every `dashboard/static/js/embed/*` module |
 | `docs/nero-editor-audit/03-document-model.md` | Classic vs Components V2, one envelope, extension of `model.js` |
@@ -331,8 +335,12 @@ Results recorded on this tree (details and deviations below):
 
 - **`npm test`** (with `.venv` active, jsdom installed) — exit code **1**:
   `41 harness(es), 1 failure(s): scripts/test_dashboard_streak_prestige_mvp.js`,
-  which `docs/TESTING.md` lists as failing on `main` already. The 41st is the
-  round-2 bridge harness, `scripts/test_nero_legacy.js` (68 checks).
+  which `docs/TESTING.md` lists as failing on `main` already. That harness set
+  includes the round-2 bridge (`scripts/test_nero_legacy.js`, 71 checks) and the
+  round-6 row-by-row round trip (`scripts/test_nero_roundtrip.js`, 80 checks);
+  `tests/test_template_rows.py` (5 checks) covers the server contract, and
+  `scripts/audit_template_roundtrip.py` is the read-only audit of a real
+  database copy.
 
 Both "NEW" Python failures are environment, not product or preview failures,
 and both behave exactly as they did before this work:
@@ -391,6 +399,9 @@ All of them are the real page inside the dashboard shell (sidebar + topbar).
 | `44-r5-problems-1440.png` | 1440: the one-line problems pill back to `No problems` |
 | `45-r5-nesting-1440.png` | 1440: a parent header pinned over its scrolling children, guide line |
 | `46-r5-phone-390.png` / `46-r5-phone-320.png` | 390 / 320: full-width Server and Send to, actions row, problems pill |
+| `47-r6-kept-1440.png` | 1440: Title URL / Author URL / Timestamp fields filled from the row, the title drawn as a link, the timestamp beside the footer, `Template “r6 row” · saved` |
+| `48-r6-templates-1440.png` | 1440: Templates dialog — `Restore previous` and the kept copy from before the last save |
+| `49-r6-phone-390.png` | 390: the same dialog on a phone, actions wrapped inside the card |
 
 The headless container has **no emoji font**, so emoji glyphs render as
 boxes in the screenshots; the payload and layout are unaffected.
@@ -438,14 +449,27 @@ boxes in the screenshots; the payload and layout are unaffected.
 11. **htmx navigation** into and out of the page is exercised only by the page
    module lifecycle (`init`/`destroy` are wired through `nav-lifecycle.js`);
    the click-through path was not scripted.
-12. **The template binding is not persisted.** A reload forgets which named
-   template the message came from; the next Save asks again and never replaces
-   an existing name on one click (see `05-round5-save.md` §8).
+12. **The template binding survives a reload, the kept copy does not.** The
+   draft record remembers which named template the message is saved as (round
+   6), but the copy kept before an overwrite is one per template name, in the
+   browser that overwrote, and clearing site data loses it
+   (`06-round6-templates.md` §5, §10).
 13. **Action buttons cannot be sent.** They are stored, validated with a
    warning and previewed, but the send route still needs a real `custom_id`;
    the items in `05-round5-save.md` §9 cover that stage.
 14. **The two-row phone bar** fits at 320 with nothing clipped, but whether it
    costs too much vertical room is the owner's phone test to judge.
+15. **The lossless guard judges the row, not the message.** Round 6 stops an
+   overwrite when the row cannot be written back exactly (Discord's limits, an
+   action type the editor cannot edit, an unused Action Set, a `guild_id`).
+   It does not decide whether a template is *sensible*; Problems still says
+   that, and the row is saved as it is.
+16. **The audit script is a check, not a fix.** It needs `node`, reads the
+   bridge from this checkout, and only ever reads a copy of the database; a row
+   it reports must be edited by hand or saved from the editor under a new name.
+17. **The template line hides on a 390 px phone** while the draft
+   `Restore previous draft` button is showing — the bar cannot hold both, and
+   the Save button's colour still says saved vs unsaved.
 
 ## Next step
 

@@ -130,6 +130,18 @@
         return blocks.join('');
     }
 
+    // A timestamp is stored as ISO text; show it the way Discord does
+    // ("28 December 2026 14:05") and fall back to what was typed.
+    function stamp(value) {
+        if (!value) return '';
+        const date = new Date(String(value));
+        if (isNaN(date.getTime())) return String(value);
+        return date.toLocaleString(undefined, {
+            day: 'numeric', month: 'long', year: 'numeric',
+            hour: '2-digit', minute: '2-digit',
+        });
+    }
+
     function renderEmbed(embed, attachmentUrls) {
         const card = h('div', 'dc-embed');
         if (typeof embed.color === 'number') {
@@ -143,8 +155,9 @@
             body.appendChild(author);
         }
         if (embed.title) {
-            const title = h('div', 'dc-embed-title');
+            const title = h('div', embed.url ? 'dc-embed-title linked' : 'dc-embed-title');
             title.innerHTML = renderMarkup(String(embed.title), 'title');
+            if (embed.url) title.title = embed.url;
             body.appendChild(title);
         }
         if (embed.description) {
@@ -170,10 +183,18 @@
         if (embed.thumbnail && embed.thumbnail.url) {
             card.appendChild(mediaNode(embed.thumbnail.url, attachmentUrls, 'dc-thumb', 'Thumbnail'));
         }
-        if (embed.footer) {
+        if (embed.footer || embed.timestamp) {
             const footer = h('div', 'dc-embed-footer');
-            if (embed.footer.icon_url) footer.appendChild(mediaNode(embed.footer.icon_url, attachmentUrls, 'dc-avatar xs'));
-            footer.appendChild(h('span', null, embed.footer.text || ''));
+            if (embed.footer && embed.footer.icon_url) {
+                footer.appendChild(mediaNode(embed.footer.icon_url, attachmentUrls, 'dc-avatar xs'));
+            }
+            const text = (embed.footer && embed.footer.text) || '';
+            if (text) footer.appendChild(h('span', null, text));
+            const when = stamp(embed.timestamp);
+            if (when) {
+                if (text) footer.appendChild(h('span', 'dc-dot', ' • '));
+                footer.appendChild(h('span', 'dc-stamp', when));
+            }
             body.appendChild(footer);
         }
         card.appendChild(body);

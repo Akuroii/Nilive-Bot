@@ -40,7 +40,6 @@ from utils.action_menus import (
     get_action_set_usage_map,
     list_action_sets,
     sanitize_template_action_sets,
-    strip_internal_menu_fields,
     update_action_set,
     validate_action_select_menus,
 )
@@ -92,6 +91,14 @@ def _footer_errors(embeds, files_by_name) -> str | None:
             return err.replace("Embed", f"Embed {i + 1}", 1)
     return None
 
+
+# The keys a template request uses for the message itself. Anything else in
+# the body belongs to a bare embed (when `flat` is set) or is a key this route
+# has no field for and must store back untouched.
+STRUCTURAL_KEYS = {
+    "name", "flat", "content", "embeds", "buttons", "select_menus",
+    "panel_config", "action_select_menus", "action_sets",
+}
 
 THREAD_CHANNEL_TYPES = (10, 11, 12)  # announcement / public / private threads
 
@@ -1155,7 +1162,15 @@ def api_embedbuilder_save_template():
     if not name:
         return jsonify({"success": False, "error": "Template name required"})
 
-    embeds = data.get("embeds") or []
+    # `flat` means the caller is sending one bare embed (the shape very old
+    # /embed_create rows are stored in) instead of a whole message.
+    flat_in = bool(data.get("flat"))
+    bare = {key: value for key, value in data.items()
+            if key not in STRUCTURAL_KEYS}
+    if flat_in and not isinstance(data.get("embeds"), list):
+        embeds = [bare]
+    else:
+        embeds = data.get("embeds") or []
     ok, err = _validate_embeds(embeds)
     if not ok:
         return jsonify({"success": False, "error": err})
@@ -1196,14 +1211,21 @@ def api_embedbuilder_save_template():
         if menu_err or norm_menus is None:
             return jsonify({"success": False, "error": menu_err or "Invalid Action Select Menus"}), 400
 
-        clean_action_menus = strip_internal_menu_fields(norm_menus)
+        # Store the menus as they arrived (validation already passed them)
+        # rather than rebuilding them from a fixed key list: a menu can carry
+        # fields Discord ignores, and a template must give them back.
+        clean_action_menus = []
+        for menu in action_select_menus:
+            clean_action_menus.append({
+                key: value for key, value in menu.items() if not str(key).startswith("_")
+            })
         # Snapshot ONLY the Action Sets referenced by this template (guild-owned preferred, no guild_id embedded)
         referenced_ids = []
         seen_ids = set()
-        for m in clean_action_menus:
-            for opt in m["options"]:
-                as_id = opt["action_set_id"]
-                if as_id not in seen_ids:
+        for m in norm_menus:
+            for opt in m.get("options") or []:
+                as_id = opt.get("action_set_id")
+                if as_id and as_id not in seen_ids:
                     seen_ids.add(as_id)
                     referenced_ids.append(as_id)
         for as_id in referenced_ids:
@@ -1215,16 +1237,41 @@ def api_embedbuilder_save_template():
                     "actions": src["actions"],
                 })
 
-    doc = {
-        "content": data.get("content") or "",
+    # Start from the request itself and then write the fields this route owns
+    # over the top. Anything else the caller sent (a key from a newer editor,
+    # a key no editor has an input for) is stored back exactly as it arrived
+    # instead of being dropped by a fixed key list.
+    owned = {"name", "flat", "content", "embeds", "buttons", "select_menus",
+             "panel_config"}
+    if flat_in:
+        # A bare embed has no top-level keys of its own; anything else the
+        # caller sent belongs inside the embed and is already in `embeds`.
+        doc = {}
+    else:
+        doc = {key: value for key, value in data.items() if key not in owned}
+    content = data.get("content")
+    panel = data.get("panel_config")
+    doc.update({
+        "content": content if isinstance(content, str) else "",
         "embeds": embeds,
         "buttons": buttons,
         "select_menus": select_menus,
-        "panel_config": data.get("panel_config") or {},
-    }
+        "panel_config": panel if isinstance(panel, dict) else {},
+    })
     if clean_action_menus:
         doc["action_select_menus"] = clean_action_menus
         doc["action_sets"] = snapshot_action_sets
+    elif "action_sets" in doc:
+        # No menus to reference them; keep them only if they are portable.
+        clean_sets, sets_err = sanitize_template_action_sets(doc.get("action_sets"))
+        doc["action_sets"] = list(clean_sets.values()) if not sets_err and clean_sets is not None else []
+
+    # A row stored as one bare embed (very old /embed_create rows) stays bare,
+    # so re-saving it does not change the shape of the row.
+    if data.get("flat") and isinstance(doc.get("embeds"), list) and len(doc["embeds"]) == 1 \
+            and not doc["content"] and not buttons and not select_menus \
+            and not doc.get("action_select_menus") and not doc.get("action_sets"):
+        doc = doc["embeds"][0]
 
     async def save():
         async with aiosqlite.connect(DB_PATH) as db:
@@ -1277,8 +1324,13 @@ def api_embedbuilder_get_template(name: str):
         return jsonify({"template": None})
 
     # Legacy rows: data was a single embed dict, no "embeds"/"content" keys.
-    if "embeds" not in doc and "content" not in doc:
+    # `legacy_shape` and `raw` travel with the document so the editor knows
+    # exactly which JSON to write back (and can compare before overwriting).
+    stored = doc
+    shape = "wrapped"
+    if isinstance(doc, dict) and "embeds" not in doc and "content" not in doc:
         doc = {"content": "", "embeds": [doc]}
+        shape = "flat"
 
     # Sanitize any embedded action_sets to guarantee no foreign guild_id leaks
     if isinstance(doc, dict) and "action_sets" in doc:
@@ -1287,8 +1339,11 @@ def api_embedbuilder_get_template(name: str):
             doc["action_sets"] = list(clean_sets.values())
         else:
             doc["action_sets"] = []
+        if shape == "wrapped":
+            # An unchanged save must reproduce this row byte for byte.
+            stored["action_sets"] = doc["action_sets"]
 
-    return jsonify({"template": doc})
+    return jsonify({"template": doc, "legacy_shape": shape, "raw": stored})
 
 
 @api_bp.route("/embedbuilder/template/<name>", methods=["DELETE"])

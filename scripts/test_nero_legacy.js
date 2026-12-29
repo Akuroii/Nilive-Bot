@@ -21,6 +21,7 @@ function assert(cond, name, extra) {
 }
 function section(t) { console.log('\n== ' + t + ' =='); }
 function eq(a, b) { return JSON.stringify(a) === JSON.stringify(b); }
+const EQ = eq;
 
 const ROOT = path.join(__dirname, '..');
 const DOC_PATH = path.join(ROOT, 'dashboard', 'static', 'js', 'embed', 'nero', 'editor-doc.js');
@@ -256,11 +257,17 @@ const lossy = {
     attachments: [{ name: 'a.png' }],
 };
 const lossyResult = L.fromLegacy(lossy, { guildId: '1001' });
-const where = lossyResult.report.unmapped.map(u => u.where);
+const where = lossyResult.report.kept.map(u => u.where);
 assert(where.indexOf('flags') !== -1, 'unknown top-level key is reported');
 assert(where.indexOf('unknown_thing') !== -1, 'unknown nested key is reported');
-assert(where.indexOf('attachments') !== -1, 'attachments are reported, not silently dropped');
+assert(lossyResult.report.unmapped.some(u => u.where === 'attachments'),
+    'attachments are reported, not silently dropped');
 assert(lossyResult.doc.blocks.length === 1, 'the rest still imports');
+// …and reported means kept, not dropped: the row comes back with them.
+const lossyBack = L.toLegacy(lossyResult.doc);
+assert(lossyBack.flags === 32768, 'unknown top-level key survives the round trip');
+assert(EQ(lossyBack.unknown_thing, { nested: true }), 'unknown nested key survives');
+assert(lossyResult.report.diff.length === 0, 'and nothing else moved', JSON.stringify(lossyResult.report.diff));
 
 const trimmed = L.fromLegacy({
     embeds: new Array(12).fill({ title: 'x' }),

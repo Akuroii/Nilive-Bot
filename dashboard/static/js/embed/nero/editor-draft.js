@@ -104,7 +104,8 @@
                 if (!cursor) { resolve(); return; }
                 const record = cursor.value || {};
                 const key = String(record.key || '');
-                if (key.indexOf(prefix) === 0 && key.indexOf(':restore') === -1) {
+                if (key.indexOf(prefix) === 0 && key.indexOf(':restore') === -1
+                    && key.indexOf(':row:') === -1 && key.indexOf(':binding') === -1) {
                     out.push({
                         id: key.slice(prefix.length),
                         name: record.name || DEFAULT_NAME,
@@ -151,6 +152,7 @@
         }, []) : [];
         drafts.delete(draftKey(guildId, format, id));
         drafts.delete(draftKey(guildId, format, id) + ':restore');
+        drafts.delete(draftKey(guildId, format, id) + ':binding');
         const assets = transaction.objectStore(ASSETS);
         files.forEach(assetId => assets.delete(assetId));
         await new Promise((resolve, reject) => {
@@ -189,7 +191,13 @@
             await new Promise((resolve) => { write.oncomplete = resolve; write.onerror = resolve; });
             record = legacy;
         }
-        if (!record || !record.doc) return { doc: null, assets: new Map(), name: record && record.name };
+        if (!record || !record.doc) {
+            return {
+                doc: null, assets: new Map(), name: record && record.name,
+                template: (record && record.template) || await loadTemplateBinding(guildId, format),
+            };
+        }
+        const binding = await loadTemplateBinding(guildId, format);
         const assets = new Map();
         const assetStore = tx(db, [ASSETS], 'readonly').objectStore(ASSETS);
         const names = (record.doc.blocks || []).reduce((list, block) => {
@@ -200,10 +208,17 @@
             const entry = await requestToPromise(assetStore.get(file.assetId));
             if (entry && entry.blob) assets.set(file.assetId, entry.blob);
         }));
-        return { doc: record.doc, assets: assets, updatedAt: record.updatedAt, name: record.name || DEFAULT_NAME };
+        return {
+            doc: record.doc, assets: assets, updatedAt: record.updatedAt,
+            name: record.name || DEFAULT_NAME,
+            // Which named template this draft was saved as, and the message as
+            // it was at that moment: the footer's "saved / unsaved" answer has
+            // to survive a reload, not just a re-render.
+            template: binding || record.template || null,
+        };
     }
 
-    async function saveDraft(guildId, format, doc, assets) {
+    async function saveDraft(guildId, format, doc, assets, meta) {
         if (forcedRemaining > 0) {
             forcedRemaining -= 1;
             // Shaped like the DOMException a full disk produces.
@@ -221,7 +236,7 @@
         });
         const draftStore = transaction.objectStore(DRAFTS);
         const existing = await requestToPromise(draftStore.get(draftKey(guildId, format)));
-        draftStore.put({
+        const record = {
             key: draftKey(guildId, format),
             guildId: String(guildId),
             format: format === 'v2' ? 'v2' : 'classic',
@@ -229,7 +244,13 @@
             docId: doc.id,
             updatedAt: new Date().toISOString(),
             doc: JSON.parse(JSON.stringify(doc)),
-        });
+        };
+        if (meta && Object.prototype.hasOwnProperty.call(meta, 'template')) {
+            if (meta.template) record.template = meta.template;
+        } else if (existing && existing.template) {
+            record.template = existing.template;
+        }
+        draftStore.put(record);
         const assetStore = transaction.objectStore(ASSETS);
         assetMap.forEach((blob, id) => {
             assetStore.put({ id: id, blob: blob, updatedAt: new Date().toISOString() });
@@ -287,6 +308,87 @@
         });
     }
 
+    // The named template the current draft is saved as. It lives in its own
+    // record, so writing it can never race with (or roll back) the document
+    // in the draft record next to it.
+    function bindingKey(guildId, format) {
+        return draftKey(guildId, format) + ':binding';
+    }
+
+    async function saveTemplateBinding(guildId, format, template) {
+        const db = await openDb();
+        const transaction = tx(db, [DRAFTS], 'readwrite');
+        const draftStore = transaction.objectStore(DRAFTS);
+        if (template) {
+            draftStore.put({
+                key: bindingKey(guildId, format),
+                guildId: String(guildId),
+                format: format === 'v2' ? 'v2' : 'classic',
+                updatedAt: new Date().toISOString(),
+                template: template,
+            });
+        } else {
+            draftStore.delete(bindingKey(guildId, format));
+        }
+        await new Promise((resolve, reject) => {
+            transaction.oncomplete = resolve;
+            transaction.onerror = () => reject(transaction.error || new Error('Binding save failed.'));
+        });
+        return { written: true };
+    }
+
+    async function loadTemplateBinding(guildId, format) {
+        const db = await openDb();
+        const store = tx(db, [DRAFTS], 'readonly').objectStore(DRAFTS);
+        const record = await requestToPromise(store.get(bindingKey(guildId, format)));
+        return (record && record.template) || null;
+    }
+
+    // The row a template had BEFORE the editor replaced it. Kept per template
+    // name, on this device, without touching the database schema: the next
+    // overwrite replaces it, so there is always exactly one way back.
+    function rowKey(guildId, format, name) {
+        return draftKey(guildId, format) + ':row:' + String(name || '').toLowerCase();
+    }
+
+    async function saveRowBackup(guildId, format, name, row, shape) {
+        const db = await openDb();
+        const transaction = tx(db, [DRAFTS], 'readwrite');
+        const at = new Date().toISOString();
+        transaction.objectStore(DRAFTS).put({
+            key: rowKey(guildId, format, name),
+            guildId: String(guildId),
+            format: format === 'v2' ? 'v2' : 'classic',
+            name: String(name || '').toLowerCase(),
+            shape: shape === 'flat' ? 'flat' : 'wrapped',
+            updatedAt: at,
+            row: JSON.parse(JSON.stringify(row || {})),
+        });
+        await new Promise((resolve, reject) => {
+            transaction.oncomplete = resolve;
+            transaction.onerror = () => reject(transaction.error || new Error('Backup failed.'));
+        });
+        return { at: at };
+    }
+
+    async function loadRowBackup(guildId, format, name) {
+        const db = await openDb();
+        const store = tx(db, [DRAFTS], 'readonly').objectStore(DRAFTS);
+        const record = await requestToPromise(store.get(rowKey(guildId, format, name)));
+        if (!record || !record.row) return null;
+        return { row: record.row, shape: record.shape || 'wrapped', at: record.updatedAt || null };
+    }
+
+    async function removeRowBackup(guildId, format, name) {
+        const db = await openDb();
+        const transaction = tx(db, [DRAFTS], 'readwrite');
+        transaction.objectStore(DRAFTS).delete(rowKey(guildId, format, name));
+        await new Promise((resolve, reject) => {
+            transaction.oncomplete = resolve;
+            transaction.onerror = () => reject(transaction.error || new Error('Backup delete failed.'));
+        });
+    }
+
     async function removeDraft(guildId, format) {
         const db = await openDb();
         const transaction = tx(db, [DRAFTS], 'readwrite');
@@ -307,6 +409,11 @@
         setActive: setActive,
         saveDraft: saveDraft,
         saveRestore: saveRestore,
+        saveTemplateBinding: saveTemplateBinding,
+        loadTemplateBinding: loadTemplateBinding,
+        saveRowBackup: saveRowBackup,
+        loadRowBackup: loadRowBackup,
+        removeRowBackup: removeRowBackup,
         loadRestore: loadRestore,
         removeRestore: removeRestore,
         removeDraft: removeDraft,

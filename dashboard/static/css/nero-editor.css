@@ -764,6 +764,9 @@ select.input, .input {
 .dc-embed-body { display: flex; flex-direction: column; gap: 7px; min-width: 0; flex: 1 1 auto; }
 .dc-embed-author { display: flex; align-items: center; gap: 6px; font-size: 12.5px; color: #dbdee1; }
 .dc-embed-title { font-weight: 600; color: #f2f3f5; font-size: 15px; overflow-wrap: anywhere; }
+.dc-embed-title.linked { color: #00a8fc; }
+.dc-embed-title.linked:hover { text-decoration: underline; }
+.dc-dot, .dc-stamp { opacity: .78; }
 .dc-embed-desc { color: #dbdee1; font-size: 13.5px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .dc-fields { display: flex; flex-wrap: wrap; gap: 8px 18px; }
 .dc-field { flex: 1 1 100%; min-width: 0; }
@@ -980,7 +983,8 @@ select.input, .input[type="text"], .input:not([type]) { max-width: 100%; }
 /* A restore button on a phone already takes the room the template state
    needed; the Save button's colour still shows saved vs unsaved. */
 @media (max-width: 560px) {
-    .statusbar:has(#restore-btn:not([hidden])) .template-state { display: none; }
+    .statusbar:has(#restore-btn:not([hidden])) .template-state,
+    .statusbar.has-restore .template-state { display: none; }
 }
 
 /* ── dialog + toast ─────────────────────────────────────────── */

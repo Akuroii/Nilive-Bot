@@ -1035,9 +1035,19 @@ def sanitize_template_action_sets(
         norm, err = validate_action_set_payload(candidate, require_id=True)
         if err or not norm:
             return None, f"Invalid Action Set in template: {err}"
+        # Keep any key the caller put on an action: the validated values win,
+        # but a template that carries an extra field gets it back.
+        raw_actions = candidate.get("actions")
+        raw_list = raw_actions if isinstance(raw_actions, list) else []
+        actions = []
+        for index, norm_action in enumerate(norm["actions"]):
+            extra = raw_list[index] if index < len(raw_list) and isinstance(raw_list[index], dict) else {}
+            merged = {key: value for key, value in extra.items() if key != "type"}
+            merged.update(norm_action)
+            actions.append(merged)
         cleaned[norm["id"]] = {
             "id": norm["id"],
             "name": norm["name"],
-            "actions": norm["actions"],
+            "actions": actions,
         }
     return cleaned, None

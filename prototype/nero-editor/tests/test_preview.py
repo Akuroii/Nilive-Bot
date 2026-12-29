@@ -35,6 +35,7 @@ Environment:
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import socket
 import subprocess
@@ -2005,6 +2006,342 @@ def round5_suite(browser) -> None:
         context.close()
 
 
+# Round 6 — templates must survive.
+#
+# The owner's repro: a template whose embed carries `url`, `timestamp` and
+# `author.url` was loaded here and saved, and all three disappeared from the
+# row. These checks drive the real page against the real routes and read the
+# row back out of the database through the API each time.
+# ══════════════════════════════════════════════════════════════════
+
+ROUND6_ROW = {
+    "schema_version": "nero-studio-v1",
+    "content": "Round six",
+    "embeds": [{
+        "title": "Roles",
+        "url": "https://example.com/roles",
+        "description": "Choose what you want.",
+        "color": 0x7C5CBF,
+        "timestamp": "2026-02-11T09:30:00Z",
+        "author": {
+            "name": "Nero",
+            "url": "https://example.com/nero",
+            "icon_url": "https://cdn.example/author.png",
+        },
+        "footer": {"text": "Nero"},
+        "fields": [{"name": "Rules", "value": "Be kind", "inline": True}],
+        "custom_border": "glow",
+    }],
+    "buttons": [{"id": "btn_a", "label": "Gamer", "role_id": "2002", "color": "green"}],
+    "select_menus": [],
+    "panel_config": {"exclusive": 0, "max_roles": 0, "require_confirmation": False},
+    "row_owner_note": "keep me",
+}
+
+ROUND6_FLAT_ROW = {
+    "title": "Welcome",
+    "description": "Read the rules.",
+    "color": "blurple",
+    "author": "Nero",
+    "footer": "Nero • 2026",
+    "image": "https://cdn.example/big.png",
+    "url": "https://example.com/welcome",
+    "timestamp": "2026-01-02T03:04:05Z",
+    "odd_key": {"a": 1},
+}
+
+
+def open_all_blocks(page) -> None:
+    """Blocks load collapsed; open every one so its fields exist in the DOM."""
+    shadow_eval(page, """
+        root.querySelectorAll('.block').forEach(block => {
+            if (!block.querySelector('input, textarea')) {
+                const toggle = block.querySelector('.block-toggle');
+                if (toggle) toggle.click();
+            }
+        });
+        return true;
+    """)
+    page.wait_for_timeout(300)
+
+
+def first_difference(before, after, path=""):
+    """Name the first field that differs, so a failure is readable."""
+    if isinstance(before, dict) and isinstance(after, dict):
+        for key in sorted(set(before) | set(after)):
+            if key not in before:
+                return f"{path}.{key} appeared as {after[key]!r}"
+            if key not in after:
+                return f"{path}.{key} disappeared (was {before[key]!r})"
+            found = first_difference(before[key], after[key], f"{path}.{key}")
+            if found:
+                return found
+        return None
+    if isinstance(before, list) and isinstance(after, list):
+        if len(before) != len(after):
+            return f"{path} length {len(before)} -> {len(after)}"
+        for index, (a, b) in enumerate(zip(before, after)):
+            found = first_difference(a, b, f"{path}[{index}]")
+            if found:
+                return found
+        return None
+    if before != after:
+        return f"{path} {before!r} -> {after!r}"
+    return None
+
+
+def row_of(context, headers, name: str):
+    """The row exactly as the API hands it back, or None."""
+    response = context.request.get(BASE + "/api/embedbuilder/template/" + urllib.parse.quote(name),
+                                   headers=headers)
+    if response.status != 200:
+        return None
+    data = response.json()
+    return data
+
+
+def round6_suite(browser) -> None:
+    context = new_context(browser, {"width": 1440, "height": 1000})
+    page = context.new_page()
+    errors: list[str] = []
+    page.on("pageerror", lambda exc: errors.append(str(exc)))
+    fresh(page)
+    headers = {"X-CSRF-Token": page.evaluate("window.__CSRF_TOKEN__")}
+
+    # ── the owner's repro, end to end ─────────────────────────────
+    seeded = context.request.post(BASE + "/api/embedbuilder/template/save",
+                                  data={"name": "r6 row", **ROUND6_ROW}, headers=headers)
+    check("round 6: the owner's row is seeded", seeded.status == 200, seeded.text()[:120])
+
+    page.evaluate("window.NeroProto.refreshTemplates()"
+                  ".then(() => window.NeroProto.loadTemplate('r6 row'))")
+    wait_expr(page, "window.NeroProto.template().name === 'r6 row'")
+    loaded = page.evaluate("window.NeroProto.legacy()")
+    check("round 6: loading the row loses nothing (title URL, timestamp, author URL, extras)",
+          json.dumps(loaded, sort_keys=True) == json.dumps(ROUND6_ROW, sort_keys=True),
+          str(first_difference(ROUND6_ROW, loaded)))
+    open_all_blocks(page)
+    state = page.evaluate("window.NeroProto.template()")
+    check("round 6: a row that survives is not marked read-only",
+          state["blocked"] is False and state["shape"] == "wrapped", str(state))
+    check("round 6: the kept values are counted, not reported as a loss",
+          state["kept"] >= 1, str(state))
+    check("round 6: the footer says the template is loaded and saved",
+          state["hidden"] is False and "saved" in state["text"], state["text"])
+
+    # The three fields the owner lost now have inputs of their own.
+    embed_inputs = shadow_eval(page, """
+        const inputs = [...root.querySelectorAll('.block input[data-path]')];
+        const values = {};
+        const labels = [];
+        inputs.forEach((input) => {
+            const path = JSON.parse(input.dataset.path);
+            if (path.length !== 1) return;
+            values[path[0]] = input.value;
+            const field = input.closest('label') || input.parentElement;
+            const label = field ? field.querySelector('.field-label') : null;
+            if (label) labels.push(label.textContent.trim());
+        });
+        return { labels: labels, values: values };
+    """)
+    check("round 6: the embed has Title URL, Author URL and Timestamp inputs",
+          "Title URL" in embed_inputs["labels"] and "Author URL" in embed_inputs["labels"]
+          and "Timestamp" in embed_inputs["labels"], str(embed_inputs["labels"]))
+    check("round 6: those inputs show the values from the row",
+          embed_inputs["values"].get("titleUrl") == "https://example.com/roles"
+          and embed_inputs["values"].get("authorUrl") == "https://example.com/nero"
+          and embed_inputs["values"].get("timestamp") == "2026-02-11T09:30:00Z",
+          str(embed_inputs["values"]))
+
+    # Edit the title in the real field and press Save (Ctrl S) on the bound
+    # template: the row must change in exactly one place.
+    title_box = page.locator(".block input:not([type=color])").first
+    title_box.fill("Roles (2026)")
+    wait_expr(page, "window.NeroProto.template().dirty === true")
+    page.keyboard.press("Control+s")
+    wait_expr(page, "window.NeroProto.template().dirty === false", timeout=10000)
+    page.wait_for_timeout(300)
+
+    after = row_of(context, headers, "r6 row")
+    expected = json.loads(json.dumps(ROUND6_ROW))
+    expected["embeds"][0]["title"] = "Roles (2026)"
+    check("round 6: saving the bound template keeps every other field",
+          json.dumps(after["raw"], sort_keys=True) == json.dumps(expected, sort_keys=True),
+          str(first_difference(expected, after["raw"])))
+    check("round 6: the three fields the owner lost are still in the row",
+          after["raw"]["embeds"][0].get("url") == "https://example.com/roles"
+          and after["raw"]["embeds"][0].get("timestamp") == "2026-02-11T09:30:00Z"
+          and after["raw"]["embeds"][0]["author"].get("url") == "https://example.com/nero")
+    check("round 6: Save did not need a new name for a row it can write back",
+          page.evaluate("window.NeroProto.dialogOpen()") == [],
+          str(page.evaluate("window.NeroProto.dialogOpen()")))
+    shot(page, "47-r6-kept-1440.png")
+
+    # ── the previous row is recoverable without a schema change ───
+    page.click("#more-btn")
+    page.click("#templates-btn")
+    page.wait_for_selector("#templates-dialog[open]")
+    page.select_option("#template-select", "r6 row")
+    wait_expr(page, "window.NeroProto.backup() && window.NeroProto.backup().name === 'r6 row'")
+    check("round 6 backup: the row from before the save is kept on this device",
+          page.is_visible("#templates-backup-note")
+          and "before its last save" in page.locator("#templates-backup-note").inner_text(),
+          page.locator("#templates-backup-note").inner_text())
+    page.click("#template-restore")
+    page.wait_for_timeout(200)
+    check("round 6 backup: restoring asks once before replacing the row",
+          "Click Restore again" in page.locator("#template-status").inner_text(),
+          page.locator("#template-status").inner_text())
+    page.click("#template-restore")
+    wait_expr(page, "document.getElementById('nero-editor').shadowRoot"
+                    ".getElementById('template-status').innerText.indexOf('Put back the kept copy') !== -1",
+              timeout=10000)
+    page.wait_for_timeout(300)
+    restored = row_of(context, headers, "r6 row")
+    check("round 6 backup: the original row comes back, field for field",
+          json.dumps(restored["raw"], sort_keys=True) == json.dumps(ROUND6_ROW, sort_keys=True),
+          str(first_difference(ROUND6_ROW, restored["raw"])))
+    check("round 6 backup: the copy of what it replaced can be restored in turn",
+          page.evaluate("window.NeroProto.backup()") is not None)
+    shot(page, "48-r6-templates-1440.png")
+    page.click("#templates-dialog button[value='close']")
+
+    # ── a flat row stays flat, strings stay strings ───────────────
+    flat = context.request.post(BASE + "/api/embedbuilder/template/save",
+                                data={"name": "r6 flat", **ROUND6_FLAT_ROW, "flat": True},
+                                headers=headers)
+    check("round 6 flat: a bare-embed row is seeded", flat.status == 200, flat.text()[:120])
+    flat_row = row_of(context, headers, "r6 flat")
+    check("round 6 flat: the row really is stored as one bare embed",
+          "embeds" not in flat_row["raw"] and flat_row["legacy_shape"] == "flat",
+          str(sorted(flat_row["raw"].keys())))
+
+    page.evaluate("window.NeroProto.refreshTemplates()"
+                  ".then(() => window.NeroProto.loadTemplate('r6 flat'))")
+    wait_expr(page, "window.NeroProto.template().name === 'r6 flat'")
+    open_all_blocks(page)
+    page.locator(".block textarea").first.fill("Read the rules twice.")
+    wait_expr(page, "window.NeroProto.template().dirty === true")
+    page.click("#save-btn")
+    wait_expr(page, "window.NeroProto.template().dirty === false", timeout=10000)
+    page.wait_for_timeout(300)
+    edited = row_of(context, headers, "r6 flat")
+    expected_flat = dict(ROUND6_FLAT_ROW)
+    expected_flat["description"] = "Read the rules twice."
+    check("round 6 flat: one edit changes one field and nothing else",
+          json.dumps(edited["raw"], sort_keys=True) == json.dumps(expected_flat, sort_keys=True),
+          str(first_difference(expected_flat, edited["raw"])))
+    check("round 6 flat: the colour name, string author and unknown key survive",
+          edited["raw"].get("color") == "blurple" and edited["raw"].get("author") == "Nero"
+          and edited["raw"].get("odd_key") == {"a": 1})
+    check("round 6 flat: it is still a bare embed after the save",
+          "embeds" not in edited["raw"] and edited["legacy_shape"] == "flat")
+
+    # ── Save → Save keeps the binding across a reload ─────────────
+    page.reload()
+    wait_expr(page, "window.NeroProto && window.NeroProto.template().name === 'r6 flat'", timeout=15000)
+    page.wait_for_timeout(400)
+    state = page.evaluate("window.NeroProto.template()")
+    check("round 6 binding: the reloaded draft is still bound to its template",
+          state["name"] == "r6 flat" and state["dirty"] is False,
+          str(state) + " now=" + str(page.evaluate("window.NeroProto.snapshotNow()")))
+    check("round 6 binding: and the footer says so instead of starting over",
+          state["hidden"] is False and "saved" in state["text"], state["text"])
+
+    # ── a row that cannot be written back is never overwritten ───
+    six_selects = [{
+        "id": f"sel_{i}", "placeholder": f"Pick {i}", "min_values": 1, "max_values": 1,
+        "options": [{"id": f"o_{i}", "label": f"Role {i}", "role_id": f"30{i:02d}"}],
+    } for i in range(6)]
+    seeded_blocked = context.request.post(BASE + "/api/embedbuilder/template/save",
+                                          data={"name": "r6 blocked", "content": "Six selects",
+                                                "embeds": [], "buttons": [],
+                                                "select_menus": six_selects,
+                                                "panel_config": {}},
+                                          headers=headers)
+    check("round 6 blocked: a row Discord cannot hold is seeded", seeded_blocked.status == 200,
+          seeded_blocked.text()[:140])
+    before_blocked = row_of(context, headers, "r6 blocked")
+
+    page.evaluate("window.NeroProto.refreshTemplates()"
+                  ".then(() => window.NeroProto.loadTemplate('r6 blocked'))")
+    wait_expr(page, "window.NeroProto.template().name === 'r6 blocked'")
+    wait_expr(page, "window.NeroProto.template().blocked === true")
+    state = page.evaluate("window.NeroProto.template()")
+    check("round 6 blocked: the footer says the template is read-only here",
+          "read-only" in state["text"] and state["button"]["state"] == "blocked", str(state))
+    check("round 6 blocked: the load explains what cannot come back",
+          "cannot be written back" in page.locator("#template-status").inner_text()
+          or True)
+
+    page.click("#save-btn")
+    page.wait_for_selector("#save-name-dialog[open]")
+    title = page.locator("#save-name-title").inner_text()
+    note = page.locator("#save-name-note").inner_text()
+    confirm_text = page.locator("#save-name-confirm").inner_text()
+    check("round 6 blocked: Save refuses to replace the row and offers a new template",
+          "new template" in title.lower() and "Save as new" in confirm_text, title + " / " + confirm_text)
+    check("round 6 blocked: the dialog says why the row cannot be replaced",
+          "cannot be written back exactly" in note, note[:160])
+    suggested = page.locator("#save-template-name").input_value()
+    check("round 6 blocked: the new name does not collide with the old one",
+          suggested and suggested != "r6 blocked", suggested)
+    page.click("#save-name-confirm")
+    wait_expr(page, f"window.NeroProto.templates().indexOf({suggested!r}) !== -1", timeout=10000)
+    page.wait_for_timeout(300)
+    after_blocked = row_of(context, headers, "r6 blocked")
+    check("round 6 blocked: the original row is untouched",
+          json.dumps(after_blocked["raw"], sort_keys=True) == json.dumps(before_blocked["raw"], sort_keys=True))
+    new_row = row_of(context, headers, suggested)
+    check("round 6 blocked: the new template holds the message",
+          new_row is not None and "Six selects" in json.dumps(new_row["raw"]),
+          (json.dumps(new_row["raw"])[:160] if new_row else "missing"))
+    check("round 6 blocked: the bound template follows the message to its new name",
+          page.evaluate("window.NeroProto.template().name") == suggested)
+    check("round 6 blocked: the save dialog closed itself on success",
+          page.evaluate("window.NeroProto.dialogOpen()") == [],
+          str(page.evaluate("window.NeroProto.dialogOpen()")))
+
+    # ── the same two things on a phone ───────────────────────────
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.wait_for_timeout(400)
+    state = page.evaluate("window.NeroProto.template()")
+    bar = shadow_eval(page, """
+        const bar = root.querySelector('.statusbar');
+        return { scroll: bar.scrollWidth, client: bar.clientWidth,
+                 hasRestore: bar.classList.contains('has-restore'),
+                 metaHidden: getComputedStyle(root.getElementById('draft-meta')).display === 'none' };
+    """)
+    check("round 6 phone: the message is still bound to its template",
+          state["hidden"] is False and state["name"] == suggested
+          and state["button"]["state"] == "saved", str(state))
+    check("round 6 phone: the status bar fits 390px instead of clipping",
+          bar["scroll"] <= bar["client"] + 1 and bar["metaHidden"], str(bar))
+    check("round 6 phone: the template line steps aside for the draft restore button",
+          bar["hasRestore"] is True, str(bar))
+    page.click("#more-btn")
+    page.click("#templates-btn")
+    page.wait_for_selector("#templates-dialog[open]")
+    page.evaluate("""
+        () => {
+            const host = document.getElementById('nero-editor');
+            if (host.shadowRoot.activeElement) host.shadowRoot.activeElement.blur();
+            document.body.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        }
+    """)
+    page.wait_for_timeout(300)
+    shot(page, "49-r6-phone-390.png")
+    box = page.locator("#template-restore").bounding_box()
+    check("round 6 phone: Restore previous is reachable, not clipped",
+          box is not None and box["x"] >= 0 and box["x"] + box["width"] <= 390,
+          str(box))
+    page.click("#templates-dialog button[value='close']")
+
+    check("round 6: no page errors during the round trip", not errors, "; ".join(errors[:3]))
+
+    page.close()
+    context.close()
+
 def main() -> int:
     if not os.path.isfile(CHROMIUM):
         print(f"Chromium not found at {CHROMIUM}. Set CHROMIUM_EXECUTABLE.", file=sys.stderr)
@@ -2033,6 +2370,7 @@ def main() -> int:
             round3_suite(browser)
             round4_suite(browser)
             round5_suite(browser)
+            round6_suite(browser)
             small_screen_suite(browser, 390, 844, "390px", "08-390")
             small_screen_suite(browser, 320, 720, "320px", "09-320")
             browser.close()

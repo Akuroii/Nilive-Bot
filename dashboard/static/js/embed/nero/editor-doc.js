@@ -99,8 +99,10 @@
                 break;
             case 'embed':
                 block = Object.assign(base, {
-                    title: '', description: '', color: '#7c5cbf',
-                    author: '', authorIcon: '', footer: '', footerIcon: '',
+                    title: '', titleUrl: '', description: '', color: '#7c5cbf',
+                    timestamp: '',
+                    author: '', authorIcon: '', authorUrl: '',
+                    footer: '', footerIcon: '',
                     image: '', thumbnail: '', fields: [],
                 });
                 break;
@@ -395,11 +397,14 @@
     function embedWire(embed) {
         const out = {};
         if (embed.title) out.title = embed.title;
+        if (embed.titleUrl) out.url = embed.titleUrl;
+        if (embed.timestamp) out.timestamp = embed.timestamp;
         if (embed.description) out.description = embed.description;
         const color = colorToInt(embed.color);
         if (color !== null) out.color = color;
-        if (embed.author || embed.authorIcon) {
+        if (embed.author || embed.authorIcon || embed.authorUrl) {
             out.author = { name: embed.author || '​' };
+            if (embed.authorUrl) out.author.url = embed.authorUrl;
             if (embed.authorIcon) out.author.icon_url = embed.authorIcon;
         }
         if (embed.footer || embed.footerIcon) {

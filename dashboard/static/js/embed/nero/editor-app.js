@@ -117,7 +117,12 @@
         // The named template this message is saved as. The snapshot is the
         // serialized document at the moment of the last successful save, so
         // "unsaved changes" is a comparison, not a guess.
-        template: { name: '', snapshot: '', at: null },
+        template: {
+            name: '', snapshot: '', at: null,
+            shape: 'wrapped',   // how the row was stored: a bare embed or a whole document
+            blocked: false,     // the loaded row cannot be written back exactly
+            kept: 0,            // values with no input, kept untouched
+        },
         saveDialog: { mode: 'name' },
         draftName: '',
         draftList: [],
@@ -130,6 +135,7 @@
         net: { online: true },     // navigator.onLine, kept live
         conflict: null,            // {tabId, at, hash} from another tab
         restorable: null,          // {label, at} of the one kept copy
+        templateBackup: null,      // {name, at} of the row kept before the last overwrite
         restoreBusy: false,
         revealed: new Set(),       // spoiler keys the reader has opened
     };
@@ -160,7 +166,7 @@
         state.caret = null;
         state.writing = false;
         state.templates = [];
-        state.template = { name: '', snapshot: '', at: null };
+        state.template = { name: '', snapshot: '', at: null, shape: 'wrapped', blocked: false, kept: 0 };
         state.saveDialog = { mode: 'name' };
         state.draftName = '';
         state.draftList = [];
@@ -173,6 +179,7 @@
         state.net = { online: navigator.onLine !== false };
         state.conflict = null;
         state.restorable = null;
+        state.templateBackup = null;
         state.restoreBusy = false;
         state.revealed = new Set();
     }
@@ -443,12 +450,21 @@
         const wrap = h('div', 'stack');
         const grid = h('div', 'grid two');
         grid.appendChild(field('Title', textInput(block, ['title'], { maxlength: 256 })));
+        grid.appendChild(field('Title URL', textInput(block, ['titleUrl'], {
+            placeholder: 'https://… (makes the title a link)',
+        })));
         const colorRow = h('div', 'inline-row');
         colorRow.appendChild(textInput(block, ['color'], { type: 'color' }));
         colorRow.appendChild(textInput(block, ['color'], { placeholder: '#7c5cbf' }));
         grid.appendChild(field('Colour', colorRow));
         grid.appendChild(field('Author', textInput(block, ['author'], { placeholder: 'Who wrote it' })));
         grid.appendChild(field('Author icon URL', textInput(block, ['authorIcon'], { placeholder: 'https://…' })));
+        grid.appendChild(field('Author URL', textInput(block, ['authorUrl'], {
+            placeholder: 'https://… (makes the author a link)',
+        })));
+        grid.appendChild(field('Timestamp', textInput(block, ['timestamp'], {
+            placeholder: '2026-02-11T09:30:00Z', maxlength: 40,
+        })));
         grid.appendChild(field('Footer text', textInput(block, ['footer'], { placeholder: 'Small print' })));
         grid.appendChild(field('Footer icon URL', textInput(block, ['footerIcon'], { placeholder: 'https://…' })));
         grid.appendChild(field('Image URL', textInput(block, ['image'], { placeholder: 'https://… or attachment://file.png' })));
@@ -1426,7 +1442,14 @@
         const restore = $('restore-btn');
         retry.hidden = status.status !== 'error' || Boolean(state.conflict);
         review.hidden = !state.conflict;
-        if (restore) restore.hidden = !state.restorable;
+        if (restore) {
+            restore.hidden = !state.restorable;
+            // A phone bar cannot hold the draft line, the restore button and
+            // the template line at once; the template line steps aside (the
+            // Save button still shows saved vs unsaved).
+            const bar = restore.closest('.statusbar');
+            if (bar) bar.classList.toggle('has-restore', !restore.hidden);
+        }
         const clock = time => new Date(time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
         if (state.conflict) {
@@ -1606,16 +1629,37 @@
     // The draft keeps autosaving to this device (its own, separate line in
     // the status bar). This is the other thing: a named template on the
     // server that survives a cleared browser.
+    // Key order is not meaning, and the row that comes back from the server
+    // is not in the order we sent it: compare a sorted serialisation so a
+    // reload cannot turn "saved" into "unsaved" on its own.
+    function stableJson(value) {
+        if (Array.isArray(value)) return '[' + value.map(stableJson).join(',') + ']';
+        if (value && typeof value === 'object') {
+            return '{' + Object.keys(value).sort().map(key =>
+                JSON.stringify(key) + ':' + stableJson(value[key])).join(',') + '}';
+        }
+        return JSON.stringify(value === undefined ? null : value);
+    }
+
     function templateSnapshot() {
         try {
-            return JSON.stringify(L.toLegacy(state.doc));
+            return stableJson(L.toLegacy(state.doc));
         } catch (error) {
             return '';
         }
     }
 
     function templateDirty() {
-        return !state.template.name || state.template.snapshot !== templateSnapshot();
+        if (!state.template.name) return true;
+        const now = templateSnapshot();
+        if (now === state.template.snapshot) return false;
+        try {
+            // A snapshot stored before round 6 is a plain JSON.stringify; key
+            // order must not make an unchanged message look edited.
+            return stableJson(JSON.parse(state.template.snapshot)) !== now;
+        } catch (error) {
+            return true;
+        }
     }
 
     function renderTemplateState() {
@@ -1647,6 +1691,18 @@
         const dirty = templateDirty();
         button.dataset.state = dirty ? 'dirty' : 'saved';
         line.hidden = false;
+        if (state.template.blocked) {
+            // The row as stored cannot be written back exactly, so Save must
+            // not replace it. The button still opens the save dialog, which
+            // offers a new name instead.
+            button.dataset.state = 'blocked';
+            button.title = 'This template cannot be written back exactly — Save offers a new template instead of replacing it.';
+            line.textContent = 'Template “' + state.template.name + '” · read-only here';
+            line.title = 'This row holds values the editor cannot write back exactly. ' +
+                'Saving offers a new template and leaves “' + state.template.name + '” untouched.';
+            line.className = 'template-state is-blocked';
+            return;
+        }
         line.textContent = dirty
             ? 'Template “' + state.template.name + '” · unsaved'
             : 'Template “' + state.template.name + '” · saved';
@@ -1656,14 +1712,42 @@
         line.className = 'template-state ' + (dirty ? 'is-dirty' : 'is-saved');
     }
 
-    function bindTemplate(name) {
-        state.template = { name: name, snapshot: templateSnapshot(), at: Date.now() };
+    function bindTemplate(name, extra) {
+        state.template = Object.assign({
+            name: name, snapshot: templateSnapshot(), at: Date.now(),
+            shape: 'wrapped', blocked: false, kept: 0,
+        }, extra || {});
         renderTemplateState();
+        // The draft record carries the binding, so a reload lands on the same
+        // template instead of forgetting it. A save writes the document too:
+        // the message and the template now hold the same thing, and a reload
+        // straight after it must agree.
+        return persistBinding(true);
     }
 
     function unbindTemplate() {
-        state.template = { name: '', snapshot: '', at: null };
+        state.template = { name: '', snapshot: '', at: null, shape: 'wrapped', blocked: false, kept: 0 };
         renderTemplateState();
+        persistBinding();
+    }
+
+    function persistBinding(full) {
+        if (!state.booted || !state.doc || state.format === 'v2') return Promise.resolve();
+        if (full) return saveNow().catch(() => {});
+        return window.NeroDraft.saveTemplateBinding(state.guildId, state.format, templateMeta())
+            .catch(() => {});
+    }
+
+    // What the draft record keeps about the binding (small on purpose).
+    function templateMeta() {
+        if (!state.template.name) return null;
+        return {
+            name: state.template.name,
+            snapshot: state.template.snapshot,
+            at: state.template.at,
+            shape: state.template.shape || 'wrapped',
+            blocked: !!state.template.blocked,
+        };
     }
 
     function saveNameStatus(text, kind) {
@@ -1673,17 +1757,27 @@
         node.className = 'dialog-status' + (kind ? ' ' + kind : '');
     }
 
-    function openSaveNameDialog(mode, preset) {
-        state.saveDialog = { mode: mode || 'name' };
+    function openSaveNameDialog(mode, preset, extra) {
+        state.saveDialog = Object.assign({ mode: mode || 'name' }, extra || {});
         const input = $('save-template-name');
         input.value = preset || '';
-        $('save-name-title').textContent = mode === 'overwrite'
-            ? 'Overwrite this template?'
-            : 'Save as a template';
-        $('save-name-note').textContent = mode === 'overwrite'
-            ? 'A template called “' + preset + '” already exists on this server. Saving replaces it for everyone.'
-            : 'Name the template. It is stored on the server and can be loaded into any message later.';
-        $('save-name-confirm').textContent = mode === 'overwrite' ? 'Overwrite template' : 'Save template';
+        const cannot = mode === 'cannot';
+        $('save-name-title').textContent = cannot
+            ? 'Save this as a new template instead'
+            : (mode === 'overwrite' ? 'Overwrite this template?' : 'Save as a template');
+        if (cannot) {
+            $('save-name-note').textContent = 'The template “' + state.saveDialog.blockedName +
+                '” cannot be written back exactly as it is stored, so replacing it would lose data. ' +
+                'The new name below keeps the original untouched.' +
+                (state.saveDialog.why ? ' ' + state.saveDialog.why : '');
+        } else {
+            $('save-name-note').textContent = mode === 'overwrite'
+                ? 'A template called “' + preset + '” already exists on this server. Saving replaces it for everyone.'
+                : 'Name the template. It is stored on the server and can be loaded into any message later.';
+        }
+        $('save-name-confirm').textContent = cannot
+            ? 'Save as new'
+            : (mode === 'overwrite' ? 'Overwrite template' : 'Save template');
         saveNameStatus('');
         openDialog('save-name-dialog');
         input.focus();
@@ -1696,7 +1790,8 @@
             return;
         }
         if (state.template.name) {
-            await writeTemplate(state.template.name);
+            const result = await writeTemplate(state.template.name);
+            if (!result.ok && !result.needsNewName) toast(result.message);
             return;
         }
         openSaveNameDialog('name');
@@ -1709,38 +1804,123 @@
             $('save-template-name').focus();
             return;
         }
+        if (state.saveDialog.mode === 'cannot' && name === state.saveDialog.blockedName) {
+            saveNameStatus('That is the template that cannot be written back. Pick another name.', 'error');
+            return;
+        }
         const exists = state.templates.indexOf(name) !== -1;
         if (exists && name !== state.template.name && state.saveDialog.mode !== 'overwrite') {
             openSaveNameDialog('overwrite', name);
             return;
         }
-        await writeTemplate(name);
+        const result = await writeTemplate(name);
+        if (!result.ok && !result.needsNewName) saveNameStatus(result.message, 'error');
     }
 
-    async function writeTemplate(name) {
-        if (state.format === 'v2') {
-            saveNameStatus('V2 cannot be stored in embed_templates yet.', 'error');
-            return;
+    // The row the server holds for a name right now, or null.
+    async function fetchRow(name) {
+        try {
+            const data = await apiJson(API + '/template/' + encodeURIComponent(name));
+            if (!data || !data.template) return null;
+            return {
+                doc: data.template,
+                raw: data.raw || data.template,
+                shape: data.legacy_shape === 'flat' ? 'flat' : 'wrapped',
+            };
+        } catch (error) {
+            return null;
         }
+    }
+
+    // Would loading that row and saving it back unchanged change anything?
+    function rowSurvives(row) {
+        const check = L.fromLegacy(row.doc, {
+            guildId: state.guildId, row: row.raw, shape: row.shape,
+        });
+        if (!check.doc) return { ok: false, diff: [], why: 'That row could not be read.' };
+        return {
+            ok: !check.report.blocked,
+            diff: check.report.diff || [],
+            why: (check.report.unmapped || []).filter(u => u.blocking)
+                .map(u => u.where + ' — ' + u.why).join(' · '),
+        };
+    }
+
+    async function writeTemplate(name, opts) {
+        opts = opts || {};
+        const target = String(name || '').trim().toLowerCase();
+        if (state.format === 'v2') {
+            return { ok: false, message: 'V2 cannot be stored in embed_templates yet.' };
+        }
+        if (!target) return { ok: false, message: 'Name the template first.' };
+
+        // 1. What would this replace? Ask before writing anything.
+        const previous = await fetchRow(target);
+        if (previous) {
+            const verdict = rowSurvives(previous);
+            if (!verdict.ok && !opts.confirmedLoss) {
+                openSaveNameDialog('cannot', suggestNewName(target), {
+                    blockedName: target,
+                    why: verdict.why,
+                });
+                return { ok: false, message: 'Not saved: this template cannot be written back exactly.', needsNewName: true };
+            }
+        }
+        // 2. The row that is about to be replaced stays on this device.
+        if (previous) {
+            try {
+                await window.NeroDraft.saveRowBackup(state.guildId, state.format, target,
+                    previous.raw, previous.shape);
+                await refreshTemplateBackup(target);
+            } catch (error) {
+                /* a backup we could not keep must not stop a save the owner asked for */
+            }
+        }
+
         const legacy = L.toLegacy(state.doc);
-        const body = Object.assign({ name: name }, legacy);
+        const body = Object.assign({ name: target }, legacy);
+        // A bare-embed row keeps its shape; a full document stays a document.
+        if (!Object.prototype.hasOwnProperty.call(legacy, 'embeds')) body.flat = true;
+        else if (previous && previous.shape === 'flat') body.flat = true;
         saveNameStatus('Saving…');
         try {
             await apiJson(API + '/template/save', { method: 'POST', body: JSON.stringify(body) });
-            state.template = { name: name, snapshot: JSON.stringify(legacy), at: Date.now() };
-            saveNameStatus('Saved “' + name + '”.', 'ok');
+            saveNameStatus('Saved “' + target + '”.', 'ok');
             await refreshTemplates();
             const select = $('template-select');
-            if (select) select.value = name;
+            if (select) select.value = target;
             const nameField = $('template-name');
-            if (nameField) nameField.value = name;
+            if (nameField) nameField.value = target;
             const dialog = $('save-name-dialog');
             if (dialog && dialog.open) dialog.close();
-            renderTemplateState();
-            toast('Saved as template “' + name + '”');
+            // Read the row we just wrote back to see whether it survives its
+            // own round trip; that is what the next Save must believe.
+            const shape = body.flat ? 'flat' : 'wrapped';
+            const verify = L.fromLegacy(legacy, {
+                guildId: state.guildId, row: legacy, shape: shape,
+            });
+            await bindTemplate(target, {
+                snapshot: stableJson(legacy),
+                shape: shape,
+                blocked: !!(verify.report && verify.report.blocked),
+                kept: (verify.report && verify.report.kept ? verify.report.kept.length : 0),
+            });
+            toast('Saved as template “' + target + '”');
+            return { ok: true, message: 'Saved “' + target + '”.' };
         } catch (error) {
-            saveNameStatus('Not saved: ' + apiErrorText(error), 'error');
+            const message = 'Not saved: ' + apiErrorText(error);
+            saveNameStatus(message, 'error');
+            return { ok: false, message: message };
         }
+    }
+
+    function suggestNewName(base) {
+        const name = String(base || 'template').slice(0, 54);
+        for (let i = 2; i < 40; i += 1) {
+            const candidate = name + '-' + i;
+            if (state.templates.indexOf(candidate) === -1) return candidate;
+        }
+        return name + '-new';
     }
 
     function scheduleSave() {
@@ -1768,7 +1948,8 @@
         state.save = { status: 'saving', error: null, at: state.save.at };
         renderSave();
         try {
-            const result = await window.NeroDraft.saveDraft(guild, format, snapshot, assets);
+            const result = await window.NeroDraft.saveDraft(guild, format, snapshot, assets,
+                { template: templateMeta() });
             if (seq !== state.saveSeq) return;
             state.save = { status: 'saved', error: null, at: result.updatedAt };
             announceDraft(savedKey(guild, format), P.hash(JSON.stringify(snapshot)), result.updatedAt);
@@ -2600,7 +2781,7 @@
     async function loadCurrent() {
         // A different document is about to be on screen; whatever template
         // the previous one was saved as says nothing about this one.
-        state.template = { name: '', snapshot: '', at: null };
+        state.template = { name: '', snapshot: '', at: null, shape: 'wrapped', blocked: false, kept: 0 };
         state.save = { status: 'loading', error: null, at: null };
         state.history = { past: [], future: [], lastKey: null, lastAt: 0 };
         renderHistoryButtons();
@@ -2614,6 +2795,19 @@
         state.doc = normalizeDoc(loaded.doc) || D.newDocument(state.guildId, state.format);
         state.draftName = loaded.name || 'Draft 1';
         state.assets = loaded.assets || new Map();
+        // This draft's template binding comes back with it, so the footer's
+        // answer is the same before and after a reload.
+        const savedBinding = loaded.template;
+        state.template = savedBinding && savedBinding.name && savedBinding.snapshot
+            ? {
+                name: savedBinding.name,
+                snapshot: savedBinding.snapshot,
+                at: savedBinding.at || null,
+                shape: savedBinding.shape || 'wrapped',
+                blocked: !!savedBinding.blocked,
+                kept: 0,
+            }
+            : { name: '', snapshot: '', at: null, shape: 'wrapped', blocked: false, kept: 0 };
         state.open = new Set();
         rebuildUrls();
         renderAddMenu();
@@ -2958,6 +3152,15 @@
     async function openTemplates() {
         templateStatus('');
         await refreshTemplates();
+        // Open on the template this message is saved as, not on whatever
+        // sorts first.
+        if (state.template.name && state.templates.indexOf(state.template.name) !== -1) {
+            const select = $('template-select');
+            if (select) select.value = state.template.name;
+            const nameField = $('template-name');
+            if (nameField) nameField.value = state.template.name;
+        }
+        await refreshTemplateBackup($('template-select').value);
         openDialog('templates-dialog');
     }
 
@@ -2983,19 +3186,86 @@
             return;
         }
         saveButton.dataset.armed = '';
-        const legacy = L.toLegacy(state.doc);
-        const body = Object.assign({ name: name }, legacy);
         templateStatus('Saving…');
-        try {
-            await apiJson(API + '/template/save', { method: 'POST', body: JSON.stringify(body) });
-            templateStatus('Saved “' + name.toLowerCase() + '”.', 'ok');
-            await refreshTemplates();
-            $('template-select').value = name.toLowerCase();
-            $('template-name').value = name.toLowerCase();
-            bindTemplate(name.toLowerCase());
-        } catch (error) {
-            templateStatus('Not saved: ' + apiErrorText(error), 'error');
+        const result = await writeTemplate(target);
+        templateStatus(result.message, result.ok ? 'ok' : 'error');
+        if (result.ok) await refreshTemplateBackup(target);
+    }
+
+    // ── the copy kept before an overwrite ────────────────────────
+    // The database has no history, so the row that is about to be replaced is
+    // kept here, in this browser, under the template's name. One copy: the
+    // next overwrite replaces it.
+    async function refreshTemplateBackup(name) {
+        const button = $('template-restore');
+        if (!button) return;
+        const target = String(name || '').toLowerCase();
+        let backup = null;
+        if (target) {
+            try {
+                backup = await window.NeroDraft.loadRowBackup(state.guildId, state.format, target);
+            } catch (error) {
+                backup = null;
+            }
         }
+        state.templateBackup = backup ? { name: target, at: backup.at, shape: backup.shape } : null;
+        button.dataset.armed = '';
+        button.disabled = !backup;
+        button.title = backup
+            ? 'Put back the copy of “' + target + '” this device kept before its last save.'
+            : 'This device keeps a copy of a template from before the next time it is replaced.';
+        const note = $('templates-backup-note');
+        if (note) {
+            note.textContent = backup
+                ? 'A copy of “' + target + '” from before its last save is kept in this browser.'
+                : '';
+            note.hidden = !backup;
+        }
+    }
+
+    async function restoreTemplateRow() {
+        const name = $('template-select').value;
+        const button = $('template-restore');
+        if (!name || !button || button.disabled) {
+            templateStatus('There is no kept copy of that template.', 'error');
+            return;
+        }
+        if (button.dataset.armed !== name) {
+            button.dataset.armed = name;
+            templateStatus('Click Restore again to put back the kept copy of “' + name + '”.', 'error');
+            return;
+        }
+        button.dataset.armed = '';
+        let backup = null;
+        try {
+            backup = await window.NeroDraft.loadRowBackup(state.guildId, state.format, name);
+        } catch (error) {
+            backup = null;
+        }
+        if (!backup) {
+            templateStatus('The kept copy is gone.', 'error');
+            await refreshTemplateBackup(name);
+            return;
+        }
+        // Keep what is there now, so Restore can be pressed again to go back.
+        const current = await fetchRow(name);
+        try {
+            const body = Object.assign({ name: name }, backup.row);
+            if (backup.shape === 'flat') body.flat = true;
+            await apiJson(API + '/template/save', { method: 'POST', body: JSON.stringify(body) });
+        } catch (error) {
+            templateStatus('Not restored: ' + apiErrorText(error), 'error');
+            return;
+        }
+        if (current) {
+            await window.NeroDraft.saveRowBackup(state.guildId, state.format, name,
+                current.raw, current.shape).catch(() => {});
+        } else {
+            await window.NeroDraft.removeRowBackup(state.guildId, state.format, name).catch(() => {});
+        }
+        await refreshTemplates();
+        await refreshTemplateBackup(name);
+        templateStatus('Put back the kept copy of “' + name + '”.', 'ok');
     }
 
     async function loadTemplate() {
@@ -3016,17 +3286,29 @@
             templateStatus('That template no longer exists.', 'error');
             return;
         }
-        const result = L.fromLegacy(data.template, { guildId: state.guildId });
+        const shape = data.legacy_shape === 'flat' ? 'flat' : 'wrapped';
+        const result = L.fromLegacy(data.template, {
+            guildId: state.guildId, row: data.raw || data.template, shape: shape,
+        });
         if (!result.doc) {
             templateStatus(result.error || 'That template could not be read.', 'error');
             return;
         }
         await adoptDocument(result.doc, 'Template “' + name + '” loaded');
-        bindTemplate(name);
-        if (result.report.unmapped.length) {
-            templateStatus('Loaded, but ' + result.report.unmapped.length +
-                ' value(s) could not be mapped: ' + L.reportLines(result.report).slice(0, 3).join(' · '),
-                'error');
+        await bindTemplate(name, {
+            shape: shape,
+            blocked: !!result.report.blocked,
+            kept: (result.report.kept || []).length,
+        });
+        await refreshTemplateBackup(name);
+        if (result.report.blocked) {
+            templateStatus('Loaded “' + name + '”, but this row cannot be written back exactly (' +
+                (result.report.diff.length ? result.report.diff.length + ' difference(s)' : 'unsupported values') +
+                '). Save will offer a new template instead of overwriting it.', 'error');
+        } else if ((result.report.kept || []).length) {
+            templateStatus('Loaded “' + name + '”. ' + result.report.kept.length +
+                ' value(s) with no field here are kept unchanged: ' +
+                result.report.kept.slice(0, 3).map(k => k.where).join(', '), 'ok');
         } else {
             templateStatus('Loaded “' + name + '”.', 'ok');
         }
@@ -3081,7 +3363,12 @@
 
     // ── JSON bridge ──────────────────────────────────────────────
     function studioJson() {
-        return Object.assign({ exported_at: new Date().toISOString() }, L.toLegacy(state.doc));
+        // The export is the old page's file format, which always names itself
+        // and says when it was written — even when the document came from a
+        // row that carried neither.
+        return Object.assign(
+            { schema_version: 'nero-studio-v1', exported_at: new Date().toISOString() },
+            L.toLegacy(state.doc));
     }
 
     function discordJson() {
@@ -3114,17 +3401,32 @@
         box.appendChild(title);
         const mappedCount = (report.mapped || []).length;
         box.appendChild(h('p', 'report-ok', mappedCount + ' part(s) imported.'));
-        if (!(report.unmapped || []).length) {
+        const problems = (report.unmapped || []);
+        const keptList = (report.kept || []);
+        if (!problems.length && !keptList.length) {
             box.appendChild(h('p', null, 'Everything in the document mapped onto an editor field.'));
             return;
         }
-        box.appendChild(h('p', 'report-warn',
-            report.unmapped.length + ' value(s) could not be mapped — nothing was dropped silently:'));
-        const list = h('ul');
-        report.unmapped.slice(0, 40).forEach(item => {
-            list.appendChild(h('li', null, item.where + ' — ' + item.why));
-        });
-        box.appendChild(list);
+        if (problems.length) {
+            box.appendChild(h('p', 'report-warn',
+                problems.length + ' value(s) could not be mapped — nothing was dropped silently:'));
+            const list = h('ul');
+            problems.slice(0, 40).forEach(item => {
+                list.appendChild(h('li', null, item.where + ' — ' + item.why));
+            });
+            box.appendChild(list);
+        }
+        if (keptList.length) {
+            // These have no input in the editor, and they are not lost: a save
+            // writes them back exactly as they arrived.
+            box.appendChild(h('p', null,
+                keptList.length + ' value(s) with no field here are kept unchanged on save:'));
+            const keptUl = h('ul', 'report-kept');
+            keptList.slice(0, 40).forEach(item => {
+                keptUl.appendChild(h('li', null, item.where));
+            });
+            box.appendChild(keptUl);
+        }
     }
 
     async function importJsonText(text) {
@@ -3976,9 +4278,11 @@
         listen($('template-select'), 'change', event => {
             $('template-name').value = event.target.value || '';
             $('template-delete').dataset.armed = '';
-        const saveButton = $('template-save');
-        if (saveButton) saveButton.dataset.armed = '';
+            const saveButton = $('template-save');
+            if (saveButton) saveButton.dataset.armed = '';
+            refreshTemplateBackup(event.target.value);
         });
+        listen($('template-restore'), 'click', () => restoreTemplateRow());
 
         // ── JSON ─────────────────────────────────────────────────
         ['import', 'studio', 'discord'].forEach(tab => {
@@ -4224,7 +4528,18 @@
                 button: $('save-btn')
                     ? { state: $('save-btn').dataset.state || '', disabled: $('save-btn').disabled }
                     : null,
+                shape: state.template.shape || 'wrapped',
+                blocked: !!state.template.blocked,
+                kept: state.template.kept || 0,
+                snapshot: state.template.snapshot || '',
             }),
+            templateRow: (name) => state.template.name === name
+                ? L.toLegacy(state.doc) : null,
+            backup: () => state.templateBackup || null,
+            // The copy kept before an overwrite, as the device holds it.
+            backupRow: (name) => window.NeroDraft.loadRowBackup(
+                state.guildId, state.format, String(name || state.template.name || '').toLowerCase()),
+            snapshotNow: () => templateSnapshot(),
             saveNow: () => saveFromBar(),
             draft: () => ({
                 id: window.NeroDraft.activeId(state.guildId, state.format),
