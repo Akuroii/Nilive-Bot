@@ -50,11 +50,11 @@ list; `02-round2-parity.md` §6 repeats it next to the parity table:
    `NERO_PREVIEW_BUILD`, and `inject_preview_build()`.
 3. `scripts/run_preview_server.py` — the launcher, above all
    `install_preview_session(app)`, the only reason pages open without a login.
-   **Round 7 removed all four in the Draft PR branch** (`nero-editor-draft-pr`,
-   see `07-round7-owner-notes.md` §6), together with the mock guild/roles/
-   channels data and `editor-fixtures.js`; the copy's route is a normal page
-   behind `require_page("embedbuilder")` and its roles come from
-   `/api/guild/roles`.
+   **Round 7 removed all four in the Draft PR branch**
+   (`nero-editor-draft-pr`, PR #200, see `07-round7-owner-notes.md` §6),
+   together with the mock guild/roles/channels data and `editor-fixtures.js`;
+   the copy's route is a normal page behind `require_page("embedbuilder")` and
+   its roles come from `/api/guild/roles`.
 4. `prototype/nero-editor/tests/test_preview.py` — the nav-entry and
    "no route without the flag" checks (they test the scaffold), plus the
    `NERO_PREVIEW_BUILD` mentions in these docs.

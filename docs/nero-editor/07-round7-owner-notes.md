@@ -186,10 +186,12 @@ closed that dialog with Escape or by saving.
 
 ## 6. The Draft PR
 
-Branch **`nero-editor-draft-pr`**, built as a copy of this branch's tip
-(`ad03a32` + the round-7 commit) with the preview scaffolding removed. It is a
-Draft: no review requested, nothing merged, `/embed-builder` stays the default,
-and the new editor cannot send.
+**<https://github.com/Akuroii/Nilive-Bot/pull/200>** — branch
+**`nero-editor-draft-pr`**, built as a copy of this branch's tip `5a17b0f` with
+the preview scaffolding removed (commit `059bc55`). It is a Draft: no review
+requested, nothing merged, nothing deployed, `/embed-builder` stays the default,
+and the new editor cannot send. The branch was pushed without force; `main` was
+not touched.
 
 **Removed from the copy** (and proved absent by `grep -r` over the whole tree,
 see the PR text): `scripts/run_preview_server.py` (the launcher),
@@ -210,13 +212,16 @@ mock guild/roles/channels data.
 * the starters build from those real roles.
 
 **The guard still holds**: a request without a session to
-`/embed-builder/preview` is redirected to `/login` — checked in the PR branch,
-not in this one (see its `tests/test_editor_route_guard.py`).
+`/embed-builder/preview` is redirected to `/login`. The PR branch's
+`tests/test_editor_route_guard.py` (5 checks) pins that, the `require_page`
+wrapper on the view, the owner's 200 with their own `data-guild-id`, and that
+`/embed-builder` still answers 200 without redirecting.
 
-**Tests run on the PR branch itself**, not on this one: the three node
-harnesses (`test_nero_roundtrip.js`, `test_nero_legacy.js`,
-`test_nero_starters.js`), the pytest files that cover the row contract, and the
-new route-guard test. The 435-check browser suite is **not** in the PR and
+**Tests were run on the PR branch itself**, not on this one: the three node
+harnesses (`test_nero_roundtrip.js` 80, `test_nero_legacy.js` 71,
+`test_nero_starters.js` 43 — the developer stress tree went with the fixtures),
+the pytest files that cover the row contract, and the new route-guard test —
+36 passed. The 435-check browser suite is **not** in the PR and
 could not run there — it drives the preview launcher, which is exactly what the
 PR must not contain. The PR description says so in the "what is unverified"
 section.
