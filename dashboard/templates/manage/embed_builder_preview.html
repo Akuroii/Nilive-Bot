@@ -102,6 +102,7 @@
                              data-panel="more" data-anchor="more-btn" hidden>
                             <div class="menu-group">
                                 <button type="button" class="menu-item" id="templates-btn">Templates…</button>
+                                <button type="button" class="menu-item" id="drafts-btn">Drafts… <span class="menu-note" id="draft-note">1</span></button>
                                 <button type="button" class="menu-item" id="json-btn">Import / Export…</button>
                                 <button type="button" class="menu-item" id="actionsets-btn">
                                     Action Sets… <span class="menu-note">server-wide</span>
@@ -125,6 +126,15 @@
             <button type="button" role="tab" id="tab-preview" data-pane="preview" aria-selected="false" aria-controls="pane-preview">Preview</button>
         </div>
 
+        {# One compact line, not a box: the same problems the preview used to
+           list in a permanent panel. Tapping it opens the list; tapping a
+           line there jumps to the block that owns it. #}
+        <div class="problems-strip">
+            <button type="button" class="problems-btn is-ok" id="problems-btn" data-action="problems"
+                    aria-expanded="false" aria-controls="problems"
+                    title="Everything the send stage checks">No problems</button>
+        </div>
+
         <main class="layout">
             <section class="pane pane-edit is-active" id="pane-edit" role="tabpanel" aria-labelledby="tab-edit">
                 {# Where this message would go. It left the overflow menu: the
@@ -144,6 +154,8 @@
                                 disabled title="Undo (Ctrl Z)">Undo</button>
                         <button type="button" class="btn ghost small" id="redo-btn" data-action="redo"
                                 disabled title="Redo (Ctrl Shift Z)">Redo</button>
+                        <button type="button" class="btn secondary small" id="save-btn" data-action="save-template"
+                                title="Save this message as a named template (Ctrl S)">Save</button>
                         <button type="button" class="btn primary small" id="send-btn" disabled
                                 title="Sending arrives in the next stage">Send</button>
                     </span>
@@ -176,7 +188,6 @@
                         <h2>Preview</h2>
                         <span class="badge">Approximate</span>
                     </div>
-                    <div class="issues" id="issues" aria-live="polite"></div>
                 </div>
 
                 <div class="preview-mount" id="preview"></div>
@@ -190,6 +201,7 @@
             <button type="button" class="btn small secondary" id="retry-save" hidden>Retry save</button>
             <button type="button" class="btn small secondary" id="conflict-btn" hidden>Review</button>
             <button type="button" class="btn small ghost" id="restore-btn" hidden>Restore previous draft</button>
+            <span class="template-state" id="template-state" role="status" aria-live="polite" hidden></span>
             <span class="statusbar-right" id="draft-meta"></span>
         </footer>
 
@@ -346,7 +358,53 @@
             </div>
         </section>
 
+        <section id="problems" class="ne-panel problems-panel" data-panel="problems"
+                 data-anchor="problems-btn" hidden aria-labelledby="problems-title">
+            <div class="panel-head">
+                <h3 id="problems-title">Problems</h3>
+                <button type="button" class="panel-close" id="problems-close" aria-label="Close">✕</button>
+            </div>
+            <div class="panel-scroll">
+                <div class="issues" id="issues" aria-live="polite"></div>
+            </div>
+        </section>
+
         <div id="writing-count" class="writing-count" aria-live="polite" hidden></div>
+
+        {# ── Save as a template: the name is asked once, never a standing field ── #}
+        <dialog id="save-name-dialog" aria-labelledby="save-name-title">
+            <form method="dialog" class="dialog-card" id="save-name-form">
+                <h2 id="save-name-title">Save as a template</h2>
+                <p class="hint" id="save-name-note"></p>
+                <label class="field">
+                    <span class="field-label">Template name</span>
+                    <input id="save-template-name" class="input" maxlength="64" placeholder="roles-panel" autocomplete="off">
+                </label>
+                <p class="dialog-status" id="save-name-status" role="status" aria-live="polite"></p>
+                <div class="dialog-actions">
+                    <button value="cancel" class="btn ghost">Cancel</button>
+                    <button type="button" class="btn primary" id="save-name-confirm">Save template</button>
+                </div>
+            </form>
+        </dialog>
+
+        {# ── Drafts: several per server and format, all on this device ───── #}
+        <dialog id="drafts-dialog" aria-labelledby="drafts-title">
+            <form method="dialog" class="dialog-card">
+                <h2 id="drafts-title">Drafts on this device</h2>
+                <p class="hint">Each server and format keeps its own drafts. They live in this browser only.</p>
+                <div class="draft-list" id="draft-list"></div>
+                <label class="field">
+                    <span class="field-label">New draft name</span>
+                    <input id="new-draft-name" class="input" maxlength="60" placeholder="Members panel draft" autocomplete="off">
+                </label>
+                <p class="dialog-status" id="draft-status" role="status" aria-live="polite"></p>
+                <div class="dialog-actions">
+                    <button type="button" class="btn secondary" id="new-draft-btn">New draft</button>
+                    <button class="btn ghost" value="close">Close</button>
+                </div>
+            </form>
+        </dialog>
 
         {# ── Action Sets: the server-side manager the old page has ────────── #}
         <dialog id="actionsets-dialog" class="wide" aria-labelledby="as-title">

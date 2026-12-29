@@ -114,6 +114,13 @@
         caret: null,               // {el, start, end} — survives a picker stealing focus
         writing: false,
         templates: [],
+        // The named template this message is saved as. The snapshot is the
+        // serialized document at the moment of the last successful save, so
+        // "unsaved changes" is a comparison, not a guess.
+        template: { name: '', snapshot: '', at: null },
+        saveDialog: { mode: 'name' },
+        draftName: '',
+        draftList: [],
         jsonTab: 'import',
         actionSets: [],            // server-side manager rows
         asEditing: null,
@@ -153,6 +160,10 @@
         state.caret = null;
         state.writing = false;
         state.templates = [];
+        state.template = { name: '', snapshot: '', at: null };
+        state.saveDialog = { mode: 'name' };
+        state.draftName = '';
+        state.draftList = [];
         state.jsonTab = 'import';
         state.actionSets = [];
         state.asEditing = null;
@@ -517,26 +528,66 @@
             const item = h('div', 'item');
             item.appendChild(itemToggle('Button ' + (index + 1) + (button.label ? ' · ' + button.label : ''), block, ['buttons'], index));
             const body = h('div', 'item-body');
+            const kind = D.buttonKind(button);
+            item.dataset.does = kind;
             const grid = h('div', 'grid two');
+            const doesSelect = selectInput(block, ['buttons', index, 'does'], [
+                { value: 'role', label: 'Gives a role' },
+                { value: 'link', label: 'Opens a link' },
+                { value: 'action', label: 'Runs an Action Set' },
+            ]);
+            doesSelect.id = 'does-' + button.id;
+            grid.appendChild(field('Button does', doesSelect));
             grid.appendChild(field('Label', textInput(block, ['buttons', index, 'label'], { maxlength: 80 })));
-            grid.appendChild(field('Role', selectInput(block, ['buttons', index, 'roleId'], roleOptions(state.guildId, false))));
-            grid.appendChild(field('Style', selectInput(block, ['buttons', index, 'style'], [
+            grid.appendChild(field('Emoji', textInput(block, ['buttons', index, 'emoji'], { placeholder: '🎮 or <:name:id>' })));
+            body.appendChild(grid);
+
+            // Only the chosen behaviour's fields are shown. What the other
+            // choices hold stays on the button, and the line below says so.
+            const choice = h('div', 'does-fields does-' + kind);
+            const colour = selectInput(block, ['buttons', index, 'style'], [
                 { value: 'primary', label: 'Blurple' },
                 { value: 'secondary', label: 'Grey' },
                 { value: 'success', label: 'Green' },
                 { value: 'danger', label: 'Red' },
-                { value: 'link', label: 'Link' },
-            ])));
-            grid.appendChild(field('Emoji', textInput(block, ['buttons', index, 'emoji'], { placeholder: '🎮 or <:name:id>' })));
-            body.appendChild(grid);
-
-            const restrictions = restrictionsBox(block, ['buttons', index], [
-                field('Required role', selectInput(block, ['buttons', index, 'requiredRoleId'], roleOptions(state.guildId, true))),
-                field('Expiry (days)', textInput(block, ['buttons', index, 'expiryDays'], { type: 'number', min: 0, max: 365 })),
-                field('Link URL (Link style)', textInput(block, ['buttons', index, 'url'], { placeholder: 'https://…' })),
-                checkInput(block, ['buttons', index, 'boosterOnly'], 'Boosters only'),
             ]);
-            body.appendChild(restrictions);
+            if (kind === 'role') {
+                const roleSelect = selectInput(block, ['buttons', index, 'roleId'], roleOptions(state.guildId, false));
+                roleSelect.id = 'role-' + button.id;
+                choice.appendChild(field('Role', roleSelect));
+                choice.appendChild(field('Style', colour));
+                choice.appendChild(restrictionsBox(block, ['buttons', index], [
+                    field('Required role', selectInput(block, ['buttons', index, 'requiredRoleId'], roleOptions(state.guildId, true))),
+                    field('Expiry (days)', textInput(block, ['buttons', index, 'expiryDays'], { type: 'number', min: 0, max: 365 })),
+                    checkInput(block, ['buttons', index, 'boosterOnly'], 'Boosters only'),
+                ]));
+            } else if (kind === 'link') {
+                const urlInput = textInput(block, ['buttons', index, 'url'], { placeholder: 'https://…', maxlength: 512 });
+                urlInput.id = 'url-' + button.id;
+                choice.appendChild(field('Link URL', urlInput));
+                choice.appendChild(h('p', 'hint', 'Link buttons are grey in Discord and the URL is the whole behaviour.'));
+            } else {
+                const sets = (state.doc.actionSets || []).map(set => ({ value: set.id, label: set.name || 'Untitled set' }));
+                const picker = selectInput(block, ['buttons', index, 'actionSetId'],
+                    [{ value: '', label: 'Pick an Action Set' }].concat(sets));
+                picker.id = 'actset-' + button.id;
+                choice.appendChild(field('Action Set', picker));
+                choice.appendChild(field('Style', colour));
+                choice.appendChild(h('p', 'hint', sets.length
+                    ? 'Action buttons are saved here; sending them arrives with the send stage.'
+                    : 'No Action Sets on this server yet — create one under Action Sets…'));
+            }
+            body.appendChild(choice);
+
+            const kept = [];
+            if (kind !== 'role' && button.roleId) kept.push('role ' + (button.roleName || roleName(button.roleId)));
+            if (kind !== 'link' && button.url) kept.push('the link URL');
+            if (kind !== 'action' && button.actionSetId) kept.push('the Action Set');
+            if (kept.length) {
+                const note = h('p', 'hint does-kept', 'Kept for switching back: ' + kept.join(' · '));
+                note.dataset.kept = 'yes';
+                body.appendChild(note);
+            }
             item.appendChild(body);
             const foot = h('div', 'item-foot');
             foot.appendChild(itemTools(block, ['buttons'], index));
@@ -836,6 +887,8 @@
     function renderBlock(block, depth) {
         const open = state.open.has(block.id);
         const article = h('article', 'block' + (open ? ' is-open' : ''));
+        // A parent's header pins while its children scroll past it.
+        if ((block.children || []).length) article.classList.add('has-children');
         article.dataset.blockId = block.id;
         article.style.setProperty('--depth', String(depth || 0));
 
@@ -889,6 +942,9 @@
         }
         state.doc.blocks.forEach(block => container.appendChild(renderBlock(block, 0)));
         autosizeAll();
+        // The workspace bar wraps differently at every width; the sticky
+        // block headers sit below it, so they need its real height.
+        measureTopbar();
     }
 
     function updateSummaries() {
@@ -1025,6 +1081,7 @@
         }
         // Buttons: match the role the payload names, newest-render-order first.
         const roleId = (customId.match(/^rr_(\d+)_draft$/) || [])[1];
+        const actionSetId = (customId.match(/^act_btn_draft_(.+)$/) || [])[1];
         const url = node.dataset.neUrl || '';
         for (const block of blocks) {
             if (block.type !== 'role_buttons') continue;
@@ -1032,9 +1089,12 @@
                 const btn = block.buttons[i];
                 const claimed = '$' + block.id + ':' + i;
                 if (state.simClaimed && state.simClaimed.has(claimed)) continue;
+                const kind = D.buttonKind(btn);
                 const matches = url
-                    ? (btn.style === 'link' && btn.url === url)
-                    : (roleId ? String(btn.roleId || '') === roleId : false);
+                    ? (kind === 'link' && btn.url === url)
+                    : (actionSetId !== undefined && actionSetId !== ''
+                        ? (kind === 'action' && String(btn.actionSetId || '') === actionSetId)
+                        : (roleId ? (kind === 'role' && String(btn.roleId || '') === roleId) : false));
                 if (!matches) continue;
                 if (!state.simClaimed) state.simClaimed = new Set();
                 state.simClaimed.add(claimed);
@@ -1181,6 +1241,19 @@
         }
         const block = item.block;
         const btn = item.button || {};
+        if (D.buttonKind(btn) === 'action') {
+            const set = (state.doc.actionSets || []).find(entry => entry.id === btn.actionSetId);
+            const action = set && (set.actions || [])[0];
+            simCard({
+                title: btn.label || set && set.name || 'Action button',
+                body: action && action.message
+                    ? 'The bot would reply: “' + action.message + '”'
+                    : (set ? 'This Action Set has no message yet.' : 'No Action Set is attached to this button yet.'),
+                restriction: 'Saved in this draft. Sending Action buttons arrives with the send stage; nothing leaves this page.',
+                blockId: block.id,
+            });
+            return;
+        }
         const target = btn.roleId ? roleName(btn.roleId) : (btn.roleName || 'no role');
         const rule = btn.roleId
             ? 'The bot would add or remove the role “' + target + '”, depending on whether you already have it.'
@@ -1298,11 +1371,25 @@
 
     function renderIssues() {
         const box = $('issues');
+        const strip = $('problems-btn');
         box.textContent = '';
         const errors = state.issues.filter(i => i.severity === 'error');
         const warnings = state.issues.filter(i => i.severity === 'warn');
-        if (!errors.length && !warnings.length) {
-            box.appendChild(h('p', 'issue ok', '✓ No blocking issues.'));
+        const total = errors.length + warnings.length;
+        if (strip) {
+            strip.textContent = total === 0
+                ? 'No problems'
+                : total + ' problem' + (total === 1 ? '' : 's');
+            strip.className = 'problems-btn ' +
+                (total === 0 ? 'is-ok' : (errors.length ? 'has-errors' : 'has-warnings'));
+            strip.dataset.count = String(total);
+            strip.title = total === 0
+                ? 'Everything the send stage checks passes'
+                : errors.length + ' error(s), ' + warnings.length + ' warning(s) — tap to see them';
+        }
+        if (!total) {
+            box.appendChild(h('p', 'issue ok', '✓ No problems'));
+            if (panelOpen('problems')) NP.close();
             return;
         }
         const summary = h('p', 'issue-summary');
@@ -1360,6 +1447,148 @@
             text.textContent = online ? 'New draft · nothing saved yet' : 'Offline · new draft';
         }
         renderDraftMeta();
+        renderTemplateState();
+    }
+
+    // ── several named drafts, all on this device ─────────────────
+    function draftStatus(text, kind) {
+        const node = $('draft-status');
+        if (!node) return;
+        node.textContent = text || '';
+        node.className = 'dialog-status' + (kind ? ' ' + kind : '');
+    }
+
+    async function refreshDraftList() {
+        const list = $('draft-list');
+        let drafts = [];
+        try {
+            drafts = await window.NeroDraft.listDrafts(state.guildId, state.format);
+        } catch (error) {
+            draftStatus('Could not list drafts: ' + (error.message || error), 'error');
+            drafts = [];
+        }
+        const active = window.NeroDraft.activeId(state.guildId, state.format);
+        state.draftList = drafts;
+        const note = $('draft-note');
+        if (note) note.textContent = String(Math.max(drafts.length, 1));
+        list.textContent = '';
+        if (!drafts.length) {
+            list.appendChild(h('p', 'hint', 'No draft stored for this server yet; the first keystroke creates one.'));
+            return;
+        }
+        drafts.forEach(draft => {
+            const row = h('div', 'draft-row' + (draft.id === active ? ' is-current' : ''));
+            row.dataset.draftId = draft.id;
+            const main = h('div', 'draft-main');
+            const name = h('strong', 'draft-name', draft.name);
+            name.dataset.role = 'draft-name';
+            main.appendChild(name);
+            const when = draft.updatedAt
+                ? new Date(draft.updatedAt).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+                : 'never saved';
+            main.appendChild(h('span', 'hint', (draft.id === active ? 'Open now · ' : '') + when));
+            row.appendChild(main);
+            const tools = h('div', 'draft-tools');
+            if (draft.id !== active) {
+                const open = actionButton('Open “' + draft.name + '”', { action: 'open-draft', id: draft.id }, 'btn small secondary');
+                open.className = 'btn small secondary';
+                open.textContent = 'Open';
+                tools.appendChild(open);
+            }
+            const del = document.createElement('button');
+            del.type = 'button';
+            del.className = 'btn small ghost';
+            del.dataset.action = 'delete-draft';
+            del.dataset.id = draft.id;
+            del.dataset.name = draft.name;
+            del.dataset.armed = '';
+            del.textContent = 'Delete';
+            tools.appendChild(del);
+            row.appendChild(tools);
+            list.appendChild(row);
+        });
+    }
+
+    async function openDrafts() {
+        draftStatus('');
+        $('new-draft-name').value = '';
+        await refreshDraftList();
+        openDialog('drafts-dialog');
+    }
+
+    async function switchDraft(id, name) {
+        if (id === window.NeroDraft.activeId(state.guildId, state.format)) {
+            closeDialog('drafts-dialog');
+            return;
+        }
+        await flushSave();
+        window.NeroDraft.setActive(state.guildId, state.format, id);
+        unbindTemplate();
+        await loadCurrent();
+        closeDialog('drafts-dialog');
+        toast('Opened draft “' + (name || state.draftName) + '”');
+    }
+
+    async function createDraftFromDialog() {
+        const input = $('new-draft-name');
+        const name = (input.value || '').trim();
+        if (!name) {
+            draftStatus('Name the draft first.', 'error');
+            input.focus();
+            return;
+        }
+        if (state.draftList.length >= 12) {
+            draftStatus('Twelve drafts is the limit for one server; delete one first.', 'error');
+            return;
+        }
+        await flushSave();
+        let id;
+        try {
+            id = await window.NeroDraft.createDraft(state.guildId, state.format, name);
+        } catch (error) {
+            draftStatus('Could not create the draft: ' + (error.message || error), 'error');
+            return;
+        }
+        unbindTemplate();
+        await loadCurrent();
+        await refreshDraftList();
+        closeDialog('drafts-dialog');
+        toast('New draft “' + name + '”');
+        return id;
+    }
+
+    async function deleteDraftRow(button) {
+        const id = button.dataset.id;
+        const name = button.dataset.name || 'this draft';
+        if (button.dataset.armed !== 'yes') {
+            button.dataset.armed = 'yes';
+            button.textContent = 'Delete?';
+            draftStatus('Tap Delete again to remove “' + name + '”.', 'error');
+            return;
+        }
+        button.dataset.armed = '';
+        button.textContent = 'Delete';
+        const active = window.NeroDraft.activeId(state.guildId, state.format);
+        try {
+            await window.NeroDraft.deleteDraftNamed(state.guildId, state.format, id);
+        } catch (error) {
+            draftStatus('Not deleted: ' + (error.message || error), 'error');
+            return;
+        }
+        if (id === active) {
+            const remaining = await window.NeroDraft.listDrafts(state.guildId, state.format);
+            const next = remaining[0] ? remaining[0].id : 'default';
+            window.NeroDraft.setActive(state.guildId, state.format, next);
+            unbindTemplate();
+            await loadCurrent();
+        }
+        await refreshDraftList();
+        draftStatus('Deleted “' + name + '”.', 'ok');
+    }
+
+    function closeDialog(id) {
+        const dialog = $(id);
+        if (dialog && dialog.open) dialog.close();
     }
 
     function renderDraftMeta() {
@@ -1367,9 +1596,151 @@
         const guild = D.guildById(state.guildId);
         const files = D.attachmentsOf(state.doc).length;
         $('draft-meta').textContent = guild.name + ' · ' +
+            (state.draftName ? 'draft “' + state.draftName + '” · ' : '') +
             (state.format === 'v2' ? 'Components V2' : 'Classic') + ' · ' +
             (files ? files + ' attachment' + (files === 1 ? '' : 's') : 'no attachments') +
             ' · preview build';
+    }
+
+    // ── save as a named template ─────────────────────────────────
+    // The draft keeps autosaving to this device (its own, separate line in
+    // the status bar). This is the other thing: a named template on the
+    // server that survives a cleared browser.
+    function templateSnapshot() {
+        try {
+            return JSON.stringify(L.toLegacy(state.doc));
+        } catch (error) {
+            return '';
+        }
+    }
+
+    function templateDirty() {
+        return !state.template.name || state.template.snapshot !== templateSnapshot();
+    }
+
+    function renderTemplateState() {
+        const button = $('save-btn');
+        const line = $('template-state');
+        if (!button || !line || !state.doc) return;
+        if (state.format === 'v2') {
+            button.disabled = true;
+            button.dataset.state = 'blocked';
+            button.title = 'V2 templates need a storage format of their own — keep a local draft or export JSON for now.';
+            line.hidden = false;
+            line.textContent = 'Template: not for V2 yet';
+            line.title = 'V2 templates need a storage format of their own. The local draft still saves on this device, and Import / Export keeps a JSON copy.';
+            line.className = 'template-state is-blocked';
+            return;
+        }
+        button.disabled = false;
+        button.title = 'Save this message as a named template (Ctrl S)';
+        if (!state.template.name) {
+            button.dataset.state = 'new';
+            // Nothing to report until the message is a template: the Save
+            // button already says what it will do.
+            line.hidden = true;
+            line.textContent = '';
+            line.title = '';
+            line.className = 'template-state';
+            return;
+        }
+        const dirty = templateDirty();
+        button.dataset.state = dirty ? 'dirty' : 'saved';
+        line.hidden = false;
+        line.textContent = dirty
+            ? 'Template “' + state.template.name + '” · unsaved'
+            : 'Template “' + state.template.name + '” · saved';
+        line.title = dirty
+            ? 'This message has changes the template “' + state.template.name + '” does not have. Save (Ctrl S) updates that template.'
+            : 'Saved as the template “' + state.template.name + '”. The local draft saves separately.';
+        line.className = 'template-state ' + (dirty ? 'is-dirty' : 'is-saved');
+    }
+
+    function bindTemplate(name) {
+        state.template = { name: name, snapshot: templateSnapshot(), at: Date.now() };
+        renderTemplateState();
+    }
+
+    function unbindTemplate() {
+        state.template = { name: '', snapshot: '', at: null };
+        renderTemplateState();
+    }
+
+    function saveNameStatus(text, kind) {
+        const node = $('save-name-status');
+        if (!node) return;
+        node.textContent = text || '';
+        node.className = 'dialog-status' + (kind ? ' ' + kind : '');
+    }
+
+    function openSaveNameDialog(mode, preset) {
+        state.saveDialog = { mode: mode || 'name' };
+        const input = $('save-template-name');
+        input.value = preset || '';
+        $('save-name-title').textContent = mode === 'overwrite'
+            ? 'Overwrite this template?'
+            : 'Save as a template';
+        $('save-name-note').textContent = mode === 'overwrite'
+            ? 'A template called “' + preset + '” already exists on this server. Saving replaces it for everyone.'
+            : 'Name the template. It is stored on the server and can be loaded into any message later.';
+        $('save-name-confirm').textContent = mode === 'overwrite' ? 'Overwrite template' : 'Save template';
+        saveNameStatus('');
+        openDialog('save-name-dialog');
+        input.focus();
+        if (preset) input.select();
+    }
+
+    async function saveFromBar() {
+        if (state.format === 'v2') {
+            toast('V2 saves as a template once V2 storage exists — the local draft is already saving.');
+            return;
+        }
+        if (state.template.name) {
+            await writeTemplate(state.template.name);
+            return;
+        }
+        openSaveNameDialog('name');
+    }
+
+    async function confirmSaveName() {
+        const name = ($('save-template-name').value || '').trim().toLowerCase();
+        if (!name) {
+            saveNameStatus('Name the template first.', 'error');
+            $('save-template-name').focus();
+            return;
+        }
+        const exists = state.templates.indexOf(name) !== -1;
+        if (exists && name !== state.template.name && state.saveDialog.mode !== 'overwrite') {
+            openSaveNameDialog('overwrite', name);
+            return;
+        }
+        await writeTemplate(name);
+    }
+
+    async function writeTemplate(name) {
+        if (state.format === 'v2') {
+            saveNameStatus('V2 cannot be stored in embed_templates yet.', 'error');
+            return;
+        }
+        const legacy = L.toLegacy(state.doc);
+        const body = Object.assign({ name: name }, legacy);
+        saveNameStatus('Saving…');
+        try {
+            await apiJson(API + '/template/save', { method: 'POST', body: JSON.stringify(body) });
+            state.template = { name: name, snapshot: JSON.stringify(legacy), at: Date.now() };
+            saveNameStatus('Saved “' + name + '”.', 'ok');
+            await refreshTemplates();
+            const select = $('template-select');
+            if (select) select.value = name;
+            const nameField = $('template-name');
+            if (nameField) nameField.value = name;
+            const dialog = $('save-name-dialog');
+            if (dialog && dialog.open) dialog.close();
+            renderTemplateState();
+            toast('Saved as template “' + name + '”');
+        } catch (error) {
+            saveNameStatus('Not saved: ' + apiErrorText(error), 'error');
+        }
     }
 
     function scheduleSave() {
@@ -2227,6 +2598,9 @@
     }
 
     async function loadCurrent() {
+        // A different document is about to be on screen; whatever template
+        // the previous one was saved as says nothing about this one.
+        state.template = { name: '', snapshot: '', at: null };
         state.save = { status: 'loading', error: null, at: null };
         state.history = { past: [], future: [], lastKey: null, lastAt: 0 };
         renderHistoryButtons();
@@ -2238,6 +2612,7 @@
             state.save = { status: 'error', error: 'Draft storage is unavailable (' + (error.message || error) + ').', at: null };
         }
         state.doc = normalizeDoc(loaded.doc) || D.newDocument(state.guildId, state.format);
+        state.draftName = loaded.name || 'Draft 1';
         state.assets = loaded.assets || new Map();
         state.open = new Set();
         rebuildUrls();
@@ -2406,7 +2781,10 @@
     // One system for + Add, ⋯, emoji and mention (editor-panel.js owns the
     // geometry). Menus became popovers/sheets like the pickers, so nothing
     // opens a backdrop over the message any more.
-    const PANEL_ANCHORS = { 'add-menu': 'add-btn', 'more-menu': 'more-btn', 'developer-panel': 'dev-btn' };
+    const PANEL_ANCHORS = {
+        'add-menu': 'add-btn', 'more-menu': 'more-btn',
+        'developer-panel': 'dev-btn', 'problems': 'problems-btn',
+    };
 
     function focusedFieldRect() {
         const el = focusedField();
@@ -2573,6 +2951,8 @@
             select.appendChild(option);
         });
         $('template-delete').dataset.armed = '';
+        const saveButton = $('template-save');
+        if (saveButton) saveButton.dataset.armed = '';
     }
 
     async function openTemplates() {
@@ -2592,6 +2972,17 @@
             $('template-name').focus();
             return;
         }
+        // A name that belongs to a different template is never replaced on
+        // one click: the second click is the confirmation.
+        const target = name.toLowerCase();
+        const saveButton = $('template-save');
+        if (state.templates.indexOf(target) !== -1 && target !== state.template.name &&
+            saveButton.dataset.armed !== target) {
+            saveButton.dataset.armed = target;
+            templateStatus('“' + target + '” already exists — click Save again to replace it.', 'error');
+            return;
+        }
+        saveButton.dataset.armed = '';
         const legacy = L.toLegacy(state.doc);
         const body = Object.assign({ name: name }, legacy);
         templateStatus('Saving…');
@@ -2601,6 +2992,7 @@
             await refreshTemplates();
             $('template-select').value = name.toLowerCase();
             $('template-name').value = name.toLowerCase();
+            bindTemplate(name.toLowerCase());
         } catch (error) {
             templateStatus('Not saved: ' + apiErrorText(error), 'error');
         }
@@ -2630,6 +3022,7 @@
             return;
         }
         await adoptDocument(result.doc, 'Template “' + name + '” loaded');
+        bindTemplate(name);
         if (result.report.unmapped.length) {
             templateStatus('Loaded, but ' + result.report.unmapped.length +
                 ' value(s) could not be mapped: ' + L.reportLines(result.report).slice(0, 3).join(' · '),
@@ -2656,6 +3049,7 @@
         try {
             await apiJson(API + '/template/' + encodeURIComponent(name), { method: 'DELETE' });
             templateStatus('Deleted “' + name + '”.', 'ok');
+            if (state.template.name === name) unbindTemplate();
             await refreshTemplates();
         } catch (error) {
             templateStatus('Not deleted: ' + apiErrorText(error), 'error');
@@ -3321,6 +3715,11 @@
         autosize(target);
         if (state.writing) layoutWritingCount();
         commit();
+        // The fields under the choice changed, so that one block is redrawn.
+        // Everything else keeps its DOM (and its focus).
+        if (path && path[0] === 'buttons' && path[path.length - 1] === 'does') {
+            rerenderBlock(target.dataset.id);
+        }
     }
 
     function onClick(event) {
@@ -3386,7 +3785,28 @@
                 if (input) input.click();
                 break;
             }
+            case 'save-template':
+                saveFromBar();
+                break;
+            case 'problems': {
+                const open = panelOpen('problems');
+                if (open) NP.close();
+                else openPanel('problems', 'problems-btn');
+                const strip = $('problems-btn');
+                if (strip) strip.setAttribute('aria-expanded', String(!open));
+                break;
+            }
+            case 'open-draft': {
+                const row = button.closest('.draft-row');
+                const label = row ? row.querySelector('[data-role="draft-name"]') : null;
+                switchDraft(id, label ? label.textContent : '');
+                break;
+            }
+            case 'delete-draft':
+                deleteDraftRow(button);
+                break;
             case 'goto-block': {
+                if (panelOpen('problems')) NP.close();
                 state.open.add(id);
                 renderBlocks();
                 const node = root.querySelector('[data-block-id="' + id + '"]');
@@ -3458,8 +3878,10 @@
 
         listen($('blocks'), 'input', onFieldInput);
         listen($('blocks'), 'change', onFieldInput);
-        listen($('blocks'), 'click', onClick);
-        listen($('workspace-bar'), 'click', onClick);   // undo / redo live here now
+        // One delegated click handler for the whole editor: the workspace
+        // bar (undo/redo/save/send), the blocks, the menus, the problems
+        // line and the dialog rows all carry data-action buttons.
+        listen(root, 'click', onClick);
         listen($('blocks'), 'change', event => {
             const target = event.target;
             if (target.dataset && target.dataset.fileInputFor) {
@@ -3469,8 +3891,6 @@
             }
         });
 
-        listen($('add-menu'), 'click', onClick);
-        listen($('more-menu'), 'click', onClick);
 
         // A trigger either opens its panel or closes it. Switching from one
         // trigger to another is handled inside the panel module, which keeps
@@ -3521,6 +3941,20 @@
 
         // ── menus → dialogs ──────────────────────────────────────
         listen($('templates-btn'), 'click', () => { closeMenus(); openTemplates(); });
+        listen($('drafts-btn'), 'click', () => { closeMenus(); openDrafts(); });
+        listen($('problems-close'), 'click', () => NP.close());
+        listen($('save-name-confirm'), 'click', () => confirmSaveName());
+        listen($('save-name-form'), 'submit', event => {
+            // Enter in the field must save, not just close the dialog.
+            event.preventDefault();
+            confirmSaveName();
+        });
+        listen($('new-draft-btn'), 'click', () => createDraftFromDialog());
+        listen($('drafts-dialog'), 'submit', event => {
+            if (event.submitter && event.submitter.value === 'close') return;
+            event.preventDefault();
+            createDraftFromDialog();
+        });
         listen($('json-btn'), 'click', () => { closeMenus(); openJson(); });
         listen($('fixtures-btn'), 'click', () => { closeMenus(); openFixtures(); });
         listen($('payload-btn'), 'click', () => { closeMenus(); openDeveloper(); });
@@ -3542,6 +3976,8 @@
         listen($('template-select'), 'change', event => {
             $('template-name').value = event.target.value || '';
             $('template-delete').dataset.armed = '';
+        const saveButton = $('template-save');
+        if (saveButton) saveButton.dataset.armed = '';
         });
 
         // ── JSON ─────────────────────────────────────────────────
@@ -3610,8 +4046,13 @@
         listen(window, 'keydown', event => {
             const target = event.target;
             const typing = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA');
-            if (typing) return;
             const mod = event.ctrlKey || event.metaKey;
+            if (mod && (event.key === 's' || event.key === 'S')) {
+                event.preventDefault();
+                saveFromBar();
+                return;
+            }
+            if (typing) return;
             if (!mod) return;
             if (event.key === 'z' && !event.shiftKey) {
                 event.preventDefault();
@@ -3662,6 +4103,32 @@
         const topbar = document.querySelector('.topbar');
         const height = topbar ? Math.round(topbar.getBoundingClientRect().height) : 0;
         host.style.setProperty('--ne-topbar-h', (height || 66) + 'px');
+        // Everything sticky at the top of the editor — its own header and the
+        // workspace bar — shares one line under the shell topbar, so the
+        // tallest of them is the line a pinned block header must clear. They
+        // sit side by side, not stacked: adding their heights would leave a
+        // dead band between the chrome and the pinned header.
+        const stickyHeight = selector => {
+            const node = root.querySelector(selector);
+            if (!node) return 0;
+            const style = getComputedStyle(node);
+            if (style.display === 'none' || style.visibility === 'hidden') return 0;
+            if (style.position !== 'sticky' && style.position !== 'fixed') return 0;
+            return Math.round(node.getBoundingClientRect().height || parseFloat(style.height) || 0);
+        };
+        const headerHeight = stickyHeight('.app-header');
+        const barHeight = stickyHeight('.workspace-bar');
+        // One pane at a time is a phone layout: the Edit/Preview tabs pin
+        // first, then the workspace bar under them, then the block headers.
+        // On a wide screen the bar shares a line with the header instead, so
+        // the taller of the two wins.
+        const phone = window.matchMedia('(max-width: 980px)').matches;
+        const tabsHeight = phone ? stickyHeight('.mobile-tabs') : 0;
+        host.style.setProperty('--ne-header-h', (phone ? tabsHeight : 0) + 'px');
+        host.style.setProperty('--ne-sticky-top',
+            Math.round((height || 66) + (phone
+                ? tabsHeight + barHeight
+                : Math.max(headerHeight, barHeight))) + 'px');
     }
 
     function init(hostEl, ctx) {
@@ -3748,6 +4215,22 @@
             duplicateItem: (id, arr, index) => duplicateItem(id, arr, index),
             attached: () => D.attachmentsOf(state.doc).map(f => ({ name: f.name, size: f.size })),
             templates: () => state.templates.slice(),
+            // round 5: the named template this message is saved as
+            template: () => ({
+                name: state.template.name,
+                dirty: state.template.name ? templateDirty() : null,
+                text: $('template-state') ? $('template-state').textContent : '',
+                hidden: $('template-state') ? $('template-state').hidden : null,
+                button: $('save-btn')
+                    ? { state: $('save-btn').dataset.state || '', disabled: $('save-btn').disabled }
+                    : null,
+            }),
+            saveNow: () => saveFromBar(),
+            draft: () => ({
+                id: window.NeroDraft.activeId(state.guildId, state.format),
+                name: state.draftName,
+            }),
+            drafts: () => window.NeroDraft.listDrafts(state.guildId, state.format),
             refreshTemplates: () => refreshTemplates(),
             loadTemplate: (name) => {
                 const select = $('template-select');

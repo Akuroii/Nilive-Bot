@@ -154,11 +154,22 @@
     function makeField(patch) {
         return withId(Object.assign({ name: '', value: '', inline: false }, patch || {}), 'field');
     }
+    // What a button DOES is one explicit choice, stored on the button. The
+    // settings for the other choices stay on the object, so switching back
+    // and forth never loses the role, the URL or the Action Set.
+    function buttonKind(button) {
+        if (!button) return 'role';
+        if (button.does === 'link' || button.does === 'action') return button.does;
+        if (button.does === 'role') return 'role';
+        return button.style === 'link' && button.url ? 'link' : 'role';
+    }
+
     function makeButton(patch) {
         return withId(Object.assign({
             label: '', roleId: '', roleName: '', style: 'primary',
             emoji: '', url: '', requiredRoleId: '', requiredRoleName: '',
             boosterOnly: false, expiryDays: 0,
+            does: 'role', actionSetId: '', actionSetName: '',
         }, patch || {}), 'btn');
     }
     function makeSelectOption(patch) {
@@ -312,16 +323,22 @@
     const STYLE = { primary: 1, secondary: 2, success: 3, danger: 4, link: 5 };
 
     function buttonWire(btn) {
+        const kind = buttonKind(btn);
         const comp = {
             type: T.BUTTON,
             style: STYLE[btn.style] || 1,
             label: String(btn.label || btn.roleName || 'Role').slice(0, 80),
             custom_id: 'rr_' + (btn.roleId || '0') + '_draft',
         };
-        if (btn.style === 'link' && btn.url) {
+        if (kind === 'link' && btn.url) {
             comp.style = 5;
             comp.url = String(btn.url);
             delete comp.custom_id;
+        } else if (kind === 'action') {
+            // An action button runs an Action Set; the send stage gives it a
+            // real custom_id. Stored here so the draft is complete.
+            comp.custom_id = 'act_btn_draft_' + (btn.actionSetId || '0');
+            comp.style = STYLE[btn.style === 'link' ? 'primary' : btn.style] || 1;
         }
         const emoji = emojiObject(btn.emoji);
         if (emoji) comp.emoji = emoji;
@@ -611,9 +628,16 @@
                 case 'role_buttons':
                     if (block.buttons.length > L.buttons) add('error', 'A message carries at most 25 buttons (5 rows).', block.id);
                     block.buttons.forEach((b, i) => {
-                        if (!b.roleId) add('error', 'Button ' + (i + 1) + ' needs a role.', block.id);
+                        const kind = buttonKind(b);
+                        if (kind === 'role' && !b.roleId) add('error', 'Button ' + (i + 1) + ' needs a role.', block.id);
+                        if (kind === 'link' && !String(b.url || '').trim()) {
+                            add('error', 'Button ' + (i + 1) + ' is a link and needs a URL.', block.id);
+                        }
+                        if (kind === 'action') {
+                            add('warn', 'Button ' + (i + 1) + ' runs an Action Set. Action buttons are saved here but cannot be sent until the send stage.', block.id);
+                        }
                         checkText(b.label || '', L.buttonLabel, 'Button label', block.id);
-                        if (b.expiryDays && (!Number.isInteger(b.expiryDays) || b.expiryDays < 0 || b.expiryDays > 365)) {
+                        if (kind !== 'link' && b.expiryDays && (!Number.isInteger(b.expiryDays) || b.expiryDays < 0 || b.expiryDays > 365)) {
                             add('error', 'Expiry must be between 0 and 365 days.', block.id);
                         }
                     });
@@ -841,6 +865,7 @@
         makeBlock: makeBlock,
         makeField: makeField,
         makeButton: makeButton,
+        buttonKind: buttonKind,
         makeSelectOption: makeSelectOption,
         makeMenuOption: makeMenuOption,
         makeActionSet: makeActionSet,

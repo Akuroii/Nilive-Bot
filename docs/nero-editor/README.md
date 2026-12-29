@@ -64,6 +64,7 @@ adds are listed below.
 | `docs/nero-editor/02-round2-parity.md` | Round 2: control-by-control parity table, round-trip proof, layout change, must-remove list |
 | `docs/nero-editor/03-round3-space.md` | Round 3: the one panel system, phone writing mode, autosizing, summaries, long labels, the Action Sets manager, geometry results |
 | `docs/nero-editor/04-round4-safety.md` | Round 4: the five-entry menu + Dev panel, the workspace bar, honest save/offline/session wording, two-tab conflict, the restorable copy, preview interactions, the three bugs found on the way |
+| `docs/nero-editor/05-round5-save.md` | Round 5: Save as a named template (Ctrl+S, overwrite guard, V2 refusal), several named drafts, one "Button does" choice, the one-line problems strip, sticky parent headers, the phone bar |
 | `docs/nero-editor-audit/01-parity.md` | Old `/embed-builder` UI → API → Discord parity table |
 | `docs/nero-editor-audit/02-module-reuse.md` | Reuse/replace decision for every `dashboard/static/js/embed/*` module |
 | `docs/nero-editor-audit/03-document-model.md` | Classic vs Components V2, one envelope, extension of `model.js` |
@@ -135,7 +136,10 @@ Phone behaviour to look for: **one compact bar** (mark, Classic/V2, `+ Add`,
 `⋯`), **Edit/Preview** tabs under it (one pane at a time), the tab's scroll
 position restored when you come back, and the block you had open still open.
 The editor header scrolls away on phones; the tabs stick directly under the
-dashboard's own topbar, and the menus open above them.
+dashboard's own topbar, and the menus open above them. Below the tabs the
+workspace bar gives `Server` and `Send to` a full line each (no clipped
+names), then `Undo` `Redo` `Save` `Send`; the problems pill sits above both
+panes.
 
 ## Why it looks like it belongs (and why that is safe)
 
@@ -380,6 +384,13 @@ All of them are the real page inside the dashboard shell (sidebar + topbar).
 | `32-r4-two-tabs.png` | 1440: the two-tab conflict dialog — neither copy was overwritten |
 | `33-r4-preview-role-button.png` | 1440: a preview click answering with the simulated role + `Edit this` |
 | `34-r4-preview-link.png` | 1440: a link button showing its URL instead of opening it |
+| `40-r5-save-1440.png` | 1440: Save in the workspace bar, the footer naming the saved template |
+| `41-r5-save-v2-1440.png` | 1440: V2 — Save disabled, the storage reason on the button and in the footer |
+| `42-r5-drafts-1440.png` | 1440: the Drafts dialog — several named drafts, the open one marked |
+| `43-r5-button-does-1440.png` | 1440: `Button does` with only that choice's fields, plus what is kept |
+| `44-r5-problems-1440.png` | 1440: the one-line problems pill back to `No problems` |
+| `45-r5-nesting-1440.png` | 1440: a parent header pinned over its scrolling children, guide line |
+| `46-r5-phone-390.png` / `46-r5-phone-320.png` | 390 / 320: full-width Server and Send to, actions row, problems pill |
 
 The headless container has **no emoji font**, so emoji glyphs render as
 boxes in the screenshots; the payload and layout are unaffected.
@@ -427,6 +438,14 @@ boxes in the screenshots; the payload and layout are unaffected.
 11. **htmx navigation** into and out of the page is exercised only by the page
    module lifecycle (`init`/`destroy` are wired through `nav-lifecycle.js`);
    the click-through path was not scripted.
+12. **The template binding is not persisted.** A reload forgets which named
+   template the message came from; the next Save asks again and never replaces
+   an existing name on one click (see `05-round5-save.md` §8).
+13. **Action buttons cannot be sent.** They are stored, validated with a
+   warning and previewed, but the send route still needs a real `custom_id`;
+   the items in `05-round5-save.md` §9 cover that stage.
+14. **The two-row phone bar** fits at 320 with nothing clipped, but whether it
+   costs too much vertical room is the owner's phone test to judge.
 
 ## Next step
 

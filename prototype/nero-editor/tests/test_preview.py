@@ -1233,7 +1233,11 @@ def round3_suite(browser) -> None:
         check(f"round 3 {label}: no horizontal scroll with long Arabic labels",
               labels["docOverflow"] <= 0, str(labels["docOverflow"]))
         if phone:
-            page.click("#tab-edit")
+            page.evaluate("""() => {
+            const host = document.getElementById('nero-editor');
+            if (host.shadowRoot.activeElement) host.shadowRoot.activeElement.blur();
+            document.body.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        }""")
             page.wait_for_timeout(300)
 
         check(f"round 3 {label}: no script errors during the round-3 pass", not errors,
@@ -1650,6 +1654,357 @@ def round4_suite(browser) -> None:
     page.close()
     context.close()
 
+
+# ══════════════════════════════════════════════════════════════════
+# Round 5 — save as a named template, several named drafts, one
+# "what does this button do" choice, one compact problems line, a
+# parent header that stays in view, and a phone bar that fits.
+# ══════════════════════════════════════════════════════════════════
+
+def round5_suite(browser) -> None:
+    context = new_context(browser, {"width": 1440, "height": 1000})
+    page = context.new_page()
+    errors: list[str] = []
+    page.on("pageerror", lambda exc: errors.append(str(exc)))
+    fresh(page)
+
+    # ── save as a named template ──────────────────────────────────
+    add_block(page, "text")
+    page.locator(".block textarea").first.fill("Round five draft")
+    wait_expr(page, "window.NeroProto.save().status === 'saved'")
+
+    geo = shadow_eval(page, """
+        const bar = root.getElementById('workspace-bar');
+        const btn = root.getElementById('save-btn');
+        const undo = root.getElementById('undo-btn');
+        const send = root.getElementById('send-btn');
+        const b = btn.getBoundingClientRect();
+        return { inBar: bar.contains(btn), visible: !!btn.getClientRects().length,
+                 sameRow: Math.abs(b.top - undo.getBoundingClientRect().top) < 12
+                       && Math.abs(b.top - send.getBoundingClientRect().top) < 12,
+                 disabled: btn.disabled, state: btn.dataset.state || '' };
+    """)
+    check("round 5 save: Save sits in the workspace bar beside Undo and Send",
+          geo["inBar"] and geo["visible"] and geo["sameRow"], str(geo))
+    check("round 5 save: Save is enabled for a Classic message",
+          geo["disabled"] is False and geo["state"] == "new", str(geo))
+    state = page.evaluate("window.NeroProto.template()")
+    check("round 5 save: a fresh draft is not a template and the footer stays quiet",
+          state["name"] == "" and state["hidden"] is True and state["text"] == "", str(state))
+
+    page.click("#save-btn")
+    page.wait_for_selector("#save-name-dialog[open]")
+    check("round 5 save: the first save asks for a name (no standing name field)",
+          page.locator("#save-template-name").input_value() == ""
+          and page.evaluate("window.NeroProto.dialogOpen()") == ["save-name-dialog"])
+    page.click("#save-name-confirm")
+    page.wait_for_timeout(200)
+    check("round 5 save: an empty name is refused instead of guessed",
+          page.evaluate("window.NeroProto.dialogOpen()") == ["save-name-dialog"]
+          and "Name the template first" in page.locator("#save-name-status").inner_text())
+
+    page.fill("#save-template-name", "R5 Panel")
+    page.click("#save-name-confirm")
+    wait_expr(page, "window.NeroProto.template().name === 'r5 panel'")
+    state = page.evaluate("window.NeroProto.template()")
+    stored = context.request.get(BASE + "/api/embedbuilder/template/" + urllib.parse.quote("r5 panel"))
+    check("round 5 save: the template is stored on the server with the message in it",
+          stored.status == 200 and "Round five draft" in stored.text(), stored.text()[:160])
+    check("round 5 save: the footer names the template and says it is saved",
+          state["dirty"] is False and state["hidden"] is False
+          and "saved" in state["text"] and "r5 panel" in state["text"]
+          and state["button"]["state"] == "saved", str(state))
+    shot(page, "40-r5-save-1440.png")
+
+    page.locator(".block textarea").first.fill("Round five draft, edited")
+    wait_expr(page, "window.NeroProto.template().dirty === true")
+    state = page.evaluate("window.NeroProto.template()")
+    check("round 5 save: an edit flips it to unsaved changes",
+          "unsaved" in state["text"] and state["button"]["state"] == "dirty", str(state))
+    page.keyboard.press("Control+s")
+    wait_expr(page, "window.NeroProto.template().dirty === false", timeout=8000)
+    page.wait_for_timeout(400)
+    updated = context.request.get(BASE + "/api/embedbuilder/template/" + urllib.parse.quote("r5 panel"))
+    check("round 5 save: Ctrl S updates that template without asking again",
+          "edited" in updated.text() and page.evaluate("window.NeroProto.dialogOpen()") == [],
+          updated.text()[:120])
+
+    # A second message must not be able to replace that template in one click.
+    page.click("#more-btn")
+    page.click("#drafts-btn")
+    page.wait_for_selector("#drafts-dialog[open]")
+    page.fill("#new-draft-name", "Overwrite probe")
+    page.click("#new-draft-btn")
+    wait_expr(page, "window.NeroProto.draft().name === 'Overwrite probe'")
+    before = context.request.get(BASE + "/api/embedbuilder/template/" + urllib.parse.quote("r5 panel")).text()
+    page.click("#save-btn")
+    page.wait_for_selector("#save-name-dialog[open]")
+    page.fill("#save-template-name", "r5 panel")
+    page.click("#save-name-confirm")
+    page.wait_for_timeout(300)
+    title = page.locator("#save-name-title").inner_text()
+    after = context.request.get(BASE + "/api/embedbuilder/template/" + urllib.parse.quote("r5 panel")).text()
+    check("round 5 save: typing another template's name asks before replacing it",
+          "Overwrite" in title and before == after, title)
+    page.click("#save-name-dialog button[value='cancel']")
+    page.wait_for_timeout(150)
+
+    select_mode(page, "v2")
+    state = page.evaluate("window.NeroProto.template()")
+    check("round 5 save: V2 disables Save and states the reason",
+          state["button"]["disabled"] is True and state["button"]["state"] == "blocked"
+          and "V2" in state["text"], str(state))
+    check("round 5 save: the reason is spelled out on the button",
+          "storage" in (page.get_attribute("#save-btn", "title") or ""),
+          str(page.get_attribute("#save-btn", "title")))
+    shot(page, "41-r5-save-v2-1440.png")
+
+    # ── several named drafts per server ───────────────────────────
+    select_mode(page, "classic")
+    fresh(page)
+    add_block(page, "text")
+    page.locator(".block textarea").first.fill("first draft only")
+    wait_expr(page, "window.NeroProto.save().status === 'saved'")
+    page.click("#more-btn")
+    page.click("#drafts-btn")
+    page.wait_for_selector("#drafts-dialog[open]")
+    rows = page.locator("#draft-list .draft-row")
+    check("round 5 drafts: the current draft is listed with a name and a date",
+          rows.count() == 1 and "Draft 1" in rows.first.inner_text(),
+          rows.first.inner_text() if rows.count() else "none")
+    page.fill("#new-draft-name", "Second draft")
+    page.click("#new-draft-btn")
+    wait_expr(page, "window.NeroProto.draft().name === 'Second draft'")
+    check("round 5 drafts: a new draft opens empty",
+          page.evaluate("window.NeroProto.doc().blocks.length") == 0, "blocks kept")
+    add_block(page, "text")
+    page.locator(".block textarea").first.fill("second draft only")
+    wait_expr(page, "window.NeroProto.save().status === 'saved'")
+    shot(page, "42-r5-drafts-1440.png")
+
+    page.click("#more-btn")
+    page.click("#drafts-btn")
+    page.wait_for_selector("#drafts-dialog[open]")
+    rows = page.locator("#draft-list .draft-row")
+    check("round 5 drafts: two drafts live side by side", rows.count() == 2, str(rows.count()))
+    rows.filter(has_text="Draft 1").locator("[data-action='open-draft']").click()
+    wait_expr(page, "window.NeroProto.draft().name === 'Draft 1'")
+    first_text = page.evaluate("window.NeroProto.doc().blocks[0].text")
+    check("round 5 drafts: switching back brings the first document back",
+          first_text == "first draft only", str(first_text))
+
+    page.click("#more-btn")
+    page.click("#drafts-btn")
+    page.wait_for_selector("#drafts-dialog[open]")
+    second = page.locator("#draft-list .draft-row").filter(has_text="Second draft")
+    second.locator("[data-action='delete-draft']").click()
+    page.wait_for_timeout(200)
+    check("round 5 drafts: the first Delete click only asks",
+          "again" in page.locator("#draft-status").inner_text()
+          and page.locator("#draft-list .draft-row").count() == 2,
+          page.locator("#draft-status").inner_text())
+    second.locator("[data-action='delete-draft']").click()
+    wait_expr(page, "window.NeroProto.drafts().then(d => d.length === 1)")
+    check("round 5 drafts: the second click deletes it",
+          page.locator("#draft-list .draft-row").count() == 1)
+    page.click("#drafts-dialog button[value='close']")
+    page.goto(PREVIEW, wait_until="domcontentloaded")
+    page.wait_for_selector("#add-btn")
+    wait_expr(page, "window.NeroProto && window.NeroProto.save().status !== 'loading'")
+    check("round 5 drafts: the open draft survives a refresh",
+          page.evaluate("window.NeroProto.doc().blocks[0].text") == "first draft only"
+          and page.evaluate("window.NeroProto.draft().name") == "Draft 1",
+          str(page.evaluate("window.NeroProto.draft()")))
+
+    # ── one explicit "Button does" choice ─────────────────────────
+    fresh(page)
+    add_block(page, "role_buttons")
+    block_id = page.evaluate("window.NeroProto.doc().blocks[0].id")
+    page.click("[data-action='add-item'][data-id='" + block_id + "']")
+    wait_expr(page, "window.NeroProto.doc().blocks[0].buttons.length === 1")
+    bid = page.evaluate("window.NeroProto.doc().blocks[0].buttons[0].id")
+    check("round 5 button: the button starts as a role button with its fields shown",
+          page.is_visible("#does-" + bid) and page.is_visible("#role-" + bid)
+          and page.locator("#url-" + bid).count() == 0)
+    page.select_option("#role-" + bid, index=1)
+    role_id = page.evaluate("window.NeroProto.doc().blocks[0].buttons[0].roleId")
+    role_name = page.evaluate("window.NeroProto.doc().blocks[0].buttons[0].roleName")
+    check("round 5 button: choosing a role stores it", bool(role_id), role_id)
+
+    page.select_option("#does-" + bid, "link")
+    page.wait_for_selector("#url-" + bid)
+    check("round 5 button: switching to a link shows the URL and hides the role field",
+          page.locator("#role-" + bid).count() == 0 and page.is_visible("#url-" + bid))
+    kept = page.locator(".item[data-does='link'] [data-kept]").inner_text()
+    check("round 5 button: the hidden role is kept, and the page says so",
+          page.evaluate("window.NeroProto.doc().blocks[0].buttons[0].roleId") == role_id
+          and role_name in kept, kept)
+    page.fill("#url-" + bid, "https://example.com/r5")
+    wait_expr(page, "window.NeroProto.save().status !== 'saving'")
+
+    page.select_option("#does-" + bid, "action")
+    page.wait_for_selector("#actset-" + bid)
+    payload_json = page.evaluate("JSON.stringify(window.NeroProto.payload())")
+    check("round 5 button: an action button is serialized as an action button",
+          "act_btn_draft_" in payload_json, payload_json[:200])
+    action_hints = page.locator(".item[data-does='action'] .hint").all_inner_texts()
+    check("round 5 button: the action choice explains itself",
+          any("Action Set" in text for text in action_hints), str(action_hints))
+    warns = page.evaluate("window.NeroProto.issues().filter(i => i.severity === 'warn').map(i => i.message)")
+    check("round 5 button: the problems list says action buttons cannot be sent yet",
+          any("Action Set" in message for message in warns), str(warns))
+
+    page.select_option("#does-" + bid, "role")
+    page.wait_for_selector("#role-" + bid)
+    doc_button = page.evaluate("window.NeroProto.doc().blocks[0].buttons[0]")
+    check("round 5 button: switching back restores the role and the URL is still there",
+          doc_button["roleId"] == role_id and doc_button["url"] == "https://example.com/r5"
+          and doc_button["does"] == "role", str(doc_button))
+    shot(page, "43-r5-button-does-1440.png")
+
+    # ── one compact problems line ─────────────────────────────────
+    fresh(page)
+    add_block(page, "text")
+    page.locator(".block textarea").first.fill("x" * 2100)
+    wait_expr(page, "window.NeroProto.issues().length > 0")
+    label = page.locator("#problems-btn").inner_text()
+    check("round 5 problems: one compact line counts them",
+          label.strip().endswith("problems") or label.strip().endswith("problem"), label)
+    check("round 5 problems: no permanent box sits in the preview head",
+          shadow_eval(page, "return root.querySelectorAll('.preview-head .issues').length;") == 0)
+    page.click("#problems-btn")
+    page.wait_for_timeout(250)
+    check("round 5 problems: tapping the line opens the list",
+          page.evaluate("window.NeroProto.panel()") == "problems"
+          and page.locator("#issues .issue-link").count() >= 1)
+    page.locator("#issues .issue-link").first.click()
+    wait_expr(page, "window.NeroProto.panel() === null")
+    in_view = shadow_eval(page, """
+        const id = window.NeroProto.doc().blocks[0].id;
+        const node = root.querySelector('[data-block-id="' + id + '"]');
+        const rect = node.getBoundingClientRect();
+        return { open: window.NeroProto.openBlocks().indexOf(id) !== -1,
+                 top: rect.top, bottom: rect.bottom, viewport: window.innerHeight };
+    """)
+    check("round 5 problems: tapping an entry jumps to the block that owns it",
+          in_view["open"] and in_view["bottom"] > 0 and in_view["top"] < in_view["viewport"], str(in_view))
+    page.locator(".block textarea").first.fill("short again")
+    wait_expr(page, "window.NeroProto.issues().length === 0")
+    check("round 5 problems: fixing the text turns the line back to No problems",
+          page.locator("#problems-btn").inner_text().strip() == "No problems"
+          and "is-ok" in (page.get_attribute("#problems-btn", "class") or ""))
+    shot(page, "44-r5-problems-1440.png")
+
+    # ── a parent header stays in view over its children ───────────
+    fresh(page)
+    select_mode(page, "v2")
+    add_block(page, "container")
+    cid = page.evaluate("window.NeroProto.doc().blocks[0].id")
+    for _ in range(3):
+        page.select_option("#add-inside-" + cid, "text")
+        page.click("[data-action='add-inside'][data-id='" + cid + "']")
+        page.wait_for_timeout(150)
+    wait_expr(page, "window.NeroProto.doc().blocks[0].children.length === 3")
+    areas = page.locator(".block[data-block-id='" + cid + "'] .nested-blocks textarea")
+    for index in range(areas.count()):
+        areas.nth(index).fill(("A long child paragraph that scrolls. " * 12) + str(index))
+    wait_expr(page, "window.NeroProto.save().status === 'saved'")
+    opened = shadow_eval(page, """
+        const container = root.querySelector('.block.has-children');
+        if (!container || !container.classList.contains('is-open')) return { open: false };
+        const head = container.querySelector(':scope > .block-head');
+        const nested = container.querySelector(':scope > .block-body .nested-blocks');
+        const child = nested.querySelector('.block');
+        const offset = parseFloat(getComputedStyle(head).top) || 0;
+        window.scrollTo(0, window.scrollY + child.getBoundingClientRect().top - offset - 30);
+        return { open: true, offset: offset,
+                 guide: getComputedStyle(nested).borderLeftWidth,
+                 children: nested.querySelectorAll(':scope > .block').length };
+    """)
+    check("round 5 nesting: a parent is marked and keeps a guide line",
+          opened.get("open") and opened.get("guide") == "2px", str(opened))
+    page.wait_for_timeout(400)
+    pinned = shadow_eval(page, """
+        const container = root.querySelector('.block.has-children');
+        const head = container.querySelector(':scope > .block-head');
+        const rect = head.getBoundingClientRect();
+        const offset = parseFloat(getComputedStyle(head).top) || 0;
+        const child = container.querySelector(':scope > .block-body .nested-blocks .block-head');
+        const childRect = child.getBoundingClientRect();
+        return { top: Math.round(rect.top), bottom: Math.round(rect.bottom),
+                 offset: Math.round(offset), childTop: Math.round(childRect.top),
+                 viewport: window.innerHeight, scrolled: Math.round(window.scrollY) };
+    """)
+    check("round 5 nesting: the parent header stays visible while its children scroll",
+          pinned["scrolled"] > 0 and pinned["top"] >= -1
+          and abs(pinned["top"] - pinned["offset"]) <= 10
+          and pinned["bottom"] <= pinned["viewport"], str(pinned))
+    shot(page, "45-r5-nesting-1440.png")
+
+    check("round 5: no script errors in any of this", not errors, "; ".join(errors)[:300])
+    page.close()
+    context.close()
+
+    # ── the phone: a bar that fits, the same problems line ────────
+    for width, name in ((390, "390"), (320, "320")):
+        context = new_context(browser, {"width": width, "height": 844 if width == 390 else 720})
+        page = context.new_page()
+        fresh(page)
+        bar = shadow_eval(page, """
+            const bar = root.getElementById('workspace-bar');
+            const server = root.getElementById('guild-select');
+            const target = root.getElementById('target-select');
+            const save = root.getElementById('save-btn');
+            const s = server.getBoundingClientRect(), t = target.getBoundingClientRect();
+            const measure = (node) => {
+                const option = node.options[node.selectedIndex];
+                const span = document.createElement('span');
+                span.style.cssText = 'position:absolute;visibility:hidden;white-space:nowrap;font:' +
+                    getComputedStyle(node).font;
+                span.textContent = option ? option.text : '';
+                root.appendChild(span);
+                const textWidth = span.getBoundingClientRect().width;
+                span.remove();
+                return { text: option ? option.text : '', textWidth: Math.round(textWidth),
+                         boxWidth: Math.round(node.clientWidth) };
+            };
+            return { stacked: t.top >= s.bottom - 1,
+                     server: measure(server), target: measure(target),
+                     saveVisible: !!save.getClientRects().length,
+                     saveRow: Math.round(save.getBoundingClientRect().top),
+                     undoRow: Math.round(root.getElementById('undo-btn').getBoundingClientRect().top),
+                     doc: document.documentElement.scrollWidth };
+        """)
+        check(f"round 5 phone {name}: Server and Send to each get their own full line",
+              bar["stacked"] and bar["server"]["boxWidth"] >= width - 40
+              and bar["target"]["boxWidth"] >= width - 40, str(bar))
+        check(f"round 5 phone {name}: neither name is clipped",
+              bar["server"]["textWidth"] <= bar["server"]["boxWidth"] - 22
+              and bar["target"]["textWidth"] <= bar["target"]["boxWidth"] - 22, str(bar))
+        check(f"round 5 phone {name}: Save stays beside Undo and nothing scrolls sideways",
+              bar["saveVisible"] and abs(bar["saveRow"] - bar["undoRow"]) < 12
+              and bar["doc"] <= width, str(bar))
+        add_block(page, "text")
+        page.locator(".block textarea").first.fill("y" * 2100)
+        wait_expr(page, "window.NeroProto.issues().length > 0")
+        check(f"round 5 phone {name}: the problems line is on the phone too",
+              page.is_visible("#problems-btn"))
+        # Leave writing mode first: it hides the workspace bar, and this
+        # screenshot is about the bar. Tapping the pane heading moves focus
+        # out of the textarea, which is what ends the writing layout.
+        page.evaluate("""() => {
+            const host = document.getElementById('nero-editor');
+            if (host.shadowRoot.activeElement) host.shadowRoot.activeElement.blur();
+            document.body.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        }""")
+        page.wait_for_timeout(400)
+        page.evaluate("window.scrollTo(0, 0)")
+        page.wait_for_timeout(600)
+        shot(page, f"46-r5-phone-{name}.png")
+        page.close()
+        context.close()
+
+
 def main() -> int:
     if not os.path.isfile(CHROMIUM):
         print(f"Chromium not found at {CHROMIUM}. Set CHROMIUM_EXECUTABLE.", file=sys.stderr)
@@ -1677,6 +2032,7 @@ def main() -> int:
             parity_suite(browser)
             round3_suite(browser)
             round4_suite(browser)
+            round5_suite(browser)
             small_screen_suite(browser, 390, 844, "390px", "08-390")
             small_screen_suite(browser, 320, 720, "320px", "09-320")
             browser.close()

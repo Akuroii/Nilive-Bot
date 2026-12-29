@@ -132,7 +132,8 @@
     }
 
     function legacyButton(button) {
-        const color = STYLE_TO_COLOR[button.style] || 'blurple';
+        const kind = D.buttonKind ? D.buttonKind(button) : 'role';
+        const color = kind === 'link' ? 'link' : (STYLE_TO_COLOR[button.style] || 'blurple');
         const out = {
             id: button.id,
             label: button.label || 'Role',
@@ -143,7 +144,14 @@
             required_role_id: trimmed(button.requiredRoleId) || null,
             expiry_days: num(button.expiryDays, 0),
         };
-        if (color === 'link') out.url = str(button.url || '');
+        if (kind === 'link') out.url = str(button.url || '');
+        // Kept in the template JSON so a round trip through Classic does not
+        // forget what the button does or which Action Set it runs.
+        if (kind !== 'role') out.does = kind;
+        if (kind === 'action') {
+            out.action_set_id = str(button.actionSetId || '');
+            out.action_set_name = str(button.actionSetName || '');
+        }
         return out;
     }
 
@@ -316,6 +324,10 @@
             label: str(raw.label),
             roleId: str(raw.role_id || raw.roleId || ''),
             style: style || 'primary',
+            does: trimmed(raw.does) === 'action' ? 'action'
+                : (trimmed(raw.does) === 'link' || style === 'link' ? 'link' : 'role'),
+            actionSetId: str(raw.action_set_id),
+            actionSetName: str(raw.action_set_name),
             emoji: str(raw.emoji),
             url: str(raw.url),
             boosterOnly: bool(raw.booster_only || raw.boosterOnly),
@@ -324,7 +336,8 @@
         });
         Object.keys(raw).forEach(key => {
             if (['id', 'label', 'role_id', 'color', 'emoji', 'booster_only',
-                'required_role_id', 'expiry_days', 'url'].indexOf(key) === -1) {
+                'required_role_id', 'expiry_days', 'url', 'does',
+                'action_set_id', 'action_set_name'].indexOf(key) === -1) {
                 unmapped(report, where + '.' + key, raw[key],
                     'Button property the editor has no field for.');
             }
@@ -604,8 +617,10 @@
                         emoji: comp.emoji ? (comp.emoji.id ? '<' + (comp.emoji.animated ? 'a' : '') + ':' +
                             comp.emoji.name + ':' + comp.emoji.id + '>' : str(comp.emoji.name)) : '',
                         url: str(comp.url),
+                        does: style === 5 ? 'link'
+                            : (/^act_btn_/.test(str(comp.custom_id)) ? 'action' : 'role'),
                     });
-                    if (!roleMatch) {
+                    if (!roleMatch && !/^act_btn_/.test(str(comp.custom_id))) {
                         unmapped(report, where + '.custom_id', comp.custom_id,
                             'Button carries no role id; pick the role it should grant.');
                     }
