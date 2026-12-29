@@ -43,6 +43,18 @@ scaffolding removed and the page wired to real server data. The round notes
 below (`02`…`07`) describe the work as it was tested there; `07-round7-notes`
 §6 says exactly what differs here.
 
+## The shared save route (review round)
+
+`POST /api/embedbuilder/template/save` serves **both** editors, so its default
+is the old editor's: byte-for-byte what `main` stores. The new editor opts into
+its own contract with an explicit header (`X-Nero-Editor: 1`), which adds keys
+preserved from the row that save replaces — never keys read from the request —
+on top of the same server normalisation. `tests/
+fixtures/embedbuilder_rows_from_main.json` is what `main` stored for six
+old-editor bodies, captured by running them against a worktree of `main`;
+`tests/test_embedbuilder_old_editor_diff.py` re-runs them here and compares the
+stored text. Full reasoning: `08-template-save-contract.md`.
+
 ## What is in this folder
 
 | Path | What it is |
@@ -53,6 +65,8 @@ below (`02`…`07`) describe the work as it was tested there; `07-round7-notes`
 | `docs/nero-editor/05-round5-save.md` | Round 5: Save as a named template (Ctrl+S, overwrite guard, V2 refusal), several named drafts, one "Button does" choice, the one-line problems strip, sticky parent headers, the phone bar |
 | `docs/nero-editor/06-round6-templates.md` | Round 6: templates must survive — every key carried through load → save (unknown ones too), title URL / author URL / timestamp inputs, the lossless round-trip guard + `Save as new`, the row kept before an overwrite, binding across a reload, field-by-field row tests and the read-only audit script |
 | `docs/nero-editor/07-round7-owner-notes.md` | Round 7: starter messages, the Add → Embed fix (a sticky head and a skipped smooth scroll), the owner's confirmation wording, attachments proved with real files, the phone walk and the Draft PR without the preview scaffold |
+| `docs/nero-editor/08-template-save-contract.md` | Review round: the shared template-save route — the old editor's contract by default, the new editor's behind `X-Nero-Editor: 1`, preserved keys taken from the replaced row, `sanitize_template_action_sets` back to `main`'s version with its two callers, the differential fixtures captured from `main` |
+| `docs/nero-editor/09-parity-table.md` | The old page, control by control: all 103 `eb-*` controls and every `embed-composer.js` behaviour, each with where it lives in the new editor and the check that proves it — `missing` where nothing proves it |
 | `docs/nero-editor-audit/01-parity.md` | Old `/embed-builder` UI → API → Discord parity table |
 | `docs/nero-editor-audit/02-module-reuse.md` | Reuse/replace decision for every `dashboard/static/js/embed/*` module |
 | `docs/nero-editor-audit/03-document-model.md` | Classic vs Components V2, one envelope, extension of `model.js` |

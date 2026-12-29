@@ -1996,7 +1996,9 @@
         else if (previous && previous.shape === 'flat') body.flat = true;
         saveNameStatus('Saving…');
         try {
-            await apiJson(API + '/template/save', { method: 'POST', body: JSON.stringify(body) });
+            await apiJson(API + '/template/save', {
+                method: 'POST', body: JSON.stringify(body), headers: SAVE_HEADERS,
+            });
             saveNameStatus('Saved “' + target + '”.', 'ok');
             await refreshTemplates();
             const select = $('template-select');
@@ -3207,6 +3209,12 @@
     }
 
     // ── HTTP ─────────────────────────────────────────────────────
+    // The template-save route is shared with the old editor, whose contract is
+    // "store exactly this". The new editor asks for the other contract —
+    // normalise, then keep what the replaced row already had — with a header,
+    // so an old request can never opt into it by accident.
+    const SAVE_HEADERS = { 'X-Nero-Editor': '1' };
+
     async function apiJson(url, options) {
         options = options || {};
         if (navigator.onLine === false) {
@@ -3214,16 +3222,18 @@
             offline.offline = true;
             throw offline;
         }
-        const response = await fetch(url, Object.assign({
-            credentials: 'same-origin',
-            headers: {
-                Accept: 'application/json',
-                'Content-Type': 'application/json',
-                // Same double-submit token the rest of the dashboard sends;
-                // the API blueprint rejects any write without it.
-                'X-CSRF-Token': window.__CSRF_TOKEN__ || '',
-            },
-        }, options));
+        // Caller headers are merged, never substituted: the CSRF token is
+        // required on every write and a call that adds one header must not
+        // drop it.
+        const requestOptions = Object.assign({ credentials: 'same-origin' }, options);
+        requestOptions.headers = Object.assign({
+            Accept: 'application/json',
+            'Content-Type': 'application/json',
+            // Same double-submit token the rest of the dashboard sends;
+            // the API blueprint rejects any write without it.
+            'X-CSRF-Token': window.__CSRF_TOKEN__ || '',
+        }, options.headers || {});
+        const response = await fetch(url, requestOptions);
         let data = null;
         try {
             data = await response.json();
@@ -3426,7 +3436,9 @@
         try {
             const body = Object.assign({ name: name }, backup.row);
             if (backup.shape === 'flat') body.flat = true;
-            await apiJson(API + '/template/save', { method: 'POST', body: JSON.stringify(body) });
+            await apiJson(API + '/template/save', {
+                method: 'POST', body: JSON.stringify(body), headers: SAVE_HEADERS,
+            });
         } catch (error) {
             templateStatus('Not restored: ' + apiErrorText(error), 'error');
             return;

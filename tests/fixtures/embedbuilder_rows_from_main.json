@@ -1,0 +1,241 @@
+{
+  "_meta": {
+    "how": "scripts/capture_embedbuilder_rows.py, run inside that worktree: one fresh test database, one owner session, the bodies below, then SELECT data FROM embed_templates.",
+    "what": "What `main` stores for old-editor template-save bodies, captured by running POST /api/embedbuilder/template/save against a worktree of main at 3426c8fa2c76b075e86a48455ae0651514666a05.",
+    "why": "A request without the new editor's marker must store a row byte-identical to these strings."
+  },
+  "action_menus": {
+    "body": {
+      "action_select_menus": [
+        {
+          "id": "act_next",
+          "keep_me": "yes",
+          "max_values": 2,
+          "min_values": 1,
+          "options": [
+            {
+              "action_set_id": "set_help",
+              "emoji": "",
+              "label": "  Help  ",
+              "option_note": "keep",
+              "value": "  help  "
+            },
+            {
+              "action_set_id": "set_rules",
+              "description": " read the rules ",
+              "label": "Rules",
+              "value": "rules"
+            }
+          ],
+          "placeholder": "  What next?  ",
+          "row_index": 0
+        }
+      ],
+      "action_sets": [
+        {
+          "actions": [
+            {
+              "action_note": "keep",
+              "allow_role_mentions": false,
+              "colour": "blurple",
+              "message": "Here to help.",
+              "public": true,
+              "type": "send_message"
+            }
+          ],
+          "guild_id": 7,
+          "id": "set_help",
+          "name": " Help "
+        },
+        {
+          "actions": [
+            {
+              "message": "Read them.",
+              "public": false,
+              "type": "send_message"
+            }
+          ],
+          "id": "set_rules",
+          "name": "Rules"
+        }
+      ],
+      "buttons": [
+        {
+          "color": "green",
+          "label": "Gamer",
+          "role_id": "2002"
+        }
+      ],
+      "content": "",
+      "embeds": [],
+      "name": "Shot Menus",
+      "panel_config": {
+        "exclusive": 0,
+        "max_roles": 0,
+        "require_confirmation": false
+      },
+      "select_menus": []
+    },
+    "name": "shot menus",
+    "response": {
+      "success": true
+    },
+    "status": 200,
+    "stored": "{\"content\": \"\", \"embeds\": [], \"buttons\": [{\"color\": \"green\", \"label\": \"Gamer\", \"role_id\": \"2002\"}], \"select_menus\": [], \"panel_config\": {\"exclusive\": 0, \"max_roles\": 0, \"require_confirmation\": false}, \"action_select_menus\": [{\"id\": \"act_next\", \"placeholder\": \"What next?\", \"min_values\": 1, \"max_values\": 1, \"options\": [{\"value\": \"help\", \"label\": \"Help\", \"action_set_id\": \"set_help\"}, {\"value\": \"rules\", \"label\": \"Rules\", \"action_set_id\": \"set_rules\", \"description\": \"read the rules\"}], \"row_index\": 1}], \"action_sets\": [{\"id\": \"set_help\", \"name\": \"Help\", \"actions\": [{\"type\": \"send_message\", \"message\": \"Here to help.\", \"public\": true, \"allow_role_mentions\": false}]}, {\"id\": \"set_rules\", \"name\": \"Rules\", \"actions\": [{\"type\": \"send_message\", \"message\": \"Read them.\", \"public\": false, \"allow_role_mentions\": false}]}]}"
+  },
+  "buttons": {
+    "body": {
+      "action_select_menus": [],
+      "action_sets": [],
+      "buttons": [
+        {
+          "color": "green",
+          "emoji": "<:gg:123456789012345678>",
+          "label": "Gamer",
+          "role_id": "2002"
+        },
+        {
+          "color": "blurple",
+          "emoji": "",
+          "label": "  Member  ",
+          "role_id": "2001"
+        }
+      ],
+      "content": "",
+      "embeds": [],
+      "name": "Shot Buttons",
+      "panel_config": {
+        "exclusive": 1,
+        "max_roles": 2,
+        "require_confirmation": true
+      },
+      "select_menus": []
+    },
+    "name": "shot buttons",
+    "response": {
+      "success": true
+    },
+    "status": 200,
+    "stored": "{\"content\": \"\", \"embeds\": [], \"buttons\": [{\"color\": \"green\", \"emoji\": \"<:gg:123456789012345678>\", \"label\": \"Gamer\", \"role_id\": \"2002\"}, {\"color\": \"blurple\", \"emoji\": \"\", \"label\": \"  Member  \", \"role_id\": \"2001\"}], \"select_menus\": [], \"panel_config\": {\"exclusive\": 1, \"max_roles\": 2, \"require_confirmation\": true}}"
+  },
+  "flat_row": {
+    "body": {
+      "author": "Nero",
+      "color": "blurple",
+      "description": "Read the rules.",
+      "footer": "Nero • 2026",
+      "image": "https://cdn.example/big.png",
+      "name": "Shot Flat",
+      "odd_key": {
+        "a": 1
+      },
+      "title": "Welcome",
+      "url": "https://example.com/welcome"
+    },
+    "name": "shot flat",
+    "response": {
+      "success": true
+    },
+    "status": 200,
+    "stored": "{\"content\": \"\", \"embeds\": [], \"buttons\": [], \"select_menus\": [], \"panel_config\": {}}"
+  },
+  "foreign_keys": {
+    "body": {
+      "action_select_menus": [],
+      "action_sets": [],
+      "buttons": [],
+      "content": "x",
+      "embeds": [],
+      "future_field": {
+        "nested": [
+          1,
+          2,
+          3
+        ]
+      },
+      "guild_id": 42,
+      "name": "Shot Foreign",
+      "panel_config": {},
+      "row_owner_note": "do not lose me",
+      "schema_version": 9,
+      "select_menus": []
+    },
+    "name": "shot foreign",
+    "response": {
+      "success": true
+    },
+    "status": 200,
+    "stored": "{\"content\": \"x\", \"embeds\": [], \"buttons\": [], \"select_menus\": [], \"panel_config\": {}}"
+  },
+  "plain": {
+    "body": {
+      "action_select_menus": [],
+      "action_sets": [],
+      "buttons": [],
+      "content": "Pick a role",
+      "embeds": [
+        {
+          "color": 8150207,
+          "custom_border": "glow",
+          "footer": {
+            "text": "Nero"
+          },
+          "title": "Roles"
+        }
+      ],
+      "name": "Shot Plain",
+      "panel_config": {
+        "exclusive": 0,
+        "max_roles": 0,
+        "require_confirmation": false
+      },
+      "select_menus": []
+    },
+    "name": "shot plain",
+    "response": {
+      "success": true
+    },
+    "status": 200,
+    "stored": "{\"content\": \"Pick a role\", \"embeds\": [{\"color\": 8150207, \"custom_border\": \"glow\", \"footer\": {\"text\": \"Nero\"}, \"title\": \"Roles\"}], \"buttons\": [], \"select_menus\": [], \"panel_config\": {\"exclusive\": 0, \"max_roles\": 0, \"require_confirmation\": false}}"
+  },
+  "role_selects": {
+    "body": {
+      "action_select_menus": [],
+      "action_sets": [],
+      "buttons": [],
+      "content": "",
+      "embeds": [],
+      "name": "Shot Selects",
+      "panel_config": {
+        "exclusive": 0,
+        "max_roles": 3,
+        "require_confirmation": false
+      },
+      "select_menus": [
+        {
+          "max_values": 3,
+          "min_values": 1,
+          "options": [
+            {
+              "description": "  green  ",
+              "emoji": "",
+              "label": " Gamer ",
+              "value": "2002"
+            },
+            {
+              "label": "Member",
+              "value": "2001"
+            }
+          ],
+          "placeholder": "  Pick your roles  "
+        }
+      ]
+    },
+    "name": "shot selects",
+    "response": {
+      "success": true
+    },
+    "status": 200,
+    "stored": "{\"content\": \"\", \"embeds\": [], \"buttons\": [], \"select_menus\": [{\"max_values\": 3, \"min_values\": 1, \"options\": [{\"description\": \"  green  \", \"emoji\": \"\", \"label\": \" Gamer \", \"value\": \"2002\"}, {\"label\": \"Member\", \"value\": \"2001\"}], \"placeholder\": \"  Pick your roles  \"}], \"panel_config\": {\"exclusive\": 0, \"max_roles\": 3, \"require_confirmation\": false}}"
+  }
+}
