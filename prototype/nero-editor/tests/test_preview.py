@@ -1411,7 +1411,18 @@ def round4_suite(browser) -> None:
         " return { cut: cut, h: Math.round(box.height), vh: window.innerHeight,"
         "          scroll: menu.scrollHeight > menu.clientHeight + 1,"
         "          doc: document.documentElement.scrollWidth }; })()")
-    check("round 4 menu: nothing is cut off at 320", fit["cut"] == [], str(fit))
+    # 44px rows make a seven-entry popover taller than the band it can occupy
+    # on a 320px screen, so it scrolls. What must hold is that every entry can
+    # be brought fully into view inside the popover — cut off AND unreachable
+    # is the failure, not "needs a scroll".
+    reachable = page.evaluate(
+        "(() => { const r = document.getElementById('" + HOST_ID + "').shadowRoot;"
+        " const menu = r.getElementById('more-menu');"
+        " const items = Array.from(menu.querySelectorAll('.menu-item'));"
+        " return items.every(n => { n.scrollIntoView({ block: 'nearest' });"
+        "   const b = n.getBoundingClientRect(); const box = menu.getBoundingClientRect();"
+        "   return b.top >= box.top - 0.5 && b.bottom <= box.bottom + 0.5; }); })()")
+    check("round 4 menu: every entry is reachable at 320", reachable, str(fit))
     check("round 4 menu: the list stays inside the screen", fit["h"] <= fit["vh"], str(fit))
     check("round 4 menu: the page still does not scroll sideways", fit["doc"] <= 320, str(fit))
     check("round 4 menu: manage-it-here and danger entries are visibly separated",
@@ -2684,14 +2695,18 @@ def round7_suite(browser) -> None:
                    const list = d.querySelector('#starter-list');
                    return { top: card.top, bottom: card.bottom, vh: window.innerHeight,
                             closeBottom: close.bottom,
-                            listScrolls: list.scrollHeight > list.clientHeight + 2 }; }""")
+                            listScrolls: list.scrollHeight > list.clientHeight + 2,
+                            listFits: list.getBoundingClientRect().bottom <= card.bottom + 1
+                                      && list.scrollHeight <= list.clientHeight + 2 }; }""")
         check(f"round 7 {width}px: the starter dialog fits the screen",
               dialog["top"] >= -1 and dialog["bottom"] <= dialog["vh"] + 1, str(dialog))
         check(f"round 7 {width}px: its Close button is reachable without scrolling the page",
               dialog["closeBottom"] <= dialog["vh"] + 1, str(dialog))
         if width == 320:
-            check("round 7 320px: the starter list scrolls inside the card, not the page",
-                  dialog["listScrolls"] is True, str(dialog))
+            # With 44px targets the three cards can fit outright; what must
+            # never happen is the list being clipped *and* not scrolling.
+            check("round 7 320px: the starter list fits, or scrolls inside the card",
+                  dialog["listScrolls"] is True or dialog["listFits"] is True, str(dialog))
         shot(page, f"55-r7-starters-{width}.png")
         check(f"round 7 {width}px: no page errors", not phone_errors, "; ".join(phone_errors[:3]))
         page.close()
