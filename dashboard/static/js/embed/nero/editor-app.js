@@ -1377,7 +1377,7 @@
                 : (set ? 'This Action Set has no message yet.' : 'No Action Set is attached to this option yet.'),
             restriction: set
                 ? 'Action Set “' + (set.name || 'unnamed') + '”' + (action && action.public ? ' · posted publicly' : ' · posted privately') + '. Simulated only.'
-                : 'Nothing is sent from this page.',
+                : 'Previewing sends nothing; only the Send button does.',
             options: (block.options || []).map(next => ({
                 label: (next.emoji ? next.emoji + ' ' : '') + (next.label || 'Option'),
                 onClick: () => showOptionSimulation(block, next, isAction, item),
@@ -2280,6 +2280,7 @@
     function commit(options) {
         options = options || {};
         state.issues = D.validate(state.doc);
+        refreshSend();
         renderPreview();
         renderBudget();
         renderIssues();
@@ -4425,6 +4426,7 @@
         listen($('mode-v2'), 'click', () => switchFormat('v2'));
         listen($('target-select'), 'change', event => {
             state.doc.target.channelId = event.target.value;
+            refreshSend();
             commit();
         });
 
@@ -4499,6 +4501,7 @@
         listen($('payload-download'), 'click', () => downloadJson('payload.json', $('payload-json').textContent));
 
         // ── formatting / mentions / emoji ────────────────────────
+        if ($('send-btn')) listen($('send-btn'), 'click', sendMessage);
         listen($('format-bar'), 'click', event => {
             const button = event.target.closest('[data-format]');
             if (button) applyFormat(button.dataset.format);
@@ -4582,6 +4585,92 @@
     }
 
     // ── toast ────────────────────────────────────────────────────
+    // ── sending (Classic only): the same route and request shape as the old page ──
+    let pendingSend = null;
+    let sending = false;
+
+    function sendBlocker() {
+        if (!state.doc || state.doc.format !== 'classic') return 'Sending Components V2 is not built yet.';
+        if (!(state.doc.target && state.doc.target.channelId)) return 'Pick a channel first.';
+        const errors = D.validate(state.doc).filter(i => i.severity === 'error');
+        if (errors.length) return 'Fix the problems first: ' + errors[0].message;
+        const legacy = L.toLegacy(state.doc);
+        if ((legacy.buttons || []).some(b => !b.role_id)) {
+            return 'Only role buttons can be sent for now (no link or action buttons).';
+        }
+        if (!legacy.content && !(legacy.embeds || []).length && !sendFiles().length
+            && !(legacy.buttons || []).length && !(legacy.select_menus || []).length
+            && !(legacy.action_select_menus || []).length) return 'The message is empty.';
+        return '';
+    }
+
+    function sendFiles() {
+        const files = [];
+        (state.doc.blocks || []).forEach(block => {
+            if (block.type === 'attachments') files.push.apply(files, block.files || []);
+        });
+        return files;
+    }
+
+    function refreshSend() {
+        const button = $('send-btn');
+        if (!button || !state.doc) return;
+        const reason = sending ? 'Sending…' : sendBlocker();
+        // Stays clickable so a phone user can read why: a disabled button has no tooltip there.
+        button.disabled = sending;
+        button.setAttribute('aria-disabled', reason ? 'true' : 'false');
+        button.style.opacity = reason ? '0.5' : '';
+        button.title = reason || 'Send to the selected channel';
+    }
+
+    async function sendMessage() {
+        if (sending) return;
+        const reason = sendBlocker();
+        if (reason) { toast(reason); return; }
+        const channelId = state.doc.target.channelId;
+        const select = $('target-select');
+        const label = select && select.selectedOptions && select.selectedOptions[0]
+            ? select.selectedOptions[0].textContent.trim() : 'the selected channel';
+        const payload = L.toLegacy(state.doc);
+        const files = sendFiles();
+        const missing = files.filter(f => !state.assets.get(f.assetId));
+        if (missing.length) { toast('Attach "' + missing[0].name + '" again: its file is gone.'); return; }
+        if (!window.confirm('Send this message to ' + label + ' now? This cannot be undone.')) return;
+
+        // Same content retried after a failure keeps its nonce, so Discord can drop a duplicate.
+        const fingerprint = JSON.stringify([channelId, payload, files.map(f => [f.assetId, f.name, f.size])]);
+        if (!pendingSend || pendingSend.fingerprint !== fingerprint) {
+            pendingSend = { fingerprint: fingerprint,
+                nonce: 'n' + Date.now().toString(36) + Math.random().toString(36).substring(2, 8) };
+        }
+        const form = new FormData();
+        form.append('channel_id', channelId);
+        form.append('payload_json', JSON.stringify(Object.assign({}, payload, { nonce: pendingSend.nonce })));
+        files.forEach(f => form.append('files', state.assets.get(f.assetId), f.name));
+
+        sending = true;
+        refreshSend();
+        try {
+            if (navigator.onLine === false) throw new Error('You are offline.');
+            const response = await fetch('/api/embedbuilder/send', {
+                method: 'POST', credentials: 'same-origin',
+                headers: { 'X-CSRF-Token': window.__CSRF_TOKEN__ || '' }, body: form,
+            });
+            const data = await response.json().catch(() => null);
+            if (!data || !data.success) {
+                throw new Error((data && (data.error || data.message)) || ('HTTP ' + response.status));
+            }
+            pendingSend = null;
+            toast('Message sent to Discord.');
+        } catch (error) {
+            window.alert('Not sent, or not confirmed: ' + error.message
+                + '\n\nCheck the channel before sending again.');
+        } finally {
+            sending = false;
+            refreshSend();
+        }
+    }
+
     function toast(message) {
         const node = $('toast');
         if (!node) return;
