@@ -4598,9 +4598,10 @@
         if ((legacy.buttons || []).some(b => !b.role_id)) {
             return 'Only role buttons can be sent for now (no link or action buttons).';
         }
-        if (!legacy.content && !(legacy.embeds || []).length && !sendFiles().length
-            && !(legacy.buttons || []).length && !(legacy.select_menus || []).length
-            && !(legacy.action_select_menus || []).length) return 'The message is empty.';
+        // The send route requires these even when the message has buttons or menus.
+        if (!legacy.content && !(legacy.embeds || []).length && !sendFiles().length) {
+            return 'Add text, an embed or a file. Buttons and menus cannot be sent alone.';
+        }
         return '';
     }
 
