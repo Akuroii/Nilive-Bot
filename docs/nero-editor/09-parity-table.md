@@ -165,7 +165,7 @@ Summary: **70 of 103** old-page controls are proven here; **33** are missing. Of
 | Control | What the old page does | Where it is in the new editor | Proof |
 | --- | --- | --- | --- |
 | `eb-send-channel` | Pick the destination channel or thread | `#target-select` in the workspace bar | `round 4 bar: the channel picker offers real channels` |
-| `eb-send-btn` | Send the message to Discord | `#send-btn`: present, disabled, no route | `missing` |
+| `eb-send-btn` | Send the message to Discord | `#send-btn` (Classic only; confirm first) | `flat row is wrapped` |
 
 ### Shell
 

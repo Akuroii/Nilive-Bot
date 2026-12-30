@@ -4594,7 +4594,7 @@
         if (!(state.doc.target && state.doc.target.channelId)) return 'Pick a channel first.';
         const errors = D.validate(state.doc).filter(i => i.severity === 'error');
         if (errors.length) return 'Fix the problems first: ' + errors[0].message;
-        const legacy = L.toLegacy(state.doc);
+        const legacy = L.toSendPayload(state.doc);
         if ((legacy.buttons || []).some(b => !b.role_id)) {
             return 'Only role buttons can be sent for now (no link or action buttons).';
         }
@@ -4632,7 +4632,7 @@
         const select = $('target-select');
         const label = select && select.selectedOptions && select.selectedOptions[0]
             ? select.selectedOptions[0].textContent.trim() : 'the selected channel';
-        const payload = L.toLegacy(state.doc);
+        const payload = L.toSendPayload(state.doc);
         const files = sendFiles();
         const missing = files.filter(f => !state.assets.get(f.assetId));
         if (missing.length) { toast('Attach "' + missing[0].name + '" again: its file is gone.'); return; }

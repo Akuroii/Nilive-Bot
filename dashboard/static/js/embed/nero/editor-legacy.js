@@ -404,6 +404,32 @@
         return out;
     }
 
+    // What goes to Discord. toLegacy() keeps a stored row's own shape (bare
+    // embed, colour names, string footer) so a re-save changes nothing; the
+    // send route needs a wrapped message and Discord needs real objects.
+    function wireEmbed(embed) {
+        const out = Object.assign({}, embed);
+        if (typeof out.color === 'string') {
+            const name = out.color.trim().toLowerCase();
+            const hex = /^#?[0-9a-f]{6}$/.test(name) ? parseInt(name.replace('#', ''), 16) : null;
+            out.color = hex !== null ? hex : COLOR_HEX[name] !== undefined ? COLOR_HEX[name] : COLOR_HEX.blurple;
+        }
+        if (typeof out.footer === 'string') out.footer = { text: out.footer };
+        if (typeof out.author === 'string') out.author = { name: out.author };
+        ['image', 'thumbnail'].forEach(key => {
+            if (typeof out[key] === 'string') out[key] = { url: out[key] };
+        });
+        return out;
+    }
+
+    function toSendPayload(doc) {
+        let legacy = toLegacy(doc);
+        if (doc && doc.legacyShape === 'flat' && !Array.isArray(legacy.embeds)) {
+            legacy = { content: '', embeds: [legacy] };
+        }
+        return Object.assign({}, legacy, { embeds: (legacy.embeds || []).map(wireEmbed) });
+    }
+
     function toLegacy(doc) {
         const blocks = (doc && doc.blocks) || [];
         const canon = canonicalDocument(doc);
@@ -907,7 +933,7 @@
     root.NeroLegacy = {
         STYLE_TO_COLOR: STYLE_TO_COLOR,
         COLOR_TO_STYLE: COLOR_TO_STYLE,
-        toLegacy: toLegacy,
+        toLegacy: toLegacy, toSendPayload: toSendPayload,
         fromLegacy: fromLegacy,
         fromDiscord: fromDiscord,
         parse: parse,
