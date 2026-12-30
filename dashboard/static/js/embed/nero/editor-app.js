@@ -454,7 +454,7 @@
             placeholder: 'https://… (makes the title a link)',
         })));
         const colorRow = h('div', 'inline-row');
-        colorRow.appendChild(textInput(block, ['color'], { type: 'color' }));
+        colorRow.appendChild(textInput(block, ['color'], { type: 'color' })).setAttribute('aria-label', 'Colour picker');
         colorRow.appendChild(textInput(block, ['color'], { placeholder: '#7c5cbf' }));
         grid.appendChild(field('Colour', colorRow));
         grid.appendChild(field('Author', textInput(block, ['author'], { placeholder: 'Who wrote it' })));
@@ -495,6 +495,7 @@
         const wrap = h('div', 'stack');
         const input = document.createElement('input');
         input.type = 'file';
+        input.setAttribute('aria-label', 'Add attachment files');
         input.multiple = true;
         input.id = 'file-' + block.id;
         input.className = 'visually-hidden';
@@ -629,8 +630,8 @@
         const head = h('div', 'grid two');
         head.appendChild(field('Placeholder', textInput(block, ['placeholder'], { maxlength: 150 })));
         const range = h('div', 'inline-row');
-        range.appendChild(textInput(block, ['minValues'], { type: 'number', min: 0, max: 25 }));
-        range.appendChild(textInput(block, ['maxValues'], { type: 'number', min: 0, max: 25 }));
+        range.appendChild(textInput(block, ['minValues'], { type: 'number', min: 0, max: 25 })).setAttribute('aria-label', 'Minimum choices');
+        range.appendChild(textInput(block, ['maxValues'], { type: 'number', min: 0, max: 25 })).setAttribute('aria-label', 'Maximum choices');
         head.appendChild(field('Min / max choices', range));
         wrap.appendChild(head);
         const items = h('div', 'items');
@@ -663,8 +664,8 @@
         const head = h('div', 'grid two');
         head.appendChild(field('Placeholder', textInput(block, ['placeholder'], { maxlength: 150 })));
         const range = h('div', 'inline-row');
-        range.appendChild(textInput(block, ['minValues'], { type: 'number', min: 0, max: 25 }));
-        range.appendChild(textInput(block, ['maxValues'], { type: 'number', min: 0, max: 25 }));
+        range.appendChild(textInput(block, ['minValues'], { type: 'number', min: 0, max: 25 })).setAttribute('aria-label', 'Minimum choices');
+        range.appendChild(textInput(block, ['maxValues'], { type: 'number', min: 0, max: 25 })).setAttribute('aria-label', 'Maximum choices');
         head.appendChild(field('Min / max choices', range));
         wrap.appendChild(head);
 
@@ -760,7 +761,7 @@
         const wrap = h('div', 'stack');
         const row = h('div', 'grid two');
         const colorRow = h('div', 'inline-row');
-        colorRow.appendChild(textInput(block, ['accentColor'], { type: 'color' }));
+        colorRow.appendChild(textInput(block, ['accentColor'], { type: 'color' })).setAttribute('aria-label', 'Colour picker');
         colorRow.appendChild(textInput(block, ['accentColor'], { placeholder: '#5865F2' }));
         row.appendChild(field('Accent colour', colorRow));
         row.appendChild(field('Spoiler', checkInput(block, ['spoiler'], 'Hide until clicked')));

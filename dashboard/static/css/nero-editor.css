@@ -1732,3 +1732,22 @@ button.dc-select { font: inherit; text-align: left; color: #949ba4; }
         top: calc(var(--ne-sticky-top, 224px) + min(calc(var(--depth) * 20px), 40px));
     }
 }
+
+/* Phones and touch screens: 16px fields stop iOS zooming on focus; 44px targets. */
+@media (pointer: coarse), (max-width: 760px) {
+    .input, input, textarea, select { font-size: 16px !important; }
+    button, summary, select, input:not([type="checkbox"]):not([type="radio"]) { min-height: 44px !important; }
+    button { min-width: 44px !important; touch-action: manipulation; }
+}
+@media (pointer: coarse), (max-width: 760px) {
+    /* One scrolling row for formatting; narrower (still 44px tall) row buttons. */
+    .format-bar { flex-wrap: nowrap; overflow-x: auto; }
+    .format-bar button { flex: none; min-width: 40px !important; }
+    .block-actions button { min-width: 36px !important; width: 36px; }
+    /* The notice must not sit on the field being typed in. */
+    .toast { top: calc(64px + env(safe-area-inset-top, 0px)); bottom: auto; pointer-events: none; }
+}
+@media (max-width: 359px) {
+    .block-head { flex-wrap: wrap; }
+    .block-actions { margin-inline-start: auto; }
+}
