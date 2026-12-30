@@ -1104,7 +1104,8 @@ dialog.wide { width: min(760px, calc(100vw - 28px)); }
        inside the header must paint above the sticky Edit/Preview tabs.
        `top: 0` cancels the desktop sticky offset, which would otherwise
        push a relative header down by the topbar's height. */
-    .app-header { position: relative; top: 0; z-index: 25; padding: 8px 12px; }
+    /* 44px targets plus a thinner band: the header must not grow past 64px. */
+    .app-header { position: relative; top: 0; z-index: 25; padding: 5px 12px; }
     .brand-sub { display: none; }
     .bar { flex-wrap: nowrap; gap: 8px; }
     .bar-actions { gap: 6px; }
