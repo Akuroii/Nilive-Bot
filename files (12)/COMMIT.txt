@@ -1,0 +1,11 @@
+commit bf90c6801e492f624d242474111d82aebb7cce84
+ cogs/backup.py                       | 207 ++++++++++++-
+ dashboard/api/backups.py             |  14 +
+ docs/BACKUP_RESTORE.md               |  70 ++++-
+ requirements-dev.txt                 |   1 +
+ requirements.txt                     |   2 +
+ scripts/backup_bucket.py             | 186 ++++++++++++
+ scripts/test_backup_dashboard_api.py |  68 +++++
+ scripts/test_backup_remote.py        | 570 +++++++++++++++++++++++++++++++++++
+ utils/backup_remote.py               | 394 ++++++++++++++++++++++++
+ 9 files changed, 1507 insertions(+), 5 deletions(-)
