@@ -3039,7 +3039,7 @@
         try {
             const [rolesResponse, channelsResponse] = await Promise.all([
                 fetch('/api/guild/roles', { credentials: 'same-origin', headers: { Accept: 'application/json' } }),
-                fetch('/api/guild/channels', { credentials: 'same-origin', headers: { Accept: 'application/json' } }),
+                fetch('/api/guild/channels?threads=1', { credentials: 'same-origin', headers: { Accept: 'application/json' } }),
             ]);
             if (rolesResponse.ok) roles = (await rolesResponse.json()).results || [];
             if (channelsResponse.ok) channels = (await channelsResponse.json()).results || [];

@@ -241,6 +241,11 @@ window.__GUILD_ID__ = {{ (session.get('guild_id')|string if session.get('guild_i
         <span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><use href="#nero-i-box"></use></svg></span>
         <span class="nav-text">Embed Builder</span>
     </a>
+    <a href="/embed-builder/preview"
+       class="nav-link">
+        <span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><use href="#nero-i-box"></use></svg></span>
+        <span class="nav-text">Message Editor</span>
+    </a>
     <a href="/reaction-roles"
        hx-get="/reaction-roles"
        hx-target="#content-area"
