@@ -93,6 +93,14 @@ def _footer_errors(embeds, files_by_name) -> str | None:
     return None
 
 
+# The keys a template request uses for the message itself. Anything else in
+# the body belongs to a bare embed (when `flat` is set) or is a key this route
+# has no field for and must store back untouched.
+STRUCTURAL_KEYS = {
+    "name", "flat", "content", "embeds", "buttons", "select_menus",
+    "panel_config", "action_select_menus", "action_sets",
+}
+
 THREAD_CHANNEL_TYPES = (10, 11, 12)  # announcement / public / private threads
 
 
@@ -1145,23 +1153,54 @@ def api_embedbuilder_delete_action_set(set_id: str):
 
 
 # ── Templates (whole message: content + all embeds + buttons + selects + action menus) ──
+#
+# ONE route, TWO editors. The old page (`manage/embedbuilder.html`) and the new
+# block editor both post here, so the rule is:
+#
+#   * no marker  -> the old editor's contract, unchanged: the document is built
+#                   here from a fixed key list, action menus go through the
+#                   server's normalisation, and nothing the caller invents is
+#                   stored. This is byte-for-byte what `main` writes; a
+#                   differential test pins it (tests/test_embedbuilder_old_editor_diff.py).
+#   * `X-Nero-Editor: 1` -> the new editor's contract: same normalisation, plus
+#                   keys preserved from the row this save REPLACES. Preserved
+#                   keys never come from the request: a caller cannot inject a
+#                   field the row did not already have, and `guild_id` is never
+#                   accepted from either side.
+#
+# See docs/nero-editor/08-template-save-contract.md for the two contracts side
+# by side and why the marker exists.
+NERO_EDITOR_MARKER_HEADER = "X-Nero-Editor"
 
-@api_bp.route("/embedbuilder/template/save", methods=["POST"])
-@require_api_permission(LEVEL_OWNER)
-def api_embedbuilder_save_template():
-    guild_id = get_session_guild_id()
-    data = request.json or {}
-    name = (data.get("name") or "").strip().lower()
-    if not name:
-        return jsonify({"success": False, "error": "Template name required"})
+# Keys the route builds itself. A stored row can never add them back, because
+# the builder already decided what they are.
+_TEMPLATE_OWNED_KEYS = {
+    "name", "flat", "content", "embeds", "buttons", "select_menus",
+    "panel_config", "action_select_menus", "action_sets",
+}
+# Never preserved from anywhere: a template is stored per guild and must not
+# carry one.
+_TEMPLATE_NEVER_PRESERVED = {"guild_id"}
 
+
+def _is_new_editor_request() -> bool:
+    """Whether this request comes from the new block editor, explicitly."""
+    return (request.headers.get(NERO_EDITOR_MARKER_HEADER) or "").strip() == "1"
+
+
+def _template_doc_from_request(guild_id: str, data: dict):
+    """Build the stored document exactly as `main` does.
+
+    Returns ``(doc, error_response)``; ``error_response`` is not None when the
+    request must be refused, and is returned to the caller untouched.
+    """
     embeds = data.get("embeds") or []
     ok, err = _validate_embeds(embeds)
     if not ok:
-        return jsonify({"success": False, "error": err})
+        return None, jsonify({"success": False, "error": err})
     err = _footer_errors(embeds, None)
     if err:
-        return jsonify({"success": False, "error": err}), 400
+        return None, (jsonify({"success": False, "error": err}), 400)
 
     buttons = data.get("buttons") or []
     select_menus = data.get("select_menus") or []
@@ -1169,14 +1208,14 @@ def api_embedbuilder_save_template():
     raw_inline_sets = data.get("action_sets")
 
     if not isinstance(buttons, list) or not isinstance(select_menus, list) or not isinstance(action_select_menus, list):
-        return jsonify({"success": False, "error": "Component fields must be lists"}), 400
+        return None, (jsonify({"success": False, "error": "Component fields must be lists"}), 400)
 
     clean_action_menus = []
     snapshot_action_sets = []
     if action_select_menus:
         inline_sets_map, inline_err = sanitize_template_action_sets(raw_inline_sets)
         if inline_err or inline_sets_map is None:
-            return jsonify({"success": False, "error": inline_err or "Invalid action_sets in template"}), 400
+            return None, (jsonify({"success": False, "error": inline_err or "Invalid action_sets in template"}), 400)
 
         guild_sets_list = run_async(list_action_sets(guild_id))
         guild_sets_map = {
@@ -1194,7 +1233,7 @@ def api_embedbuilder_save_template():
             inline_action_sets=inline_sets_map,
         )
         if menu_err or norm_menus is None:
-            return jsonify({"success": False, "error": menu_err or "Invalid Action Select Menus"}), 400
+            return None, (jsonify({"success": False, "error": menu_err or "Invalid Action Select Menus"}), 400)
 
         clean_action_menus = strip_internal_menu_fields(norm_menus)
         # Snapshot ONLY the Action Sets referenced by this template (guild-owned preferred, no guild_id embedded)
@@ -1226,6 +1265,156 @@ def api_embedbuilder_save_template():
         doc["action_select_menus"] = clean_action_menus
         doc["action_sets"] = snapshot_action_sets
 
+    return doc, None
+
+
+def _stored_template_doc(guild_id: str, name: str) -> dict:
+    """The row this save replaces, as stored; ``{}`` when there is none."""
+    async def read():
+        async with aiosqlite.connect(DB_PATH) as db:
+            async with db.execute(
+                "SELECT data FROM embed_templates WHERE guild_id = ? AND name = ?",
+                (guild_id, name),
+            ) as cursor:
+                row = await cursor.fetchone()
+        return row[0] if row else None
+
+    raw = run_async(read())
+    if not raw:
+        return {}
+    try:
+        stored = json.loads(raw)
+    except Exception:
+        return {}
+    return stored if isinstance(stored, dict) else {}
+
+
+def _merge_preserved_keys(doc: dict, stored: dict) -> dict:
+    """Add back what the stored row had and this save does not produce.
+
+    The builder's values always win: only keys the row had and the document
+    does not are copied over, so a preserved key can never overwrite a
+    normalised one (ids, row indices, limits, trimmed strings).
+    """
+    if not isinstance(stored, dict):
+        return doc
+
+    flat_stored = "embeds" not in stored and "content" not in stored
+    if flat_stored:
+        # A bare-embed row keeps its extras inside the bare embed.
+        if isinstance(doc.get("embeds"), list) and len(doc["embeds"]) == 1 \
+                and isinstance(doc["embeds"][0], dict):
+            embed = doc["embeds"][0]
+            for key, value in stored.items():
+                if key in _TEMPLATE_OWNED_KEYS or key in _TEMPLATE_NEVER_PRESERVED:
+                    continue
+                if key.startswith("_") or key in embed:
+                    continue
+                embed[key] = value
+        return doc
+
+    for key, value in stored.items():
+        if key in _TEMPLATE_OWNED_KEYS or key in _TEMPLATE_NEVER_PRESERVED:
+            continue
+        if key.startswith("_") or key in doc:
+            continue
+        doc[key] = value
+
+    if isinstance(doc.get("action_select_menus"), list):
+        doc["action_select_menus"] = _merge_preserved_menus(
+            doc["action_select_menus"], stored.get("action_select_menus"))
+        if isinstance(doc.get("action_sets"), list):
+            doc["action_sets"] = _merge_preserved_action_sets(
+                doc["action_sets"], stored.get("action_sets"))
+    return doc
+
+
+def _merge_preserved_menus(menus: list, stored_menus) -> list:
+    stored_list = stored_menus if isinstance(stored_menus, list) else []
+    by_id = {}
+    for entry in stored_list:
+        if isinstance(entry, dict) and entry.get("id"):
+            by_id[str(entry["id"])] = entry
+
+    merged = []
+    for index, menu in enumerate(menus):
+        if not isinstance(menu, dict):
+            merged.append(menu)
+            continue
+        previous = by_id.get(str(menu.get("id")))
+        if previous is None and index < len(stored_list) and isinstance(stored_list[index], dict):
+            previous = stored_list[index]
+        item = dict(menu)
+        if previous:
+            for key, value in previous.items():
+                if key == "options" or key.startswith("_") or key in item:
+                    continue
+                item[key] = value
+            previous_opts = previous.get("options")
+            if isinstance(previous_opts, list) and isinstance(item.get("options"), list):
+                by_value = {}
+                for opt in previous_opts:
+                    if isinstance(opt, dict) and "value" in opt:
+                        by_value[str(opt["value"])] = opt
+                options = []
+                for opt_index, opt in enumerate(item["options"]):
+                    if not isinstance(opt, dict):
+                        options.append(opt)
+                        continue
+                    old_opt = by_value.get(str(opt.get("value")))
+                    if old_opt is None and opt_index < len(previous_opts) \
+                            and isinstance(previous_opts[opt_index], dict):
+                        old_opt = previous_opts[opt_index]
+                    option = dict(opt)
+                    if old_opt:
+                        for key, value in old_opt.items():
+                            if key.startswith("_") or key in option:
+                                continue
+                            option[key] = value
+                    options.append(option)
+                item["options"] = options
+        merged.append(item)
+    return merged
+
+
+def _merge_preserved_action_sets(sets: list, stored_sets) -> list:
+    stored_list = stored_sets if isinstance(stored_sets, list) else []
+    by_id = {}
+    for entry in stored_list:
+        if isinstance(entry, dict) and entry.get("id"):
+            by_id[str(entry["id"])] = entry
+
+    merged = []
+    for entry in sets:
+        if not isinstance(entry, dict):
+            merged.append(entry)
+            continue
+        previous = by_id.get(str(entry.get("id")))
+        item = {key: value for key, value in entry.items()}
+        item.pop("guild_id", None)
+        if previous:
+            previous_actions = previous.get("actions")
+            actions = item.get("actions")
+            if isinstance(previous_actions, list) and isinstance(actions, list):
+                patched = []
+                for index, action in enumerate(actions):
+                    if not isinstance(action, dict):
+                        patched.append(action)
+                        continue
+                    old_action = previous_actions[index] \
+                        if index < len(previous_actions) and isinstance(previous_actions[index], dict) else {}
+                    action_out = dict(action)
+                    for key, value in old_action.items():
+                        if key.startswith("_") or key in action_out:
+                            continue
+                        action_out[key] = value
+                    patched.append(action_out)
+                item["actions"] = patched
+        merged.append(item)
+    return merged
+
+
+def _write_template_row(guild_id: str, name: str, doc: dict) -> None:
     async def save():
         async with aiosqlite.connect(DB_PATH) as db:
             await db.execute("""
@@ -1235,6 +1424,59 @@ def api_embedbuilder_save_template():
             await db.commit()
 
     run_async(save())
+
+
+@api_bp.route("/embedbuilder/template/save", methods=["POST"])
+@require_api_permission(LEVEL_OWNER)
+def api_embedbuilder_save_template():
+    guild_id = get_session_guild_id()
+    data = request.json or {}
+    name = (data.get("name") or "").strip().lower()
+    if not name:
+        return jsonify({"success": False, "error": "Template name required"})
+
+    if _is_new_editor_request():
+        return _save_template_for_new_editor(guild_id, name, data)
+
+    doc, error = _template_doc_from_request(guild_id, data)
+    if error is not None:
+        return error
+
+    _write_template_row(guild_id, name, doc)
+    log_action(guild_id, f"Saved embed builder template '{name}'", "embedbuilder")
+    return jsonify({"success": True})
+
+
+def _save_template_for_new_editor(guild_id: str, name: str, data: dict):
+    """The new editor's save: the same document, plus what the row already had.
+
+    `flat` keeps a bare-embed row bare (very old /embed_create rows) instead of
+    turning it into a document on the first save.
+    """
+    flat_in = bool(data.get("flat"))
+    request_body = data
+    if flat_in and not isinstance(data.get("embeds"), list):
+        # A bare embed arrives as top-level keys, the shape old rows are in.
+        bare = {key: value for key, value in data.items()
+                if key not in STRUCTURAL_KEYS and key not in _TEMPLATE_NEVER_PRESERVED
+                and not str(key).startswith("_")}
+        request_body = dict(data)
+        request_body["embeds"] = [bare]
+
+    doc, error = _template_doc_from_request(guild_id, request_body)
+    if error is not None:
+        return error
+
+    stored = _stored_template_doc(guild_id, name)
+    doc = _merge_preserved_keys(doc, stored)
+    doc.pop("guild_id", None)
+
+    if flat_in and isinstance(doc.get("embeds"), list) and len(doc["embeds"]) == 1 \
+            and not doc["content"] and not doc["buttons"] and not doc["select_menus"] \
+            and not doc.get("action_select_menus") and not doc.get("action_sets"):
+        doc = doc["embeds"][0]
+
+    _write_template_row(guild_id, name, doc)
     log_action(guild_id, f"Saved embed builder template '{name}'", "embedbuilder")
     return jsonify({"success": True})
 
@@ -1277,8 +1519,15 @@ def api_embedbuilder_get_template(name: str):
         return jsonify({"template": None})
 
     # Legacy rows: data was a single embed dict, no "embeds"/"content" keys.
-    if "embeds" not in doc and "content" not in doc:
+    # `legacy_shape` and `raw` travel with the document so the editor knows
+    # exactly which JSON to write back (and can compare before overwriting).
+    # `raw` is the row exactly as stored, so it needs its own copy: the
+    # sanitising below mutates the view in place.
+    stored = json.loads(raw)
+    shape = "wrapped"
+    if isinstance(doc, dict) and "embeds" not in doc and "content" not in doc:
         doc = {"content": "", "embeds": [doc]}
+        shape = "flat"
 
     # Sanitize any embedded action_sets to guarantee no foreign guild_id leaks
     if isinstance(doc, dict) and "action_sets" in doc:
@@ -1288,7 +1537,7 @@ def api_embedbuilder_get_template(name: str):
         else:
             doc["action_sets"] = []
 
-    return jsonify({"template": doc})
+    return jsonify({"template": doc, "legacy_shape": shape, "raw": stored})
 
 
 @api_bp.route("/embedbuilder/template/<name>", methods=["DELETE"])

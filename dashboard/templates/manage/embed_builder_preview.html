@@ -1,0 +1,473 @@
+{% extends "base.html" %}
+
+{# ═══════════════════════════════════════════════════════════════════════════
+   Message editor — the new editor, at /embed-builder/preview (page shell only).
+
+   The block-list editor, rendered inside the real dashboard shell. It sits
+   behind the same permission as /embed-builder, which stays the default until
+   the owner accepts this one. It sends nothing and writes no database row of
+   its own: drafts live in the browser's IndexedDB, per (guild, format), and
+   templates go through the existing /api/embedbuilder/template routes.
+
+   What lives here and nowhere else:
+     * the mount point + the page-module declaration
+       (data-page-module + data-page-script) that nav-lifecycle.js uses to
+       load the editor's files IN ORDER and call init(root, ctx);
+     * the editor markup, kept inside <template id="nero-editor-shell">.
+       editor-app.js clones it into a shadow root, together with
+       css/nero-editor.css, so the editor's own tokens and element rules
+       (`*`, `h1`, `.btn`, `.field`) cannot restyle the dashboard around it.
+       A preview must not change the shell it is previewed in.
+     * the guild the draft namespace is keyed by, server-rendered: the real
+       session guild when signed in (the same value the two existing builder
+       routes use), otherwise a fixed preview guild, so nothing real is read.
+
+   Access: PUBLIC ON PURPOSE, and this is the only page in the app that is.
+   The route exists so the editor can be opened by URL and reviewed without a
+   Discord OAuth round-trip; it reads no database row without a session, sends
+   nothing and stores nothing. When the editor replaces /embed-builder, the
+   route must be moved behind require_page("embedbuilder") again — see the
+   route comment in dashboard/app.py and docs/nero-editor/README.md.
+   ═══════════════════════════════════════════════════════════════════════ #}
+
+{% block title %}Embed Builder{% endblock %}
+
+{% block extra_head %}
+<meta name="robots" content="noindex">
+{% endblock %}
+
+{% block content %}
+<style>
+    /* The editor owns the whole content area, edge to edge: its sticky header
+       sits directly under the dashboard topbar instead of a page padding
+       below it. Kept inside the content block (not extra_head) so it also
+       arrives with an htmx swap, and scoped with :has() so it stops applying
+       on the next navigation without touching another page's layout. */
+    #content-area:has(> #nero-editor) { padding: 0; }
+</style>
+<div id="nero-editor"
+     class="ne-embed"
+     data-page-module="nero-editor-preview"
+     data-guild-id="{{ guild_id or '' }}"
+     data-guild-name="{{ guild_name or '' }}"
+     data-page-script="{{ url_for('static', filename='js/embed/discord-markdown.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-doc.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-legacy.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-starters.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-preview.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-panel.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-draft.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-app.js', v='20261228') }}">
+    <template id="nero-editor-shell">
+        <link rel="stylesheet" href="{{ url_for('static', filename='css/nero-editor.css', v='20261228') }}">
+
+        <a class="skip-link" href="#blocks">Skip to blocks</a>
+
+        {# One compact bar: identity, format, the single + Add menu and one
+           overflow menu. Everything that used to clutter the header is a
+           menu item now, and nothing was removed. #}
+        <header class="app-header">
+            <div class="bar">
+                <div class="brand">
+                    <span class="brand-mark" aria-hidden="true">N</span>
+                    <h1>Message editor</h1>
+                </div>
+
+                <div class="bar-actions">
+                    <div class="mode-switch" role="tablist" aria-label="Message format">
+                        <button type="button" role="tab" id="mode-classic" data-mode="classic" aria-selected="true">Classic</button>
+                        <button type="button" role="tab" id="mode-v2" data-mode="v2" aria-selected="false">V2</button>
+                    </div>
+
+                    <div class="menu-wrap">
+                        <button type="button" id="add-btn" class="btn primary add-trigger"
+                                aria-haspopup="true" aria-expanded="false" aria-controls="add-menu">
+                            <span aria-hidden="true">+</span> Add
+                        </button>
+                        <div id="add-menu" class="menu add-menu ne-panel" role="menu"
+                             aria-labelledby="add-btn" data-panel="add" data-anchor="add-btn" hidden></div>
+                    </div>
+
+                        <div class="menu-wrap">
+                        {# The payload inspector: what would be sent, and the limits. #}
+                        <button type="button" id="dev-btn" class="btn ghost dev-trigger"
+                                aria-haspopup="true" aria-expanded="false" aria-controls="developer-panel"
+                                title="Payload and limits">Dev</button>
+                        <div id="developer-panel" class="menu ne-panel dev-menu" role="menu"
+                             aria-label="Developer tools" data-panel="developer" data-anchor="dev-btn" hidden>
+                            <p class="menu-title">Inspect</p>
+                            <button type="button" class="menu-item" id="payload-btn">Serialized payload…</button>
+                            <button type="button" class="menu-item" id="copy-payload">Copy payload JSON</button>
+                        </div>
+                    </div>
+
+                    <div class="menu-wrap">
+                        <button type="button" id="more-btn" class="btn ghost menu-dots"
+                                aria-haspopup="true" aria-expanded="false" aria-controls="more-menu"
+                                aria-label="More actions" title="More actions">⋯</button>
+                        <div id="more-menu" class="menu ne-panel" role="menu" aria-label="More actions"
+                             data-panel="more" data-anchor="more-btn" hidden>
+                            <div class="menu-group">
+                                <button type="button" class="menu-item" id="templates-btn">Templates…</button>
+                                <button type="button" class="menu-item" id="drafts-btn">Drafts… <span class="menu-note" id="draft-note">1</span></button>
+                                <button type="button" class="menu-item" id="starters-btn">New from starter…</button>
+                                <button type="button" class="menu-item" id="json-btn">Import / Export…</button>
+                                <button type="button" class="menu-item" id="actionsets-btn">
+                                    Action Sets… <span class="menu-note">server-wide</span>
+                                </button>
+                            </div>
+                            <div class="menu-group" id="copy-v2-group">
+                                <button type="button" class="menu-item" id="copy-v2">Copy Classic to V2</button>
+                            </div>
+                            <div class="menu-group menu-group-end">
+                                <button type="button" class="menu-item danger" id="reset-draft">Reset this draft</button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+            </div>
+        </header>
+
+        <div class="mobile-tabs" role="tablist" aria-label="Editor panes">
+            <button type="button" role="tab" id="tab-edit" data-pane="edit" aria-selected="true" aria-controls="pane-edit">Edit</button>
+            <button type="button" role="tab" id="tab-preview" data-pane="preview" aria-selected="false" aria-controls="pane-preview">Preview</button>
+        </div>
+
+        {# One compact line, not a box: the same problems the preview used to
+           list in a permanent panel. Tapping it opens the list; tapping a
+           line there jumps to the block that owns it. #}
+        <div class="problems-strip">
+            <button type="button" class="problems-btn is-ok" id="problems-btn" data-action="problems"
+                    aria-expanded="false" aria-controls="problems"
+                    title="Everything the send stage checks">No problems</button>
+        </div>
+
+        <main class="layout">
+            <section class="pane pane-edit is-active" id="pane-edit" role="tabpanel" aria-labelledby="tab-edit">
+                {# Where this message would go. It left the overflow menu: the
+                   server must always be visible, and the channel sits beside
+                   the Send button that arrives with the send stage. #}
+                <div class="workspace-bar" id="workspace-bar">
+                    <label class="ws-field">
+                        <span class="ws-label">Server</span>
+                        <select id="guild-select" class="input ws-input" aria-label="Draft server"></select>
+                    </label>
+                    <label class="ws-field">
+                        <span class="ws-label">Send to</span>
+                        <select id="target-select" class="input ws-input" aria-label="Target channel"></select>
+                    </label>
+                    <span class="ws-actions">
+                        <button type="button" class="btn ghost small" id="undo-btn" data-action="undo"
+                                disabled title="Undo (Ctrl Z)">Undo</button>
+                        <button type="button" class="btn ghost small" id="redo-btn" data-action="redo"
+                                disabled title="Redo (Ctrl Shift Z)">Redo</button>
+                        <button type="button" class="btn secondary small" id="save-btn" data-action="save-template"
+                                title="Save this message as a named template (Ctrl S)">Save</button>
+                        <button type="button" class="btn primary small" id="send-btn" title="Send to the selected channel">Send</button>
+                    </span>
+                </div>
+
+                <div class="pane-head">
+                    <h2>Blocks</h2>
+                    <p class="budget" id="budget"></p>
+                </div>
+
+                <div class="format-bar" id="format-bar" role="toolbar" aria-label="Formatting">
+                    <button type="button" data-format="bold" aria-label="Bold" title="Bold"><b>B</b></button>
+                    <button type="button" data-format="italic" aria-label="Italic" title="Italic"><i>I</i></button>
+                    <button type="button" data-format="underline" aria-label="Underline" title="Underline"><u>U</u></button>
+                    <button type="button" data-format="strike" aria-label="Strikethrough" title="Strikethrough"><s>S</s></button>
+                    <button type="button" data-format="code" aria-label="Inline code" title="Inline code"><code>&lt;/&gt;</code></button>
+                    <button type="button" data-format="spoiler" aria-label="Spoiler" title="Spoiler">▮</button>
+                    <button type="button" data-format="quote" aria-label="Quote" title="Quote">❝</button>
+                    <span class="format-sep" aria-hidden="true"></span>
+                    <button type="button" id="insert-mention" aria-label="Insert a mention" title="Mention">@</button>
+                    <button type="button" id="insert-emoji" aria-label="Insert an emoji" title="Emoji">😊</button>
+                </div>
+
+                <div id="blocks" class="blocks" aria-live="off"></div>
+            </section>
+
+            <aside class="pane pane-preview" id="pane-preview" role="tabpanel" aria-labelledby="tab-preview">
+                <div class="preview-head">
+                    <div class="preview-title">
+                        <h2>Preview</h2>
+                        <span class="badge">Approximate</span>
+                    </div>
+                </div>
+
+                <div class="preview-mount" id="preview"></div>
+                <div class="preview-sim" id="preview-sim" hidden aria-live="polite"></div>
+            </aside>
+        </main>
+
+        <footer class="statusbar">
+            <span class="dot" id="save-dot" aria-hidden="true"></span>
+            <span id="save-status" role="status" aria-live="polite">Loading draft…</span>
+            <button type="button" class="btn small secondary" id="retry-save" hidden>Retry save</button>
+            <button type="button" class="btn small secondary" id="conflict-btn" hidden>Review</button>
+            <button type="button" class="btn small ghost" id="restore-btn" hidden>Restore previous draft</button>
+            <span class="template-state" id="template-state" role="status" aria-live="polite" hidden></span>
+            <span class="statusbar-right" id="draft-meta"></span>
+        </footer>
+
+        {# ── Templates: the old page's saved templates, same rows ────────── #}
+        <dialog id="templates-dialog" aria-labelledby="templates-title">
+            <form method="dialog" class="dialog-card">
+                <h2 id="templates-title">Templates</h2>
+                <p class="hint" id="templates-note"></p>
+                <label class="field">
+                    <span class="field-label">Saved templates</span>
+                    <select id="template-select" class="input"></select>
+                </label>
+                <label class="field">
+                    <span class="field-label">Name</span>
+                    <input id="template-name" class="input" maxlength="64" placeholder="roles-panel" autocomplete="off">
+                </label>
+                <p class="dialog-status" id="template-status" role="status" aria-live="polite"></p>
+                <p class="hint" id="templates-backup-note" hidden></p>
+                <div class="dialog-actions">
+                    <button type="button" class="btn ghost" id="template-restore" disabled>Restore previous</button>
+                    <button type="button" class="btn ghost" id="template-delete">Delete</button>
+                    <button type="button" class="btn secondary" id="template-load">Load</button>
+                    <button type="button" class="btn primary" id="template-save">Save</button>
+                    <button class="btn ghost" value="close">Close</button>
+                </div>
+            </form>
+        </dialog>
+
+        {# ── JSON bridge: the old page's import / export, plus file I/O ──── #}
+        <dialog id="json-dialog" class="wide" aria-labelledby="json-title">
+            <form method="dialog" class="dialog-card wide">
+                <h2 id="json-title">JSON</h2>
+                <div class="tabs" role="tablist" aria-label="JSON mode">
+                    <button type="button" role="tab" id="json-tab-import" data-json-tab="import" aria-selected="true" aria-controls="json-pane-import">Import</button>
+                    <button type="button" role="tab" id="json-tab-studio" data-json-tab="studio" aria-selected="false" aria-controls="json-pane-studio">Studio JSON</button>
+                    <button type="button" role="tab" id="json-tab-discord" data-json-tab="discord" aria-selected="false" aria-controls="json-pane-discord">Discord payload</button>
+                </div>
+
+                <div class="json-pane" id="json-pane-import" data-pane="import" role="tabpanel" aria-labelledby="json-tab-import">
+                    <label class="field">
+                        <span class="field-label">Paste a template, studio JSON or Discord message JSON</span>
+                        <textarea id="json-input" class="input code" rows="8" spellcheck="false"
+                                  placeholder='{"content": "…", "embeds": []}'></textarea>
+                    </label>
+                    <input type="file" id="json-file" accept=".json,application/json" class="visually-hidden">
+                    <div class="json-actions">
+                        <button type="button" class="btn ghost small" id="json-upload">Upload file…</button>
+                        <button type="button" class="btn ghost small" id="json-format-btn">Format</button>
+                        <button type="button" class="btn primary small" id="json-import-btn">Import</button>
+                    </div>
+                    <div id="json-report" class="json-report" aria-live="polite"></div>
+                </div>
+
+                <div class="json-pane" id="json-pane-studio" data-pane="studio" role="tabpanel" aria-labelledby="json-tab-studio" hidden>
+                    <textarea id="json-studio-box" class="input code" rows="12" readonly></textarea>
+                    <div class="json-actions">
+                        <button type="button" class="btn ghost small" id="json-studio-copy">Copy</button>
+                        <button type="button" class="btn ghost small" id="json-studio-download">Download .json</button>
+                    </div>
+                </div>
+
+                <div class="json-pane" id="json-pane-discord" data-pane="discord" role="tabpanel" aria-labelledby="json-tab-discord" hidden>
+                    <textarea id="json-discord-box" class="input code" rows="12" readonly></textarea>
+                    <div class="json-actions">
+                        <button type="button" class="btn ghost small" id="json-discord-copy">Copy</button>
+                        <button type="button" class="btn ghost small" id="json-discord-download">Download .json</button>
+                    </div>
+                </div>
+
+                <div class="dialog-actions">
+                    <button class="btn ghost" value="close">Close</button>
+                </div>
+            </form>
+        </dialog>
+
+        {# ── Developer: the serialized payload, on demand ────────────────── #}
+        <dialog id="developer-dialog" class="wide" aria-labelledby="developer-title">
+            <form method="dialog" class="dialog-card wide">
+                <h2 id="developer-title">Serialized payload</h2>
+                <p class="hint" id="payload-meta"></p>
+                <div class="json-actions">
+                    <button type="button" class="btn ghost small" id="payload-copy">Copy JSON</button>
+                    <button type="button" class="btn ghost small" id="payload-download">Download .json</button>
+                </div>
+                <pre id="payload-json" class="payload-json"></pre>
+                <div class="dialog-actions">
+                    <button class="btn ghost" value="close">Close</button>
+                </div>
+            </form>
+        </dialog>
+
+        {# ── Mention picker: a popover on desktop, a sheet on a phone ────── #}
+        <section id="mention-panel" class="ne-panel picker-panel" data-panel="mention"
+                 data-anchor="insert-mention" role="dialog" aria-label="Insert a mention" hidden>
+            <div class="panel-head">
+                <strong>Mention</strong>
+                <button type="button" class="panel-close" id="mention-close" aria-label="Close">✕</button>
+            </div>
+            <div class="panel-scroll">
+                <div class="panel-grid">
+                    <label class="field">
+                        <span class="field-label">Channel</span>
+                        <select id="mention-channel" class="input"></select>
+                    </label>
+                    <button type="button" class="btn secondary small" id="mention-channel-insert">Insert</button>
+                </div>
+                <div class="panel-grid">
+                    <label class="field">
+                        <span class="field-label">Role</span>
+                        <select id="mention-role" class="input"></select>
+                    </label>
+                    <button type="button" class="btn secondary small" id="mention-role-insert">Insert</button>
+                </div>
+                <div class="panel-grid">
+                    <label class="field">
+                        <span class="field-label">User ID</span>
+                        <input id="mention-user" class="input" placeholder="17–20 digits" inputmode="numeric">
+                    </label>
+                    <button type="button" class="btn secondary small" id="mention-user-insert">Insert</button>
+                </div>
+                <div class="panel-row">
+                    <button type="button" class="btn ghost small" id="mention-everyone">@everyone</button>
+                    <button type="button" class="btn ghost small" id="mention-here">@here</button>
+                </div>
+                <p class="dialog-status" id="mention-status" role="status" aria-live="polite"></p>
+            </div>
+        </section>
+
+        {# ── Emoji picker: same panel, stays open for several picks ───────── #}
+        <section id="emoji-panel" class="ne-panel picker-panel" data-panel="emoji"
+                 data-anchor="insert-emoji" role="dialog" aria-label="Insert an emoji" hidden>
+            <div class="panel-head">
+                <input id="emoji-search" class="input" placeholder="Search emoji" autocomplete="off"
+                       aria-label="Search emoji">
+                <button type="button" class="panel-close" id="emoji-close" aria-label="Close">✕</button>
+            </div>
+            <div class="panel-scroll">
+                <div class="emoji-grid" id="emoji-grid" role="listbox" aria-label="Emoji"></div>
+                <p class="dialog-status" id="emoji-status" role="status" aria-live="polite"></p>
+                <div class="panel-row">
+                    <input id="emoji-raw" class="input" placeholder="<:name:123456789012345678>"
+                           aria-label="Emoji ID or markdown">
+                    <button type="button" class="btn secondary small" id="emoji-raw-insert">Insert</button>
+                </div>
+            </div>
+        </section>
+
+        <section id="problems" class="ne-panel problems-panel" data-panel="problems"
+                 data-anchor="problems-btn" hidden aria-labelledby="problems-title">
+            <div class="panel-head">
+                <h3 id="problems-title">Problems</h3>
+                <button type="button" class="panel-close" id="problems-close" aria-label="Close">✕</button>
+            </div>
+            <div class="panel-scroll">
+                <div class="issues" id="issues" aria-live="polite"></div>
+            </div>
+        </section>
+
+        <div id="writing-count" class="writing-count" aria-live="polite" hidden></div>
+
+        {# ── Save as a template: the name is asked once, never a standing field ── #}
+        <dialog id="save-name-dialog" aria-labelledby="save-name-title">
+            <form method="dialog" class="dialog-card" id="save-name-form">
+                <h2 id="save-name-title">Save as a template</h2>
+                <p class="hint" id="save-name-note"></p>
+                <label class="field">
+                    <span class="field-label">Template name</span>
+                    <input id="save-template-name" class="input" maxlength="64" placeholder="roles-panel" autocomplete="off">
+                </label>
+                <p class="dialog-status" id="save-name-status" role="status" aria-live="polite"></p>
+                <div class="dialog-actions">
+                    <button value="cancel" class="btn ghost">Cancel</button>
+                    <button type="button" class="btn primary" id="save-name-confirm">Save template</button>
+                </div>
+            </form>
+        </dialog>
+
+        {# ── Drafts: several per server and format, all on this device ───── #}
+        <dialog id="drafts-dialog" aria-labelledby="drafts-title">
+            <form method="dialog" class="dialog-card">
+                <h2 id="drafts-title">Drafts on this device</h2>
+                <p class="hint">Each server and format keeps its own drafts. They live in this browser only.</p>
+                <div class="draft-list" id="draft-list"></div>
+                <label class="field">
+                    <span class="field-label">New draft name</span>
+                    <input id="new-draft-name" class="input" maxlength="60" placeholder="Members panel draft" autocomplete="off">
+                </label>
+                <p class="dialog-status" id="draft-status" role="status" aria-live="polite"></p>
+                <div class="dialog-actions">
+                    <button type="button" class="btn secondary" id="new-draft-btn">New draft</button>
+                    <button class="btn ghost" value="close">Close</button>
+                </div>
+            </form>
+        </dialog>
+
+        {# ── Starters: ready examples, each opened as a draft of its own ──── #}
+        <dialog id="starters-dialog" aria-labelledby="starters-title">
+            <form method="dialog" class="dialog-card wide">
+                <h2 id="starters-title">New from starter</h2>
+                <p class="hint">
+                    A starter opens as a new draft of its own. Nothing already saved on this
+                    server, and no other draft on this device, is replaced.
+                </p>
+                <div class="starter-list" id="starter-list"></div>
+                <p class="dialog-status" id="starter-status" role="status" aria-live="polite"></p>
+                <div class="dialog-actions">
+                    <button class="btn ghost" value="close">Close</button>
+                </div>
+            </form>
+        </dialog>
+
+        {# ── Action Sets: the server-side manager the old page has ────────── #}
+        <dialog id="actionsets-dialog" class="wide" aria-labelledby="as-title">
+            <form method="dialog" class="dialog-card wide">
+                <h2 id="as-title">Action Sets</h2>
+                <p class="hint" id="as-note"></p>
+                <div id="as-list" class="as-list"></div>
+                <div class="as-form">
+                    <label class="field">
+                        <span class="field-label">Name</span>
+                        <input id="as-name" class="input" maxlength="80" autocomplete="off">
+                    </label>
+                    <div id="as-actions" class="as-actions"></div>
+                    <div class="json-actions">
+                        <button type="button" class="btn ghost small" id="as-add-action">Add action</button>
+                        <button type="button" class="btn primary small" id="as-save">Save</button>
+                        <button type="button" class="btn ghost small" id="as-new">New set</button>
+                    </div>
+                    <p class="dialog-status" id="as-status" role="status" aria-live="polite"></p>
+                </div>
+                <div class="dialog-actions">
+                    <button class="btn ghost" value="close">Close</button>
+                </div>
+            </form>
+        </dialog>
+
+        {# Two tabs, one draft: never overwrite silently. #}
+        <dialog id="conflict-dialog" aria-labelledby="conflict-title">
+            <form method="dialog" class="dialog-card">
+                <h2 id="conflict-title">This draft changed in another tab</h2>
+                <p>Another tab saved this draft <span id="conflict-when"></span>. Nothing has been overwritten; pick the copy to keep.</p>
+                <p class="hint">The copy you do not keep is stored as the restorable copy.</p>
+                <div class="dialog-actions">
+                    <button value="cancel" class="btn ghost" id="conflict-cancel">Decide later</button>
+                    <button value="theirs" class="btn secondary" id="conflict-theirs">Load the other tab</button>
+                    <button value="mine" class="btn primary" id="conflict-mine">Keep mine</button>
+                </div>
+            </form>
+        </dialog>
+
+        <dialog id="loss-dialog" aria-labelledby="loss-title">
+            <form method="dialog" class="dialog-card">
+                <h2 id="loss-title">Copy Classic to Components V2</h2>
+                <p>A new V2 draft is created. The Classic draft is left untouched.</p>
+                <h3>What changes</h3>
+                <ul id="change-list"></ul>
+                <h3>What is lost</h3>
+                <ul id="loss-list"></ul>
+                <div class="dialog-actions">
+                    <button value="cancel" class="btn ghost" id="loss-cancel">Cancel</button>
+                    <button value="confirm" class="btn primary" id="loss-confirm">Create V2 draft</button>
+                </div>
+            </form>
+        </dialog>
+
+        <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+    </template>
+</div>
+{% endblock %}

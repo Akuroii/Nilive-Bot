@@ -1394,6 +1394,29 @@ def _bot_identity_for_page(guild_id):
     return {"name": name or None, "avatar": avatar or None, "source": "stored"}
 
 
+def _stored_guild_name(guild_id):
+    """bot_guilds.name for a page label (SQLite only, never raises).
+
+    Same shape and same reasoning as _bot_identity_for_page: a page label is
+    not worth failing a render for, and it must never cost a Discord call.
+    """
+    if not guild_id:
+        return ""
+    try:
+        import sqlite3
+        conn = sqlite3.connect(DB_PATH, timeout=5.0)
+        try:
+            row = conn.execute(
+                "SELECT name FROM bot_guilds WHERE guild_id = ?",
+                (guild_id,)).fetchone()
+        finally:
+            conn.close()
+    except Exception as e:
+        print(f"[GUILDNAME] read failed: {e}")
+        return ""
+    return (row[0] or "") if row else ""
+
+
 @app.route("/embed-builder")
 @require_page("embedbuilder")
 def embed_builder():
@@ -1428,6 +1451,28 @@ def embed_builder_v2():
                   bot_identity=_bot_identity_for_page(ctx.get("guild_id")),
                   limits=limits_payload(),
                   **ctx)
+
+
+# ── The new message editor (not the default yet) ─────────────────────────
+# A THIRD page next to /embed-builder (Classic, the default) and
+# /embed-builder/v2: the block-list editor, inside the real dashboard shell.
+#
+# It is a normal page: the same permission as /embed-builder, the same
+# session, the same server. It reads roles and channels from
+# /api/guild/roles and /api/guild/channels — the two endpoints the old page
+# already calls — so it holds no fixture data of its own. It has no send
+# route and writes no database rows: the draft lives in this browser, and
+# templates go through the existing /api/embedbuilder/template routes.
+#
+# When the owner accepts it, this becomes /embed-builder and the old page
+# retires (see docs/nero-editor/README.md).
+@app.route("/embed-builder/preview")
+@require_page("embedbuilder")
+def embed_builder_preview():
+    ctx = get_current_user_context()
+    if ctx.get("guild_id"):
+        ctx["guild_name"] = ctx.get("guild_name") or _stored_guild_name(ctx.get("guild_id"))
+    return render("manage/embed_builder_preview.html", **ctx)
 
 
 # ── Reaction roles ─────────────────────────────────────────────────────────────
