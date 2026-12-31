@@ -1,0 +1,537 @@
+diff --git a/docs/BACKUP_RESTORE.md b/docs/BACKUP_RESTORE.md
+index 0f75316..df3611d 100644
+--- a/docs/BACKUP_RESTORE.md
++++ b/docs/BACKUP_RESTORE.md
+@@ -111,7 +111,7 @@ python3 scripts/backup_bucket.py download --key <prefix>/backups/nero_backup_...
+ 
+ `status`/`list` use the read-only credentials safely (they never print keys). Downloads and `scripts/restore_backup.py` both refuse any destination that resolves to the live database **or its `-wal`/`-shm`/`-journal` sidecars** — direct, relative, `..`-traversal and symlinked spellings included — and `--force` cannot bypass that check; it runs before any network/file write (and again before the final replace in downloads). Downloads use a private, randomly named temp directory next to the destination, and without `--force` install with a hard link so an existing file is never overwritten (the destination filesystem must support hard links). Residual risk: a symlink swapped in the instant *between* the last check and the install (TOCTOU), or a hostile process running as the same user, is not defended against; destinations are operator-controlled while services are stopped. Always download to a separate staging directory first.
+ 
+-`download` runs `integrity_check` before writing `--out`, so a failed check leaves an existing file as it was. It also refuses a destination with a non-empty `-wal` or `-journal` beside it. `restore_backup.py --force` moves the old `-wal`/`-shm`/`-journal` aside together with the old database. Only one restore can run per destination folder; a second one is refused. Recovery after a killed restore only renames files. If it leaves a `.<name>.restore-*` folder behind, check it and remove it by hand.
++`download` runs `integrity_check` before writing `--out`, so a failed check leaves an existing file as it was. It also refuses a destination with a non-empty `-wal`, `-shm` or `-journal` beside it, and any such sidecar that is a symlink (even a dangling one or one pointing at an empty file) or not a regular file; links are checked with `lstat` and never followed, and `--force` does not bypass this. `restore_backup.py --force` applies the same type check before it opens any database, then moves the old regular `-wal`/`-shm`/`-journal` aside together with the old database; a non-empty sidecar with no main file beside it is refused rather than deleted. Only one restore can run per destination folder; a second one is refused. Recovery after a killed restore only renames files. If it leaves a `.<name>.restore-*` folder behind, check it and remove it by hand.
+ 
+ Security boundary: these checks do not protect against an account that can write to the destination folder, which can replace the database there directly. Use a folder only the operator can write to.
+ 
+diff --git a/scripts/test_backup_remote_hardening.py b/scripts/test_backup_remote_hardening.py
+index c602135..279a0a0 100644
+--- a/scripts/test_backup_remote_hardening.py
++++ b/scripts/test_backup_remote_hardening.py
+@@ -22,6 +22,7 @@ import contextlib
+ import importlib.util
+ import json
+ import os
++import shutil
+ import socket
+ import sqlite3
+ import subprocess
+@@ -947,6 +948,391 @@ class RestoreConcurrencyTests(unittest.IsolatedAsyncioTestCase):
+         self.assertEqual(_probe_value(self.dest), "new")
+ 
+ 
++# ---------------------------------------------------------------- sidecar validation
++SIDECARS = ("-wal", "-shm", "-journal")
++
++
++def _plant(kind, sidecar, scratch):
++    """Create one kind of unsafe sidecar at ``sidecar``; return what to verify."""
++    sidecar = Path(sidecar)
++    scratch = Path(scratch)
++    empty = scratch / f"empty-target-{uuid.uuid4().hex[:6]}"
++    empty.write_bytes(b"")
++    full = scratch / f"full-target-{uuid.uuid4().hex[:6]}"
++    full.write_bytes(b"TARGET-MUST-SURVIVE")
++    if kind == "dangling symlink":
++        sidecar.symlink_to(scratch / f"missing-{uuid.uuid4().hex[:6]}")
++    elif kind == "symlink to empty file":
++        sidecar.symlink_to(empty)
++    elif kind == "symlink to non-empty file":
++        sidecar.symlink_to(full)
++    elif kind == "symlink to directory":
++        sidecar.symlink_to(scratch)
++    elif kind == "directory":
++        sidecar.mkdir()
++    elif kind == "fifo":
++        os.mkfifo(sidecar)
++    else:  # pragma: no cover
++        raise AssertionError(kind)
++    return {"empty": empty, "full": full}
++
++
++UNSAFE_KINDS = ("dangling symlink", "symlink to empty file", "symlink to non-empty file",
++                "symlink to directory", "directory", "fifo")
++
++
++def _snapshot(path):
++    """What a sidecar looked like, without following links."""
++    info = os.lstat(path)
++    return (info.st_mode, os.readlink(path) if os.path.islink(path) else None)
++
++
++class SidecarHelperTests(unittest.TestCase):
++    """assert_destination_sidecars_safe: lstat semantics, nothing is followed."""
++
++    def setUp(self):
++        self.dir = Path(tempfile.mkdtemp(dir=_TMP.name))
++        self.dest = self.dir / "out.db"
++
++    def test_absent_and_empty_regular_sidecars_pass_in_both_modes(self):
++        br_restore.assert_destination_sidecars_safe(self.dest, refuse_nonempty=True)
++        for suffix in SIDECARS:
++            Path(f"{self.dest}{suffix}").write_bytes(b"")
++        for refuse in (True, False):
++            br_restore.assert_destination_sidecars_safe(self.dest, refuse_nonempty=refuse)
++
++    def test_missing_parent_directory_is_not_an_error(self):
++        br_restore.assert_destination_sidecars_safe(
++            self.dir / "no" / "such" / "out.db", refuse_nonempty=True)
++
++    def test_every_unsafe_kind_is_refused_for_every_sidecar_in_both_modes(self):
++        for suffix in SIDECARS:
++            for kind in UNSAFE_KINDS:
++                for refuse in (True, False):
++                    with self.subTest(suffix=suffix, kind=kind, refuse_nonempty=refuse):
++                        folder = Path(tempfile.mkdtemp(dir=self.dir))
++                        dest = folder / "out.db"
++                        sidecar = Path(f"{dest}{suffix}")
++                        _plant(kind, sidecar, folder)
++                        before = _snapshot(sidecar)
++                        with self.assertRaisesRegex(br_restore.UnsafeSidecarError, "sidecar"):
++                            br_restore.assert_destination_sidecars_safe(
++                                dest, refuse_nonempty=refuse)
++                        self.assertEqual(_snapshot(sidecar), before)
++
++    def test_non_empty_regular_sidecar_depends_on_mode(self):
++        for suffix in SIDECARS:
++            with self.subTest(suffix=suffix):
++                folder = Path(tempfile.mkdtemp(dir=self.dir))
++                dest = folder / "out.db"
++                Path(f"{dest}{suffix}").write_bytes(b"data")
++                with self.assertRaisesRegex(br_restore.UnsafeSidecarError, "sidecar"):
++                    br_restore.assert_destination_sidecars_safe(dest, refuse_nonempty=True)
++                br_restore.assert_destination_sidecars_safe(dest, refuse_nonempty=False)
++
++    def test_uninspectable_sidecar_fails_closed(self):
++        def boom(path, *a, **k):
++            raise PermissionError(13, "Permission denied")
++
++        with patch.object(br_restore.os, "lstat", boom), \
++                self.assertRaisesRegex(br_restore.UnsafeSidecarError, "Cannot inspect"):
++            br_restore.assert_destination_sidecars_safe(self.dest, refuse_nonempty=False)
++
++    def test_nothing_is_opened_or_followed(self):
++        # A FIFO would hang an open(); a link target must never be touched.
++        _plant("fifo", f"{self.dest}-wal", self.dir)
++        with patch("builtins.open", side_effect=AssertionError("opened a sidecar")), \
++                patch.object(br_restore.os, "stat",
++                             side_effect=AssertionError("followed a sidecar")):
++            with self.assertRaises(br_restore.UnsafeSidecarError):
++                br_restore.assert_destination_sidecars_safe(self.dest, refuse_nonempty=True)
++
++
++class DownloadSidecarValidationTests(_BucketCase):
++    """download_backup (and --force) vs unsafe/regular -wal/-shm/-journal."""
++
++    def setUp(self):
++        self.prod = Path(tempfile.mkdtemp(dir=_TMP.name))
++        self.prod_db = self.prod / "nero.db"
++        self.sentinels = {Path(str(self.prod_db) + s): f"LIVE{s}".encode() * 16
++                          for s in ("",) + SIDECARS}
++        for path, content in self.sentinels.items():
++            path.write_bytes(content)
++
++    def _assert_live_untouched(self):
++        for path, content in self.sentinels.items():
++            self.assertEqual(path.read_bytes(), content, f"{path} was modified!")
++        self.assertEqual(set(self.prod.iterdir()), set(self.sentinels))
++
++    def _upload(self):
++        local = _make_db(self.dir / "nero_backup_20260101_000000_ab000001.db", "from-bucket")
++        br.upload_backup(self.cfg, str(local))
++        return local, f"{self.cfg.backups_prefix}{local.name}.gz"
++
++    def _download(self, key, dest, **kw):
++        return br.download_backup(self.cfg, key, str(dest),
++                                  live_db_path=str(self.prod_db), **kw)
++
++    def test_unsafe_sidecars_are_refused_before_any_network_even_with_force(self):
++        local, key = self._upload()
++        for suffix in SIDECARS:
++            for kind in UNSAFE_KINDS:
++                for force, existing in ((True, True), (False, False), (True, False)):
++                    with self.subTest(suffix=suffix, kind=kind, force=force, existing=existing):
++                        staging = Path(tempfile.mkdtemp(dir=self.dir))
++                        dest = staging / "out.db"
++                        if existing:
++                            _make_db(dest, "previous")
++                        before_main = dest.read_bytes() if existing else None
++                        sidecar = Path(f"{dest}{suffix}")
++                        targets = _plant(kind, sidecar, staging)
++                        before = _snapshot(sidecar)
++                        listing = set(staging.iterdir())
++                        with patch.object(br, "_client",
++                                          side_effect=AssertionError("network used")), \
++                                self.assertRaisesRegex(br.RemoteBackupError, "sidecar"):
++                            self._download(key, dest, force=force)
++                        self.assertEqual(_snapshot(sidecar), before)
++                        self.assertEqual(targets["full"].read_bytes(), b"TARGET-MUST-SURVIVE")
++                        self.assertEqual(targets["empty"].read_bytes(), b"")
++                        self.assertEqual(set(staging.iterdir()), listing)
++                        if existing:
++                            self.assertEqual(dest.read_bytes(), before_main)
++                        else:
++                            self.assertFalse(dest.exists())
++                        self._assert_live_untouched()
++
++    def test_regular_non_empty_sidecars_including_shm_are_refused_and_kept(self):
++        local, key = self._upload()
++        for suffix in SIDECARS:
++            for force, existing in ((True, True), (False, False)):
++                with self.subTest(suffix=suffix, force=force, existing=existing):
++                    staging = Path(tempfile.mkdtemp(dir=self.dir))
++                    dest = staging / "out.db"
++                    if existing:
++                        _make_db(dest, "previous")
++                    before = dest.read_bytes() if existing else None
++                    sidecar = Path(f"{dest}{suffix}")
++                    sidecar.write_bytes(b"stale-sidecar")
++                    with self.assertRaisesRegex(br.RemoteBackupError, "sidecar"):
++                        self._download(key, dest, force=force)
++                    self.assertEqual(sidecar.read_bytes(), b"stale-sidecar")
++                    if existing:
++                        self.assertEqual(dest.read_bytes(), before)
++                    else:
++                        self.assertFalse(dest.exists())
++
++    def test_empty_regular_sidecars_do_not_block_a_download(self):
++        local, key = self._upload()
++        staging = Path(tempfile.mkdtemp(dir=self.dir))
++        dest = staging / "out.db"
++        for suffix in SIDECARS:
++            Path(f"{dest}{suffix}").write_bytes(b"")
++        self._download(key, dest)
++        self.assertEqual(dest.read_bytes(), local.read_bytes())
++        for suffix in SIDECARS:
++            self.assertEqual(Path(f"{dest}{suffix}").read_bytes(), b"")
++
++    def test_sidecar_symlinked_at_live_database_cannot_be_used_with_force(self):
++        local, key = self._upload()
++        for suffix in SIDECARS:
++            live_sidecar = Path(str(self.prod_db) + suffix)
++            with self.subTest(suffix=suffix):
++                staging = Path(tempfile.mkdtemp(dir=self.dir))
++                dest = staging / "out.db"
++                _make_db(dest, "previous")
++                Path(f"{dest}{suffix}").symlink_to(live_sidecar)
++                with self.assertRaisesRegex(br.RemoteBackupError, "sidecar"):
++                    self._download(key, dest, force=True)
++                self._assert_live_untouched()
++        # ...and the destination protection itself still wins over force.
++        for suffix in ("",) + SIDECARS:
++            with self.subTest(live=suffix), \
++                    self.assertRaises(br.RemoteBackupError):
++                self._download(key, Path(str(self.prod_db) + suffix), force=True)
++            self._assert_live_untouched()
++
++    def test_sidecar_planted_during_download_is_caught_before_install(self):
++        local, key = self._upload()
++        for suffix in SIDECARS:
++            for kind in ("dangling symlink", "symlink to empty file"):
++                with self.subTest(suffix=suffix, kind=kind):
++                    staging = Path(tempfile.mkdtemp(dir=self.dir))
++                    dest = staging / "out.db"
++                    _make_db(dest, "previous")
++                    before = dest.read_bytes()
++
++                    def plant(db_tmp, dest=dest, suffix=suffix, kind=kind, staging=staging):
++                        _plant(kind, f"{dest}{suffix}", staging)
++
++                    with self.assertRaisesRegex(br.RemoteBackupError, "sidecar"):
++                        self._download(key, dest, force=True, validate=plant)
++                    self.assertEqual(dest.read_bytes(), before)
++                    self.assertTrue(os.path.islink(f"{dest}{suffix}"))
++
++
++class RestoreSidecarValidationTests(unittest.IsolatedAsyncioTestCase):
++    """restore_sqlite_database (--force) vs unsafe/regular sidecars."""
++
++    def setUp(self):
++        self.dir = Path(tempfile.mkdtemp(dir=_TMP.name))
++        self.live_db = self.dir / "live.db"
++        self.live = {Path(str(self.live_db) + s): f"LIVE{s}".encode() * 16
++                     for s in ("",) + SIDECARS}
++        for path, content in self.live.items():
++            path.write_bytes(content)
++        self.source = self.dir / "source.db"
++        _make_rows(self.source, "N").close()
++        self.root = self.dir / "staging"
++        self.root.mkdir()
++        self.dest = self.root / "out.db"
++
++    def _assert_live_untouched(self):
++        for path, content in self.live.items():
++            self.assertEqual(path.read_bytes(), content, f"{path} was modified!")
++
++    async def _restore(self, **kw):
++        return await restore_sqlite_database(
++            str(self.source), str(self.dest), confirm_stopped=True,
++            live_db_path=str(self.live_db), **kw)
++
++    def _values(self):
++        db = sqlite3.connect(self.dest)
++        try:
++            return db.execute("SELECT substr(v,1,1), COUNT(*) FROM t GROUP BY 1").fetchall()
++        finally:
++            db.close()
++
++    async def test_unsafe_sidecars_are_refused_before_any_database_is_opened(self):
++        async def opened(path):
++            raise AssertionError("a database was opened before sidecar validation")
++
++        for suffix in SIDECARS:
++            for kind in UNSAFE_KINDS:
++                for existing in (True, False):
++                    with self.subTest(suffix=suffix, kind=kind, existing_main=existing):
++                        shutil.rmtree(self.root)
++                        self.root.mkdir()
++                        if existing:
++                            _make_rows(self.dest, "O").close()
++                        before_main = self.dest.read_bytes() if existing else None
++                        sidecar = Path(f"{self.dest}{suffix}")
++                        targets = _plant(kind, sidecar, self.root)
++                        before = _snapshot(sidecar)
++                        listing = set(self.root.iterdir())
++                        with patch.object(br_restore, "verify_sqlite_database", opened), \
++                                patch.object(br_restore.aiosqlite, "connect",
++                                             side_effect=AssertionError("db opened")), \
++                                self.assertRaisesRegex(br_restore.UnsafeSidecarError, "sidecar"):
++                            await self._restore(force=True)
++                        self.assertEqual(_snapshot(sidecar), before)
++                        self.assertEqual(targets["full"].read_bytes(), b"TARGET-MUST-SURVIVE")
++                        self.assertEqual(targets["empty"].read_bytes(), b"")
++                        # No temp db, rollback dir or journal was created.
++                        self.assertEqual(set(self.root.iterdir()), listing)
++                        if existing:
++                            self.assertEqual(self.dest.read_bytes(), before_main)
++                        else:
++                            self.assertFalse(self.dest.exists())
++                        self._assert_live_untouched()
++
++    async def test_sidecar_symlinked_at_live_database_is_refused_even_with_force(self):
++        for suffix in SIDECARS:
++            with self.subTest(suffix=suffix):
++                shutil.rmtree(self.root)
++                self.root.mkdir()
++                _make_rows(self.dest, "O").close()
++                Path(f"{self.dest}{suffix}").symlink_to(Path(str(self.live_db) + suffix))
++                with self.assertRaisesRegex(br_restore.UnsafeSidecarError, "sidecar"):
++                    await self._restore(force=True)
++                self._assert_live_untouched()
++        for suffix in ("",) + SIDECARS:  # existing protection is unchanged
++            with self.subTest(live=suffix), self.assertRaises(ProtectedLiveDatabaseError):
++                await restore_sqlite_database(
++                    str(self.source), str(self.live_db) + suffix, force=True,
++                    confirm_stopped=True, live_db_path=str(self.live_db))
++            self._assert_live_untouched()
++
++    async def test_sidecar_planted_after_the_copy_is_caught_before_anything_moves(self):
++        for suffix in SIDECARS:
++            for kind in ("dangling symlink", "symlink to empty file"):
++                with self.subTest(suffix=suffix, kind=kind):
++                    shutil.rmtree(self.root)
++                    self.root.mkdir()
++                    _make_rows(self.dest, "O").close()
++                    before_main = self.dest.read_bytes()
++                    real_fsync = os.fsync
++                    planted = []
++
++                    def plant(fd, suffix=suffix, kind=kind):
++                        real_fsync(fd)
++                        if not planted:  # first fsync: the restored temp file
++                            planted.append(True)
++                            _plant(kind, f"{self.dest}{suffix}", self.root)
++
++                    with patch.object(os, "fsync", plant), \
++                            self.assertRaisesRegex(br_restore.UnsafeSidecarError, "sidecar"):
++                        await self._restore(force=True)
++                    self.assertEqual(self.dest.read_bytes(), before_main)
++                    self.assertTrue(os.path.islink(f"{self.dest}{suffix}"))
++                    leftovers = {p.name for p in self.root.iterdir()}
++                    self.assertFalse([n for n in leftovers if "restore" in n], leftovers)
++
++    async def test_regular_sidecars_of_the_replaced_database_are_still_moved_and_restored(self):
++        # Reviewed behaviour, kept: with a main file in place and --force, its own
++        # sidecars (-shm included) go to the rollback dir and are not paired with
++        # the restored database.
++        for suffix in SIDECARS:
++            with self.subTest(suffix=suffix):
++                shutil.rmtree(self.root)
++                self.root.mkdir()
++                _make_rows(self.dest, "O").close()
++                Path(f"{self.dest}{suffix}").write_bytes(b"OLD-SIDECAR")
++                await self._restore(force=True)
++                self.assertEqual(self._values(), [("N", 200)])
++                self.assertEqual(list(self.root.iterdir()), [self.dest])
++
++    async def test_regular_sidecar_is_put_back_if_the_replace_fails(self):
++        for suffix in SIDECARS:
++            with self.subTest(suffix=suffix):
++                shutil.rmtree(self.root)
++                self.root.mkdir()
++                _make_rows(self.dest, "O").close()
++                sidecar = Path(f"{self.dest}{suffix}")
++                sidecar.write_bytes(b"OLD-SIDECAR")
++                before = self.dest.read_bytes()
++                real_replace = os.replace
++
++                def fail(src, dst):
++                    if os.path.basename(src).startswith(".nilive-restore-"):
++                        raise OSError("boom")
++                    real_replace(src, dst)
++
++                with patch.object(os, "replace", fail), self.assertRaisesRegex(OSError, "boom"):
++                    await self._restore(force=True)
++                self.assertEqual((self.dest.read_bytes(), sidecar.read_bytes()),
++                                 (before, b"OLD-SIDECAR"))
++
++    async def test_orphan_non_empty_sidecar_without_a_main_file_is_refused_and_kept(self):
++        for suffix in SIDECARS:
++            with self.subTest(suffix=suffix):
++                shutil.rmtree(self.root)
++                self.root.mkdir()
++                sidecar = Path(f"{self.dest}{suffix}")
++                sidecar.write_bytes(b"ORPHAN-DATA")
++                for force in (True, False):
++                    with self.assertRaisesRegex(br_restore.UnsafeSidecarError, "sidecar"):
++                        await self._restore(force=force)
++                    self.assertEqual(sidecar.read_bytes(), b"ORPHAN-DATA")
++                    self.assertEqual(list(self.root.iterdir()), [sidecar])
++
++    async def test_empty_orphan_sidecars_do_not_block_a_restore(self):
++        for suffix in SIDECARS:
++            Path(f"{self.dest}{suffix}").write_bytes(b"")
++        await self._restore()
++        self.assertEqual(self._values(), [("N", 200)])
++
++
+ class MinFreeMbParsingTests(unittest.TestCase):
+     def test_parse_valid_and_invalid_values(self):
+         parse = backup_mod._parse_backup_min_free_mb
+diff --git a/utils/backup_remote.py b/utils/backup_remote.py
+index 38f79fc..6d445e6 100644
+--- a/utils/backup_remote.py
++++ b/utils/backup_remote.py
+@@ -421,11 +421,13 @@ def apply_retention(cfg: RemoteConfig, *, required_key: str, now: datetime | Non
+ 
+ # --------------------------------------------------------------------------- download
+ def _refuse_stale_sidecars(out_path: str) -> None:
+-    for sidecar in (out_path + "-wal", out_path + "-journal"):
+-        if os.path.exists(sidecar) and os.path.getsize(sidecar) > 0:
+-            raise RemoteBackupError(
+-                f"SQLite sidecar next to the destination: {sidecar}; "
+-                "move it aside or choose another destination")
++    """Refuse any ``-wal``/``-shm``/``-journal`` that is not an absent or empty
++    regular file (checked with ``lstat``; symlinks are never followed)."""
++    from utils.backup_restore import UnsafeSidecarError, assert_destination_sidecars_safe
++    try:
++        assert_destination_sidecars_safe(out_path, refuse_nonempty=True)
++    except UnsafeSidecarError as exc:
++        raise RemoteBackupError(str(exc)) from None
+ 
+ 
+ def download_backup(cfg: RemoteConfig, key: str, out_path: str, *, force: bool = False,
+@@ -435,8 +437,10 @@ def download_backup(cfg: RemoteConfig, key: str, out_path: str, *, force: bool =
+     installs nothing at ``out_path``. Without ``force`` an existing destination
+     is never overwritten, even one created during the download.
+     ``validate(temp_path)`` runs before installing; if it raises, the existing
+-    destination is left as it was. A non-empty ``-wal``/``-journal`` beside the
+-    destination is refused, because SQLite would apply it to the new file.
++    destination is left as it was. A non-empty ``-wal``/``-shm``/``-journal``
++    beside the destination is refused, because SQLite would apply it to the new
++    file; so is any sidecar that is a symlink (even dangling or to an empty
++    file) or not a regular file.
+ 
+     ``out_path`` may never be the live database or a SQLite sidecar
+     (``-wal``/``-shm``/``-journal``) under any spelling/symlink, and
+diff --git a/utils/backup_restore.py b/utils/backup_restore.py
+index f5f2e0d..2cc7494 100644
+--- a/utils/backup_restore.py
++++ b/utils/backup_restore.py
+@@ -12,6 +12,7 @@ import contextlib
+ import json
+ import logging
+ import shutil
++import stat
+ import uuid
+ import tempfile
+ from pathlib import Path
+@@ -33,6 +34,51 @@ class ProtectedLiveDatabaseError(ValueError):
+     """
+ 
+ 
++# Sidecars a SQLite destination can have. Checked by type WITHOUT following links.
++SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
++
++
++class UnsafeSidecarError(ValueError):
++    """A SQLite sidecar beside a destination is not safe to proceed past.
++
++    Raised for a symlink (dangling, to an empty file or to a non-empty one),
++    any other non-regular object, or a non-empty file that nothing proves is
++    safe to drop. Subclasses ValueError; ``force`` never bypasses it.
++    """
++
++
++def assert_destination_sidecars_safe(dest, *, refuse_nonempty: bool) -> None:
++    """Refuse a destination whose ``-wal``/``-shm``/``-journal`` is unsafe.
++
++    Uses ``lstat`` only, so nothing is opened or followed and a dangling
++    symlink counts as present. Anything that is not a plain regular file is
++    refused; an unreadable entry is refused too (fail closed). With
++    ``refuse_nonempty`` a regular sidecar holding data is refused as well,
++    because SQLite would apply a stale ``-wal``/``-journal`` (or trust a stale
++    ``-shm``) against the new main file. Empty regular files are harmless.
++    """
++    dest = str(dest)
++    for suffix in SIDECAR_SUFFIXES:
++        sidecar = dest + suffix
++        try:
++            info = os.lstat(sidecar)
++        except (FileNotFoundError, NotADirectoryError):
++            continue
++        except OSError as exc:
++            raise UnsafeSidecarError(
++                f"Cannot inspect SQLite sidecar next to the destination: {sidecar} "
++                f"({exc.strerror or exc}); move it aside or choose another destination"
++            ) from None
++        if not stat.S_ISREG(info.st_mode):
++            raise UnsafeSidecarError(
++                f"SQLite sidecar next to the destination is a symlink or not a regular "
++                f"file: {sidecar}; move it aside or choose another destination")
++        if refuse_nonempty and info.st_size > 0:
++            raise UnsafeSidecarError(
++                f"SQLite sidecar next to the destination: {sidecar}; "
++                "move it aside or choose another destination")
++
++
+ def _normalized_absolute(path) -> str:
+     return os.path.normpath(os.path.abspath(os.path.expanduser(str(path))))
+ 
+@@ -280,6 +326,11 @@ async def restore_sqlite_database(source: str, destination: str, *,
+ async def _restore_locked(src: str, dest: str, destination: str, force: bool,
+                           live_db_path) -> dict:
+     _recover_interrupted_restore(dest)
++    # Sidecars are judged before any database is opened. With a main file in
++    # place they belong to the database being replaced (moved to the rollback
++    # directory below); with none, a non-empty one is an orphan nothing proves
++    # safe to drop. Symlinks and other objects are never accepted.
++    assert_destination_sidecars_safe(dest, refuse_nonempty=not os.path.lexists(dest))
+ 
+     source_check = await verify_sqlite_database(src)
+     if not source_check["ok"]:
+@@ -307,6 +358,7 @@ async def _restore_locked(src: str, dest: str, destination: str, force: bool,
+         assert_destination_not_live_database(destination, live_db_path=live_db_path)
+         if not force and os.path.lexists(dest):
+             raise FileExistsError(f"Destination exists: {dest} (pass force=True to replace it)")
++        assert_destination_sidecars_safe(dest, refuse_nonempty=not os.path.lexists(dest))
+ 
+         os.mkdir(rollback_dir, 0o700)
+         # Journal BEFORE the first rename: a kill between any two file moves is
