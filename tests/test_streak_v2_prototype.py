@@ -137,12 +137,19 @@ class StreakV2PrototypeTests(unittest.IsolatedAsyncioTestCase):
             "SELECT streak_count FROM daily_claims WHERE guild_id=11 AND user_id=20"), 1)
         # A third, unconfigured guild is untouched by guilds 10 and 11.
         self.assertIsNone((await streak_settings.get_streak_settings(12))["reward_table"])
-        # Public mode may intentionally have no configured channel; reward
-        # execution still proceeds and receipt delivery reports unavailable.
-        await self.configure(12, visibility="public", channel=None)
+        # Public mode requires a receipt channel (utils/streak_settings.py
+        # approved behavior: public/both without a channel is rejected).
+        # Guild 12 uses its own distinct channel from 10/11 to verify
+        # per-guild isolation of receipt settings as well as reward tables.
+        await self.configure(12, visibility="public", channel="980000000000000099")
         optional_channel = await streak_settings.get_streak_settings(12)
         self.assertEqual(optional_channel["receipt_visibility"], "public")
-        self.assertIsNone(optional_channel["receipt_channel_id"])
+        self.assertEqual(optional_channel["receipt_channel_id"], "980000000000000099")
+        # Isolation still holds: 10 and 11 unchanged after configuring 12.
+        self.assertEqual((await streak_settings.get_streak_settings(10))["reward_table"],
+                         {"stages": [2, 4, 6, 8, 10], "stage6_min": 13, "stage6_max": 18})
+        self.assertEqual((await streak_settings.get_streak_settings(11))["reward_table"],
+                         {"stages": [15, 30, 45, 60, 75], "stage6_min": 80, "stage6_max": 100})
 
     async def test_05_unconfigured_guild_keeps_legacy_reward_behavior(self):
         async with aiosqlite.connect(self.db_path) as db:
@@ -437,8 +444,16 @@ class StreakV2PrototypeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(valid["table"]["stages"][-1], 1_000_000_000)
         self.assertEqual(valid["table"]["stage6_max"], 1_000_000_000)
         self.assertEqual(valid["receipt_channel_id"], "123456789012345678")
-        no_channel = streak_settings.validate_streak_settings(five, "6", "7", "public", "")
-        self.assertIsNone(no_channel["receipt_channel_id"])
+        # Public/both without a receipt channel must be rejected (approved
+        # behavior in utils/streak_settings.py after the launch fix).
+        with self.assertRaises(ValueError):
+            streak_settings.validate_streak_settings(five, "6", "7", "public", "")
+        with self.assertRaises(ValueError):
+            streak_settings.validate_streak_settings(five, "6", "7", "public", None)
+        with self.assertRaises(ValueError):
+            streak_settings.validate_streak_settings(five, "6", "7", "both", "")
+        with self.assertRaises(ValueError):
+            streak_settings.validate_streak_settings(five, "6", "7", "both", "   ")
         private_ignores_channel = streak_settings.validate_streak_settings(
             five, "6", "7", "private", "not-a-channel")
         self.assertIsNone(private_ignores_channel["receipt_channel_id"])
