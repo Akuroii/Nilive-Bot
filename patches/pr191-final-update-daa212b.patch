@@ -1,0 +1,643 @@
+From 04352ab7e397be930c151da265caf994f44517e7 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 14:32:18 +0000
+Subject: [PATCH 1/2] Harden bucket download temp files and destination
+ re-check
+
+---
+ docs/BACKUP_RESTORE.md                  |   2 +-
+ scripts/test_backup_remote_hardening.py | 116 ++++++++++++++++++++++++
+ utils/backup_remote.py                  |  84 +++++++++--------
+ 3 files changed, 164 insertions(+), 38 deletions(-)
+
+diff --git a/docs/BACKUP_RESTORE.md b/docs/BACKUP_RESTORE.md
+index 421c910..9c08368 100644
+--- a/docs/BACKUP_RESTORE.md
++++ b/docs/BACKUP_RESTORE.md
+@@ -109,7 +109,7 @@ python3 scripts/backup_bucket.py restore-test --latest --json
+ python3 scripts/backup_bucket.py download --key <prefix>/backups/nero_backup_....db.gz --out /app/data/restored/nero.db
+ ```
+ 
+-`status`/`list` use the read-only credentials safely (they never print keys). Downloads and `scripts/restore_backup.py` both refuse any destination that resolves to the live database **or its `-wal`/`-shm`/`-journal` sidecars** — direct, relative, `..`-traversal and symlinked spellings included — and `--force` cannot bypass that check; it runs before any network/file write (and again before the final replace in downloads). Residual risk: a symlink swapped *between* check and replace (TOCTOU) is not defended against; destinations are operator-controlled while services are stopped. Always download to a separate staging directory first.
++`status`/`list` use the read-only credentials safely (they never print keys). Downloads and `scripts/restore_backup.py` both refuse any destination that resolves to the live database **or its `-wal`/`-shm`/`-journal` sidecars** — direct, relative, `..`-traversal and symlinked spellings included — and `--force` cannot bypass that check; it runs before any network/file write (and again before the final replace in downloads). Downloads use a private, randomly named temp directory next to the destination, and without `--force` install with a hard link so an existing file is never overwritten (the destination filesystem must support hard links). Residual risk: a symlink swapped in the instant *between* the last check and the install (TOCTOU), or a hostile process running as the same user, is not defended against; destinations are operator-controlled while services are stopped. Always download to a separate staging directory first.
+ 
+ Before any production restore: stop the bot **and** dashboard; run `restore-test` (and `--compare` against a known-good local DB) before trusting a bucket copy; restore to a staging path with `scripts/restore_backup.py --confirm-stopped`; verify `integrity_check` and spot-check row counts/content; only then move the staged file into place manually and restart services. An older snapshot rolls back all DB state written after it.
+ 
+diff --git a/scripts/test_backup_remote_hardening.py b/scripts/test_backup_remote_hardening.py
+index 2a17e59..419da6b 100644
+--- a/scripts/test_backup_remote_hardening.py
++++ b/scripts/test_backup_remote_hardening.py
+@@ -26,8 +26,10 @@ import sqlite3
+ import subprocess
+ import sys
+ import tempfile
++import threading
+ import unittest
+ import uuid
++from concurrent.futures import ThreadPoolExecutor
+ from pathlib import Path
+ from types import SimpleNamespace
+ from unittest.mock import patch
+@@ -421,6 +423,120 @@ class StagingDownloadTests(_BucketCase):
+         self.assertFalse(dest.exists())
+ 
+ 
++class DownloadTempFileSafetyTests(_BucketCase):
++    """Planted symlinks, late destination swaps and concurrent downloads."""
++
++    SUFFIXES = ("", "-wal", "-shm", "-journal")
++
++    def setUp(self):
++        self.prod = Path(tempfile.mkdtemp(dir=_TMP.name))
++        self.prod_db = self.prod / "nero.db"
++        self.sentinels = {Path(str(self.prod_db) + s): f"LIVE{s}".encode() * 16
++                          for s in self.SUFFIXES}
++        for path, content in self.sentinels.items():
++            path.write_bytes(content)
++
++    def _upload(self, stamp="20260101_000000_ab000001", value="probe-value"):
++        local = _make_db(self.dir / f"nero_backup_{stamp}.db", value)
++        br.upload_backup(self.cfg, str(local))
++        return local, f"{self.cfg.backups_prefix}{local.name}.gz"
++
++    def _download(self, key, dest, **kw):
++        return br.download_backup(self.cfg, key, str(dest),
++                                  live_db_path=str(self.prod_db), **kw)
++
++    def _assert_live_untouched(self):
++        for path, content in self.sentinels.items():
++            self.assertEqual(path.read_bytes(), content, f"{path} was modified!")
++        self.assertEqual(set(self.prod.iterdir()), set(self.sentinels))
++
++    def test_symlinks_at_old_temp_names_are_never_followed(self):
++        local, key = self._upload()
++        for temp_suffix in (".download.gz", ".download.part"):
++            for target in self.sentinels:
++                with self.subTest(temp=temp_suffix, target=target.name):
++                    staging = Path(tempfile.mkdtemp(dir=self.dir))
++                    dest = staging / "out.db"
++                    planted = Path(str(dest) + temp_suffix)
++                    planted.symlink_to(target)
++                    self._download(key, dest)
++                    self._assert_live_untouched()
++                    self.assertEqual(dest.read_bytes(), local.read_bytes())
++                    self.assertFalse(dest.is_symlink())
++                    # Not ours: left exactly as found.
++                    self.assertEqual(os.readlink(planted), str(target))
++                    self.assertEqual(set(staging.iterdir()), {dest, planted})
++
++    def test_destination_swapped_to_live_symlink_mid_download_is_refused(self):
++        _, key = self._upload()
++        real_fsync = os.fsync
++        for force in (False, True):
++            for target in self.sentinels:
++                with self.subTest(force=force, target=target.name):
++                    staging = Path(tempfile.mkdtemp(dir=self.dir))
++                    dest = staging / "out.db"
++
++                    def swap(fd):
++                        real_fsync(fd)
++                        dest.symlink_to(target)
++
++                    with patch.object(br.os, "fsync", swap), \
++                            self.assertRaisesRegex(br.RemoteBackupError, "live database"):
++                        self._download(key, dest, force=force)
++                    self._assert_live_untouched()
++                    self.assertEqual(set(staging.iterdir()), {dest})  # temps cleaned
++
++    def test_without_force_a_destination_created_mid_download_is_kept(self):
++        _, key = self._upload()
++        dest = self.dir / "staging" / "out.db"
++        real_fsync = os.fsync
++
++        def create(fd):
++            real_fsync(fd)
++            dest.write_bytes(b"someone else")
++
++        with patch.object(br.os, "fsync", create), \
++                self.assertRaisesRegex(br.RemoteBackupError, "Destination exists"):
++            self._download(key, dest)
++        self.assertEqual(dest.read_bytes(), b"someone else")
++        self.assertEqual(list(dest.parent.iterdir()), [dest])
++
++    def _race(self, keys, dest, force):
++        # Both threads must finish writing temps before either one installs.
++        barrier = threading.Barrier(len(keys), timeout=30)
++        real_fsync = os.fsync
++
++        def wait(fd):
++            real_fsync(fd)
++            barrier.wait()
++
++        def run(key):
++            try:
++                return self._download(key, dest, force=force)
++            except br.RemoteBackupError as exc:
++                return exc
++
++        with patch.object(br.os, "fsync", wait), ThreadPoolExecutor(len(keys)) as pool:
++            return list(pool.map(run, keys))
++
++    def test_concurrent_downloads_to_one_destination(self):
++        a, key_a = self._upload("20260101_000000_ab000001", "A" * 5000)
++        b, key_b = self._upload("20260102_000000_ab000002", "B" * 9000)
++        for force in (True, False):
++            with self.subTest(force=force):
++                staging = Path(tempfile.mkdtemp(dir=self.dir))
++                dest = staging / "out.db"
++                results = self._race([key_a, key_b], dest, force)
++                errors = [r for r in results if isinstance(r, Exception)]
++                self.assertEqual(len(errors), 0 if force else 1, errors)
++                if not force:
++                    self.assertIn("Destination exists", str(errors[0]))
++                    winner = next(r for r in results if isinstance(r, dict))
++                    self.assertEqual(br._hashes(str(dest))[0], winner["sha256"])
++                self.assertIn(dest.read_bytes(), (a.read_bytes(), b.read_bytes()))
++                self.assertEqual(list(staging.iterdir()), [dest])
++
++
+ class MinFreeMbParsingTests(unittest.TestCase):
+     def test_parse_valid_and_invalid_values(self):
+         parse = backup_mod._parse_backup_min_free_mb
+diff --git a/utils/backup_remote.py b/utils/backup_remote.py
+index 67bb5a6..0849998 100644
+--- a/utils/backup_remote.py
++++ b/utils/backup_remote.py
+@@ -423,8 +423,10 @@ def apply_retention(cfg: RemoteConfig, *, required_key: str, now: datetime | Non
+ def download_backup(cfg: RemoteConfig, key: str, out_path: str, *, force: bool = False,
+                     live_db_path=None) -> dict:
+     """Fetch ``key``, verify transport + content checksums, gunzip to ``out_path``.
+-    Writes via a temp file in the destination directory; on any failure nothing
+-    is left at ``out_path``. SQLite integrity_check is the caller's next step.
++    Writes via a private temp directory next to the destination; a failed call
++    installs nothing at ``out_path``. Without ``force`` an existing destination
++    is never overwritten, even one created during the download.
++    SQLite integrity_check is the caller's next step.
+ 
+     ``out_path`` may never be the live database or a SQLite sidecar
+     (``-wal``/``-shm``/``-journal``) under any spelling/symlink, and
+@@ -439,43 +441,51 @@ def download_backup(cfg: RemoteConfig, key: str, out_path: str, *, force: bool =
+         out_path = assert_destination_not_live_database(out_path, live_db_path=live_db_path)
+     except ProtectedLiveDatabaseError as exc:
+         raise RemoteBackupError(str(exc)) from None
++    exists_message = f"Destination exists: {out_path} (use force)"
+     if os.path.exists(out_path) and not force:
+-        raise RemoteBackupError(f"Destination exists: {out_path} (use force)")
+-    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+-    gz_tmp = out_path + ".download.gz"
+-    db_tmp = out_path + ".download.part"
+-    try:
+-        with _sanitized(cfg):
+-            client = _client(cfg)
+-            head = _head(client, cfg, key)
+-            if head is None:
+-                raise RemoteBackupError("Remote object not found")
+-            client.download_file(cfg.bucket, key, gz_tmp)
+-            _, gz_md5, gz_size = _hashes(gz_tmp)
+-            if gz_size != head["ContentLength"]:
+-                raise RemoteBackupError("Downloaded size differs from remote size")
+-            etag = str(head.get("ETag", "")).strip('"')
+-            if re.fullmatch(r"[0-9a-f]{32}", etag) and etag != gz_md5:
+-                raise RemoteBackupError("Downloaded content does not match ETag")
+-            expected = head.get("Metadata", {}).get("src-sha256")
+-            if not expected:
+-                raise RemoteBackupError("Remote object has no recorded checksum; not a managed backup")
+-            sha = hashlib.sha256()
+-            with gzip.open(gz_tmp, "rb") as fin, open(db_tmp, "wb") as fout:
+-                while chunk := fin.read(_CHUNK):
+-                    sha.update(chunk)
+-                    fout.write(chunk)
+-                fout.flush()
+-                os.fsync(fout.fileno())
+-            if sha.hexdigest() != expected:
+-                raise RemoteBackupError("Decompressed content does not match recorded SHA-256")
++        raise RemoteBackupError(exists_message)
++    parent = os.path.dirname(out_path)
++    os.makedirs(parent, exist_ok=True)
++    # A private (0700), randomly named directory per call: nobody can pre-plant
++    # a symlink at a temp path, and concurrent downloads never share files.
++    with _sanitized(cfg), tempfile.TemporaryDirectory(prefix=".nilive-dl-", dir=parent) as tmp:
++        gz_tmp = os.path.join(tmp, "download.gz")
++        db_tmp = os.path.join(tmp, "download.part")
++        client = _client(cfg)
++        head = _head(client, cfg, key)
++        if head is None:
++            raise RemoteBackupError("Remote object not found")
++        client.download_file(cfg.bucket, key, gz_tmp)
++        _, gz_md5, gz_size = _hashes(gz_tmp)
++        if gz_size != head["ContentLength"]:
++            raise RemoteBackupError("Downloaded size differs from remote size")
++        etag = str(head.get("ETag", "")).strip('"')
++        if re.fullmatch(r"[0-9a-f]{32}", etag) and etag != gz_md5:
++            raise RemoteBackupError("Downloaded content does not match ETag")
++        expected = head.get("Metadata", {}).get("src-sha256")
++        if not expected:
++            raise RemoteBackupError("Remote object has no recorded checksum; not a managed backup")
++        sha = hashlib.sha256()
++        # "x" = O_CREAT|O_EXCL: fails on anything already there, symlinks included.
++        with gzip.open(gz_tmp, "rb") as fin, open(db_tmp, "xb") as fout:
++            while chunk := fin.read(_CHUNK):
++                sha.update(chunk)
++                fout.write(chunk)
++            fout.flush()
++            os.fsync(fout.fileno())
++        if sha.hexdigest() != expected:
++            raise RemoteBackupError("Decompressed content does not match recorded SHA-256")
++        size = os.path.getsize(db_tmp)
++        # Re-check: the destination may have changed while we were downloading.
++        assert_destination_not_live_database(out_path, live_db_path=live_db_path)
++        if force:
+             os.replace(db_tmp, out_path)
+-            return {"key": key, "path": out_path, "sha256": expected,
+-                    "size_bytes": os.path.getsize(out_path)}
+-    finally:
+-        for leftover in (gz_tmp, db_tmp):
+-            with contextlib.suppress(FileNotFoundError):
+-                os.remove(leftover)
++        else:
++            try:
++                os.link(db_tmp, out_path)  # atomic, and never overwrites
++            except FileExistsError:
++                raise RemoteBackupError(exists_message) from None
++        return {"key": key, "path": out_path, "sha256": expected, "size_bytes": size}
+ 
+ 
+ # --------------------------------------------------------------------------- async wrappers
+-- 
+2.43.0
+
+
+From 83d34b5f5b32a64b7739128d1a9f1f612824a8d1 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 22:42:08 +0000
+Subject: [PATCH 2/2] Fix restore journal symlink, stale sidecar mixing and
+ lossy --force download
+
+---
+ docs/BACKUP_RESTORE.md                  |   2 +
+ scripts/backup_bucket.py                |  18 +--
+ scripts/test_backup_remote_hardening.py | 139 ++++++++++++++++++++++++
+ utils/backup_remote.py                  |  18 ++-
+ utils/backup_restore.py                 |  49 ++++++---
+ 5 files changed, 199 insertions(+), 27 deletions(-)
+
+diff --git a/docs/BACKUP_RESTORE.md b/docs/BACKUP_RESTORE.md
+index 9c08368..9c36d19 100644
+--- a/docs/BACKUP_RESTORE.md
++++ b/docs/BACKUP_RESTORE.md
+@@ -111,6 +111,8 @@ python3 scripts/backup_bucket.py download --key <prefix>/backups/nero_backup_...
+ 
+ `status`/`list` use the read-only credentials safely (they never print keys). Downloads and `scripts/restore_backup.py` both refuse any destination that resolves to the live database **or its `-wal`/`-shm`/`-journal` sidecars** — direct, relative, `..`-traversal and symlinked spellings included — and `--force` cannot bypass that check; it runs before any network/file write (and again before the final replace in downloads). Downloads use a private, randomly named temp directory next to the destination, and without `--force` install with a hard link so an existing file is never overwritten (the destination filesystem must support hard links). Residual risk: a symlink swapped in the instant *between* the last check and the install (TOCTOU), or a hostile process running as the same user, is not defended against; destinations are operator-controlled while services are stopped. Always download to a separate staging directory first.
+ 
++`download` runs `integrity_check` before writing `--out`, so a failed check leaves an existing file as it was. It also refuses a destination with a non-empty `-wal` or `-journal` beside it. `restore_backup.py --force` moves the old `-wal`/`-shm`/`-journal` aside together with the old database. Run only one restore per destination at a time.
++
+ Before any production restore: stop the bot **and** dashboard; run `restore-test` (and `--compare` against a known-good local DB) before trusting a bucket copy; restore to a staging path with `scripts/restore_backup.py --confirm-stopped`; verify `integrity_check` and spot-check row counts/content; only then move the staged file into place manually and restart services. An older snapshot rolls back all DB state written after it.
+ 
+ Replacing the production database is still the separate, explicit procedure above (`scripts/restore_backup.py`, services stopped).
+diff --git a/scripts/backup_bucket.py b/scripts/backup_bucket.py
+index 1404c4a..dc5944c 100644
+--- a/scripts/backup_bucket.py
++++ b/scripts/backup_bucket.py
+@@ -10,8 +10,8 @@ Nothing here writes to the live database or deletes anything.
+                                 files (each is integrity-checked first).
+                                 --historical puts them under <prefix>/historical/
+                                 where retention never looks.
+-  download --key K --out FILE   verified download (hashes + gunzip); then runs
+-                                PRAGMA integrity_check on the result
++  download --key K --out FILE   verified download (hashes + gunzip + PRAGMA
++                                integrity_check) before FILE is written
+   restore-test --latest|--key K download into a temp dir, integrity_check, list
+                                 table row counts; --compare FILE checks them
+                                 against a local database, --json for a report
+@@ -111,12 +111,14 @@ def cmd_upload_existing(a):
+ 
+ 
+ def _download_and_check(cfg, key, out, force):
+-    res = br.download_backup(cfg, key, out, force=force)
+-    check = asyncio.run(verify_sqlite_database(res["path"]))
+-    if not check["ok"]:
+-        os.remove(res["path"])
+-        raise SystemExit(f"FATAL: downloaded database failed integrity_check: {check['results']}")
+-    return res
++    def check(path):
++        result = asyncio.run(verify_sqlite_database(path))
++        if not result["ok"]:
++            raise br.RemoteBackupError(
++                f"downloaded database failed integrity_check: {result['results']}")
++
++    # Runs before the file is installed, so a bad download never replaces --out.
++    return br.download_backup(cfg, key, out, force=force, validate=check)
+ 
+ 
+ def cmd_download(a):
+diff --git a/scripts/test_backup_remote_hardening.py b/scripts/test_backup_remote_hardening.py
+index 419da6b..43b9e86 100644
+--- a/scripts/test_backup_remote_hardening.py
++++ b/scripts/test_backup_remote_hardening.py
+@@ -537,6 +537,145 @@ class DownloadTempFileSafetyTests(_BucketCase):
+                 self.assertEqual(list(staging.iterdir()), [dest])
+ 
+ 
++def _make_rows(path, value):
++    Path(path).parent.mkdir(parents=True, exist_ok=True)
++    db = sqlite3.connect(path)
++    db.execute("CREATE TABLE t(v)")
++    db.executemany("INSERT INTO t VALUES (?)", [(value * 300,) for _ in range(200)])
++    db.commit()
++    return db
++
++
++def _leave_hot_journal(path):
++    """Leave the rollback journal a process killed mid-write would leave."""
++    db = _make_rows(path, "O")
++    db.execute("PRAGMA cache_size=1")
++    db.execute("BEGIN")
++    db.execute("UPDATE t SET v = v || 'x'")
++    journal = Path(f"{path}-journal")
++    saved = journal.read_bytes()
++    db.rollback()
++    db.close()
++    journal.write_bytes(saved)
++
++
++class RestoreSafetyTests(unittest.IsolatedAsyncioTestCase):
++    def setUp(self):
++        self.dir = Path(tempfile.mkdtemp(dir=_TMP.name))
++        self.live_db = self.dir / "live.db"
++        self.live_db.write_bytes(b"LIVE" * 16)
++        self.source = self.dir / "source.db"
++        _make_rows(self.source, "N").close()
++        self.dest = self.dir / "staging" / "out.db"
++        self.dest.parent.mkdir()
++
++    async def _restore(self, **kw):
++        return await restore_sqlite_database(
++            str(self.source), str(self.dest), confirm_stopped=True,
++            live_db_path=str(self.live_db), **kw)
++
++    def _values(self):
++        db = sqlite3.connect(self.dest)
++        try:
++            return db.execute("SELECT substr(v,1,1), COUNT(*) FROM t GROUP BY 1").fetchall()
++        finally:
++            db.close()
++
++    async def test_journal_tmp_symlinks_are_never_followed(self):
++        for suffix in ("", "-wal", "-shm", "-journal"):
++            with self.subTest(suffix=suffix):
++                target = Path(f"{self.live_db}{suffix}")
++                target.write_bytes(b"LIVE" * 16)
++                planted = Path(f"{self.dest}.restore-journal.json.tmp")
++                planted.symlink_to(target)
++                await self._restore(force=True)
++                self.assertEqual(target.read_bytes(), b"LIVE" * 16)
++                self.assertEqual(os.readlink(planted), str(target))
++                self.assertEqual(set(self.dest.parent.iterdir()), {self.dest, planted})
++                planted.unlink()
++
++    async def test_stale_hot_journal_is_not_applied_to_restored_database(self):
++        _leave_hot_journal(self.dest)
++        await self._restore(force=True)
++        self.assertEqual(self._values(), [("N", 200)])
++        self.assertEqual(list(self.dest.parent.iterdir()), [self.dest])
++
++    async def test_failed_replace_puts_old_database_and_journal_back(self):
++        _leave_hot_journal(self.dest)
++        journal = Path(f"{self.dest}-journal")
++        before = (self.dest.read_bytes(), journal.read_bytes())
++        real_replace = os.replace
++
++        def fail(src, dst):
++            if os.path.basename(src).startswith(".nilive-restore-"):
++                raise OSError("boom")
++            real_replace(src, dst)
++
++        with patch.object(os, "replace", fail), self.assertRaisesRegex(OSError, "boom"):
++            await self._restore(force=True)
++        self.assertEqual((self.dest.read_bytes(), journal.read_bytes()), before)
++
++    async def test_without_force_a_destination_created_mid_restore_is_kept(self):
++        real_fsync = os.fsync
++
++        def create(fd):
++            real_fsync(fd)
++            if not self.dest.exists():
++                self.dest.write_bytes(b"someone else")
++
++        with patch.object(os, "fsync", create), self.assertRaises(FileExistsError):
++            await self._restore()
++        self.assertEqual(self.dest.read_bytes(), b"someone else")
++        self.assertEqual(list(self.dest.parent.iterdir()), [self.dest])
++
++
++class CliDownloadKeepsPreviousTests(_BucketCase):
++    def _upload(self, name, data=None):
++        local = self.dir / name
++        if data is None:
++            _make_db(local, "from-bucket")
++        else:
++            local.write_bytes(data)
++        br.upload_backup(self.cfg, str(local))
++        return f"{self.cfg.backups_prefix}{name}.gz"
++
++    def _cli(self, key, out):
++        bucket_cli._download_and_check(self.cfg, key, str(out), True)
++
++    def test_force_keeps_previous_file_when_integrity_check_fails(self):
++        garbage = self._upload("nero_backup_20260101_000000_ab000001.db", b"not sqlite" * 200)
++        good = self._upload("nero_backup_20260102_000000_ab000002.db")
++
++        async def not_ok(path):
++            return {"ok": False, "results": ["row 1 missing from index"]}
++
++        for label, key, ctx in (
++                ("check raises", garbage, contextlib.nullcontext()),
++                ("check not ok", good,
++                 patch.object(bucket_cli, "verify_sqlite_database", not_ok))):
++            with self.subTest(label):
++                staging = Path(tempfile.mkdtemp(dir=self.dir))
++                out = _make_db(staging / "prev.db", "previous")
++                before = out.read_bytes()
++                with ctx, self.assertRaises(br.RemoteBackupError):
++                    self._cli(key, out)
++                self.assertEqual(out.read_bytes(), before)
++                self.assertEqual(list(staging.iterdir()), [out])
++
++    def test_stale_sidecar_beside_destination_is_refused_and_kept(self):
++        key = self._upload("nero_backup_20260101_000000_ab000001.db")
++        for suffix in ("-wal", "-journal"):
++            with self.subTest(suffix):
++                staging = Path(tempfile.mkdtemp(dir=self.dir))
++                out = _make_db(staging / "prev.db", "previous")
++                sidecar = Path(f"{out}{suffix}")
++                sidecar.write_bytes(b"stale")
++                before = out.read_bytes()
++                with self.assertRaisesRegex(br.RemoteBackupError, "sidecar"):
++                    self._cli(key, out)
++                self.assertEqual((out.read_bytes(), sidecar.read_bytes()), (before, b"stale"))
++
++
+ class MinFreeMbParsingTests(unittest.TestCase):
+     def test_parse_valid_and_invalid_values(self):
+         parse = backup_mod._parse_backup_min_free_mb
+diff --git a/utils/backup_remote.py b/utils/backup_remote.py
+index 0849998..38f79fc 100644
+--- a/utils/backup_remote.py
++++ b/utils/backup_remote.py
+@@ -420,13 +420,23 @@ def apply_retention(cfg: RemoteConfig, *, required_key: str, now: datetime | Non
+ 
+ 
+ # --------------------------------------------------------------------------- download
++def _refuse_stale_sidecars(out_path: str) -> None:
++    for sidecar in (out_path + "-wal", out_path + "-journal"):
++        if os.path.exists(sidecar) and os.path.getsize(sidecar) > 0:
++            raise RemoteBackupError(
++                f"SQLite sidecar next to the destination: {sidecar}; "
++                "move it aside or choose another destination")
++
++
+ def download_backup(cfg: RemoteConfig, key: str, out_path: str, *, force: bool = False,
+-                    live_db_path=None) -> dict:
++                    live_db_path=None, validate=None) -> dict:
+     """Fetch ``key``, verify transport + content checksums, gunzip to ``out_path``.
+     Writes via a private temp directory next to the destination; a failed call
+     installs nothing at ``out_path``. Without ``force`` an existing destination
+     is never overwritten, even one created during the download.
+-    SQLite integrity_check is the caller's next step.
++    ``validate(temp_path)`` runs before installing; if it raises, the existing
++    destination is left as it was. A non-empty ``-wal``/``-journal`` beside the
++    destination is refused, because SQLite would apply it to the new file.
+ 
+     ``out_path`` may never be the live database or a SQLite sidecar
+     (``-wal``/``-shm``/``-journal``) under any spelling/symlink, and
+@@ -444,6 +454,7 @@ def download_backup(cfg: RemoteConfig, key: str, out_path: str, *, force: bool =
+     exists_message = f"Destination exists: {out_path} (use force)"
+     if os.path.exists(out_path) and not force:
+         raise RemoteBackupError(exists_message)
++    _refuse_stale_sidecars(out_path)
+     parent = os.path.dirname(out_path)
+     os.makedirs(parent, exist_ok=True)
+     # A private (0700), randomly named directory per call: nobody can pre-plant
+@@ -475,9 +486,12 @@ def download_backup(cfg: RemoteConfig, key: str, out_path: str, *, force: bool =
+             os.fsync(fout.fileno())
+         if sha.hexdigest() != expected:
+             raise RemoteBackupError("Decompressed content does not match recorded SHA-256")
++        if validate is not None:
++            validate(db_tmp)
+         size = os.path.getsize(db_tmp)
+         # Re-check: the destination may have changed while we were downloading.
+         assert_destination_not_live_database(out_path, live_db_path=live_db_path)
++        _refuse_stale_sidecars(out_path)
+         if force:
+             os.replace(db_tmp, out_path)
+         else:
+diff --git a/utils/backup_restore.py b/utils/backup_restore.py
+index 95fd360..5db9504 100644
+--- a/utils/backup_restore.py
++++ b/utils/backup_restore.py
+@@ -116,10 +116,28 @@ def _fsync_directory(path: str) -> None:
+         os.close(fd)
+ 
+ 
++def _write_journal(journal: str, state: dict) -> None:
++    """Atomically write the restore journal via a unique O_EXCL temp file, so a
++    symlink planted at a predictable name is never followed."""
++    fd, tmp = tempfile.mkstemp(prefix=".nilive-journal-", suffix=".tmp",
++                               dir=os.path.dirname(journal))
++    try:
++        with os.fdopen(fd, "w", encoding="utf-8") as handle:
++            json.dump(state, handle)
++            handle.flush()
++            os.fsync(handle.fileno())
++        os.replace(tmp, journal)
++    finally:
++        try:
++            os.remove(tmp)
++        except FileNotFoundError:
++            pass
++
++
+ def _recover_interrupted_restore(dest: str) -> None:
+     """Roll back a process-killed restore before starting another one.
+ 
+-    Old main/WAL/SHM files are retained under a private rollback directory.
++    Old main/WAL/SHM/journal files are retained under a private rollback directory.
+     Recovery only runs when this destination has a matching journal; it never
+     guesses at another database's sidecars.
+     """
+@@ -133,7 +151,7 @@ def _recover_interrupted_restore(dest: str) -> None:
+         raise RuntimeError("Restore journal destination mismatch")
+     rollback_dir = state["rollback_dir"]
+     if state.get("phase") != "committed" and os.path.isdir(rollback_dir):
+-        for suffix in ("-wal", "-shm", ""):
++        for suffix in ("-wal", "-shm", "-journal", ""):
+             saved = os.path.join(rollback_dir, "main" + suffix)
+             if os.path.exists(saved):
+                 os.rename(saved, dest + suffix)
+@@ -150,10 +168,10 @@ async def restore_sqlite_database(source: str, destination: str, *,
+                                   force: bool = False,
+                                   confirm_stopped: bool = False,
+                                   live_db_path=None) -> dict:
+-    """Verify and restore with rollback files for main, WAL and SHM.
++    """Verify and restore with rollback files for main, WAL, SHM and journal.
+ 
+     Nothing at the destination is touched before both integrity checks pass.
+-    Immediately before replacement, all three old files are atomically moved
++    Immediately before replacement, all old files are atomically moved
+     (not deleted) into a rollback directory. Any pre-replace exception leaves
+     them in place; any replacement exception restores them. A JSON journal lets
+     the next invocation recover a process killed in that small critical window.
+@@ -201,18 +219,19 @@ async def restore_sqlite_database(source: str, destination: str, *,
+         with open(temp_path, "rb") as restored_file:
+             os.fsync(restored_file.fileno())
+ 
++        # Re-check: the destination may have changed while we were copying.
++        assert_destination_not_live_database(destination, live_db_path=live_db_path)
++        if not force and os.path.lexists(dest):
++            raise FileExistsError(f"Destination exists: {dest} (pass force=True to replace it)")
++
+         os.mkdir(rollback_dir, 0o700)
+         # Journal BEFORE the first rename: a kill between any two file moves is
+         # recoverable, and files not yet moved simply remain at the destination.
+         state = {"destination": dest, "rollback_dir": rollback_dir,
+                  "phase": "prepared"}
+-        with open(journal + ".tmp", "w", encoding="utf-8") as handle:
+-            json.dump(state, handle)
+-            handle.flush()
+-            os.fsync(handle.fileno())
+-        os.replace(journal + ".tmp", journal)
++        _write_journal(journal, state)
+         _fsync_directory(os.path.dirname(dest))
+-        for suffix in ("-wal", "-shm", ""):
++        for suffix in ("-wal", "-shm", "-journal", ""):
+             old = dest + suffix
+             if os.path.exists(old):
+                 saved = os.path.join(rollback_dir, "main" + suffix)
+@@ -224,11 +243,7 @@ async def restore_sqlite_database(source: str, destination: str, *,
+         # Once the new main file is durable, record that rollback is no longer
+         # desired before deleting any part of the old file set.
+         state["phase"] = "committed"
+-        with open(journal + ".tmp", "w", encoding="utf-8") as handle:
+-            json.dump(state, handle)
+-            handle.flush()
+-            os.fsync(handle.fileno())
+-        os.replace(journal + ".tmp", journal)
++        _write_journal(journal, state)
+         _fsync_directory(os.path.dirname(dest))
+         shutil.rmtree(rollback_dir)
+         os.remove(journal)
+@@ -236,9 +251,9 @@ async def restore_sqlite_database(source: str, destination: str, *,
+         return restored_check
+     except BaseException:
+         if not replaced:
+-            # Restore every old file, including destination WAL/SHM, even when
++            # Restore every old file, including destination sidecars, even when
+             # os.replace itself was the operation that failed.
+-            for suffix in ("-wal", "-shm", ""):
++            for suffix in ("-wal", "-shm", "-journal", ""):
+                 saved = os.path.join(rollback_dir, "main" + suffix)
+                 target = dest + suffix
+                 if os.path.exists(saved):
+-- 
+2.43.0
+
