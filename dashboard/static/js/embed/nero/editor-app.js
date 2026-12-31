@@ -3581,7 +3581,7 @@
         setJsonTab(state.jsonTab || 'import');
     }
 
-    function renderJsonReport(report, heading) {
+    function renderJsonReport(report, heading, warnings) {
         const box = $('json-report');
         box.textContent = '';
         if (!report) return;
@@ -3589,10 +3589,11 @@
         box.appendChild(title);
         const mappedCount = (report.mapped || []).length;
         box.appendChild(h('p', 'report-ok', mappedCount + ' part(s) imported.'));
+        (warnings || []).forEach(line => box.appendChild(h('p', 'report-warn', line)));
         const problems = (report.unmapped || []);
         const keptList = (report.kept || []);
         if (!problems.length && !keptList.length) {
-            box.appendChild(h('p', null, 'Everything in the document mapped onto an editor field.'));
+            if (mappedCount) box.appendChild(h('p', null, 'Everything in the document mapped onto an editor field.'));
             return;
         }
         if (problems.length) {
@@ -3617,27 +3618,29 @@
         }
     }
 
+    // A rejected import leaves the draft, the open dialog and the pasted text
+    // exactly as they were, and says why. Only a document with content is adopted.
     async function importJsonText(text) {
-        const parsed = L.parse(text);
-        if (!parsed.ok) {
+        const result = L.importText(text, { guildId: state.guildId });
+        if (!result.ok) {
             renderJsonReport(null);
-            $('json-report').appendChild(h('p', 'report-warn', parsed.error));
+            const box = $('json-report');
+            box.appendChild(h('p', 'report-warn', result.error));
+            const problems = (result.report && result.report.unmapped) || [];
+            if (problems.length) {
+                const list = h('ul');
+                problems.slice(0, 20).forEach(item => list.appendChild(h('li', null, item.where + ' — ' + item.why)));
+                box.appendChild(list);
+            }
+            box.appendChild(h('p', null, 'Your draft was not changed.'));
             return;
         }
-        const looksStudio = parsed.value.schema_version === 'nero-studio-v1' ||
-            Array.isArray(parsed.value.select_menus) || Array.isArray(parsed.value.buttons) ||
-            Array.isArray(parsed.value.embeds) || typeof parsed.value.content === 'string' ||
-            Array.isArray(parsed.value.action_select_menus);
-        const result = looksStudio
-            ? L.fromLegacy(parsed.value, { guildId: state.guildId })
-            : L.fromDiscord(parsed.value, { guildId: state.guildId });
-        if (!result.doc) {
-            renderJsonReport(null);
-            $('json-report').appendChild(h('p', 'report-warn', result.error || 'Nothing to import.'));
-            return;
-        }
-        await adoptDocument(result.doc, looksStudio ? 'Studio JSON imported' : 'Discord payload imported');
-        renderJsonReport(result.report, looksStudio ? 'Studio JSON import' : 'Discord payload import');
+        const count = result.doc.blocks.length;
+        await adoptDocument(result.doc, 'Imported ' + result.label + ' (' + count + ' block' + (count === 1 ? '' : 's') + ')');
+        renderJsonReport(result.report, 'Import: ' + result.label, result.warnings);
+        const clean = !result.warnings.length && !(result.report.unmapped || []).length &&
+            !(result.report.kept || []).length;
+        if (clean) closeDialog('json-dialog');
     }
 
     function jsonUploadFile(file) {

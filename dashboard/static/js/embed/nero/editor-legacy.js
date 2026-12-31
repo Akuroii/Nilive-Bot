@@ -16,6 +16,7 @@
      toLegacy(doc)              blocks  → legacy document
      fromLegacy(json, opts)     legacy  → blocks   (+ a report)
      fromDiscord(json, opts)    Discord message payload → blocks (+ report)
+     importText(text, opts)     pasted JSON → { ok, doc, report } or { ok: false, error } (never an empty doc)
      parse(text)                text    → {ok, value, error}
 
    Two rules the parity review demanded:
@@ -930,6 +931,118 @@
             item.where + ' — ' + item.why);
     }
 
+    // ── import: one front door for pasted JSON ───────────────────
+    // `importText` is what the JSON dialog calls. It never returns a document
+    // that holds nothing, so a caller that only adopts `doc` on `ok` cannot
+    // replace a draft with an empty one. Rejections say what was found.
+    const EMBED_KEYS = ['title', 'description', 'url', 'timestamp', 'color', 'footer',
+        'image', 'thumbnail', 'video', 'provider', 'author', 'fields'];
+    const V2_FLAG = 1 << 15;
+
+    function stripCodeFence(text) {
+        const trimmed = String(text == null ? '' : text).replace(/^\uFEFF/, '').trim();
+        const fenced = /^```[A-Za-z0-9_-]*[ \t]*\r?\n?([\s\S]*?)\r?\n?```$/.exec(trimmed);
+        return fenced ? fenced[1].trim() : trimmed;
+    }
+
+    function importFail(error) { return { ok: false, error: error }; }
+
+    function isV2Payload(value) {
+        if (typeof value.flags === 'number' && (value.flags & V2_FLAG)) return true;
+        return Array.isArray(value.components) &&
+            value.components.some(c => isPlainObject(c) && c.type !== undefined && c.type !== 1);
+    }
+
+    function isStudioShaped(value) {
+        return value.schema_version === 'nero-studio-v1' || Array.isArray(value.select_menus) ||
+            Array.isArray(value.buttons) || Array.isArray(value.action_select_menus);
+    }
+
+    function keyList(value) {
+        const keys = Object.keys(value);
+        return keys.length ? keys.slice(0, 8).join(', ') + (keys.length > 8 ? ', …' : '') : 'none (it is empty)';
+    }
+
+    /** text → { ok, kind, label, route: 'legacy'|'discord', value, warnings } or { ok: false, error } */
+    function classifyImport(text) {
+        const cleaned = stripCodeFence(text);
+        if (!cleaned) return importFail('The box is empty. Paste a message, an embed or a template first.');
+        let value;
+        try {
+            value = JSON.parse(cleaned);
+        } catch (error) {
+            return importFail('Invalid JSON: ' + error.message);
+        }
+        const warnings = [];
+
+        if (Array.isArray(value)) {
+            if (!value.length) return importFail('The list is empty.');
+            if (!value.every(isPlainObject)) return importFail('A list must contain embed objects only.');
+            return { ok: true, kind: 'embeds', label: 'list of embeds', route: 'discord',
+                value: { embeds: value }, warnings: warnings };
+        }
+        if (!isPlainObject(value)) {
+            return importFail('The JSON must be an object (a message, an embed or a template) or a list of embeds.');
+        }
+        if (isStudioShaped(value)) {
+            return { ok: true, kind: 'studio', label: 'template', route: 'legacy', value: value, warnings: warnings };
+        }
+
+        let data = value;
+        let kind = 'message';
+        let label = 'message';
+        if (Array.isArray(value.messages)) {
+            if (!value.messages.length) return importFail('This Discohook export has no messages.');
+            const first = value.messages[0];
+            data = isPlainObject(first) && isPlainObject(first.data) ? first.data : first;
+            if (!isPlainObject(data)) return importFail('The first message in this export is not an object.');
+            kind = 'discohook'; label = 'Discohook message';
+            if (value.messages.length > 1) {
+                warnings.push('Only the first of ' + value.messages.length + ' messages was imported.');
+            }
+        } else if (Array.isArray(value.backups)) {
+            return importFail('This is a Discohook backup file (backups). Open one backup in Discohook and paste that message’s JSON instead.');
+        } else if (isPlainObject(value.data) && value.content === undefined &&
+                   !Array.isArray(value.embeds) && !Array.isArray(value.components)) {
+            data = value.data; kind = 'discohook'; label = 'Discohook message';
+        } else if (isPlainObject(value.message) && value.content === undefined &&
+                   !Array.isArray(value.embeds) && !Array.isArray(value.components)) {
+            data = value.message;
+        }
+
+        if (isV2Payload(data)) {
+            return importFail('Components V2 messages cannot be imported yet. Your draft was not changed.');
+        }
+        const messageLike = typeof data.content === 'string' || Array.isArray(data.embeds) ||
+            Array.isArray(data.components);
+        if (messageLike) {
+            // Discord rows only map through the Discord reader; the template
+            // reader would keep them unchanged but show no buttons.
+            const route = Array.isArray(data.components) ? 'discord' : 'legacy';
+            return { ok: true, kind: kind, label: label, route: route, value: data, warnings: warnings };
+        }
+        if (EMBED_KEYS.some(key => data[key] !== undefined)) {
+            return { ok: true, kind: 'embed', label: 'embed', route: 'discord',
+                value: { embeds: [data] }, warnings: warnings };
+        }
+        return importFail('No message content found. Expected content, embeds, components or a single embed. ' +
+            'This JSON has: ' + keyList(data) + '.');
+    }
+
+    /** text → { ok: true, doc, report, kind, label, warnings } or { ok: false, error, report? } */
+    function importText(text, opts) {
+        const found = classifyImport(text);
+        if (!found.ok) return { ok: false, error: found.error, report: null };
+        const result = found.route === 'legacy' ? fromLegacy(found.value, opts) : fromDiscord(found.value, opts);
+        if (!result.doc) return { ok: false, error: result.error || 'Nothing to import.', report: result.report || null };
+        if (!result.doc.blocks.length) {
+            return { ok: false, report: result.report,
+                error: 'Nothing could be imported: this ' + found.label + ' has no text, embed or components the editor understands.' };
+        }
+        return { ok: true, doc: result.doc, report: result.report, kind: found.kind,
+            label: found.label, warnings: found.warnings };
+    }
+
     root.NeroLegacy = {
         STYLE_TO_COLOR: STYLE_TO_COLOR,
         COLOR_TO_STYLE: COLOR_TO_STYLE,
@@ -937,6 +1050,7 @@
         fromLegacy: fromLegacy,
         fromDiscord: fromDiscord,
         parse: parse,
+        classifyImport: classifyImport, importText: importText, stripCodeFence: stripCodeFence,
         reportLines: reportLines,
         diffLegacy: diffLegacy,
         canonicalDocument: canonicalDocument,
