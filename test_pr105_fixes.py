@@ -114,10 +114,15 @@ class ShopNegativeValidationTests(unittest.TestCase):
     post = phase1_api.ListingApiTests.post
 
     def test_invalid_product_combinations_do_not_mutate_database(self):
+        # `type='custom', role_id=...` used to be listed here as invalid; it
+        # is a VALID combination since the merged role-linked Shop Item
+        # feature (b9b9506): an Item may carry an optional linked role. It
+        # was removed as an obsolete expectation, not as a weakened check —
+        # every remaining case still must be refused with 400 and must not
+        # mutate any store.
         cases = [
             dict(type='title', duration_hours=2),
             dict(type='title', xp_boost_multiplier=2),
-            dict(type='custom', role_id=5),
             dict(type='custom', xp_boost_multiplier=2),
             dict(type='potion', role_id=5, xp_boost_multiplier=2, duration_hours=2),
             dict(type='color', role_id=5, xp_boost_multiplier=2),

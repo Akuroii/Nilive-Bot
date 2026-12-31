@@ -18,8 +18,11 @@ def entry(name, key, *, item_type='custom', timed=False, category=None):
 
 class SixTabTests(unittest.IsolatedAsyncioTestCase):
     async def test_six_tabs_fit_discord_rows_and_history_has_no_select(self):
+        # TAB_ORDER grew the approved Prestige tab (PR #150); keep the
+        # explicit expectation independent of wallet.TAB_ORDER itself.
         tabs = [wallet.TAB_ITEMS, wallet.TAB_COLORS, wallet.TAB_POTIONS,
-                wallet.TAB_TITLES, wallet.TAB_EQUIPPED, wallet.TAB_HISTORY]
+                wallet.TAB_TITLES, wallet.TAB_PRESTIGE, wallet.TAB_EQUIPPED,
+                wallet.TAB_HISTORY]
         for tab in tabs:
             view = wallet.InventoryView(1, 2, tab, [], None, None, 1, 3)
             buttons = [x for x in view.children if isinstance(x, wallet.InventoryTabButton)]

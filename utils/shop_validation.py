@@ -177,11 +177,29 @@ def shop_input(data):
         except (TypeError, ValueError, OverflowError):
             raise ShopValidationError("Effect multiplier must be a finite nonnegative number.") from None
     result["xp_boost_multiplier"] = multiplier
+    # An effect multiplier is consumed ONLY by the Potion and XP Boost
+    # purchase paths (cogs/shop.py `_deliver_purchase_effects`); every other
+    # type stores it as inert configuration an admin could mistake for an
+    # active effect. Refuse it on submit instead of persisting a field that
+    # never fires. (Stored legacy values are cleared, not re-validated, by
+    # the dashboard form, which always sends the key — null for other types.)
+    if multiplier is not None and kind not in {"potion", "xp_boost"}:
+        raise ShopValidationError(
+            "Effect multiplier is only valid for Potion and XP Boost products.")
     if kind in {"potion", "xp_boost"}:
         if multiplier is None or multiplier <= 1:
             raise ShopValidationError("Effect multiplier must be greater than 1.")
         if result["duration_hours"] is None:
             raise ShopValidationError("Effect duration must be positive.")
+    # A stored `role_id` is only ever read by the Role, Temp-Role, Colour and
+    # role-linked Item delivery paths; on Potion/Title/Prestige/XP Boost it is
+    # inert configuration. Refuse it on submit (the dashboard form already
+    # sends null for those types, so an edit clears a legacy value instead of
+    # re-validating it).
+    if (result["role_id"] is not None
+            and kind not in {"role", "temp_role", "color", "custom"}):
+        raise ShopValidationError(
+            "A role ID is only valid for Role, Colour and Item products.")
     if kind in {"role", "temp_role", "color"} and result["role_id"] is None:
         raise ShopValidationError("A role item requires a role ID.")
     if kind == "temp_role" and result["duration_hours"] is None:
