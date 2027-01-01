@@ -44,18 +44,12 @@ let rows;
 try {
     rows = JSON.parse(text);
 } catch (error) {
-    console.error('Input is not valid JSON: ' + error.message);
+    console.error('Input is not valid JSON.');
     process.exit(2);
 }
 if (!Array.isArray(rows)) {
     console.error('Input must be a JSON array of rows.');
     process.exit(2);
-}
-
-function shorten(value) {
-    const text = JSON.stringify(value);
-    if (text === undefined) return 'removed';
-    return text.length > 90 ? text.slice(0, 87) + '…' : text;
 }
 
 const report = [];
@@ -67,8 +61,8 @@ rows.forEach((entry, index) => {
         bytes: entry && typeof entry.data === 'string' ? entry.data.length : 0,
         shape: 'wrapped',
         ok: false,
-        differences: [],
-        blocked: [],
+        differences: null,
+        blocked: 0,
         kept: 0,
         error: null,
     };
@@ -79,7 +73,7 @@ rows.forEach((entry, index) => {
     try {
         stored = typeof entry.data === 'string' ? JSON.parse(entry.data) : entry.data;
     } catch (error) {
-        result.error = 'the row is not valid JSON: ' + error.message;
+        result.error = 'the row is not valid JSON';
         report.push({ label: label, result: result });
         return;
     }
@@ -96,21 +90,20 @@ rows.forEach((entry, index) => {
 
     const loaded = L.fromLegacy(wrapped, { guildId: result.guild_id, row: stored, shape: result.shape });
     if (!loaded.doc) {
-        result.error = loaded.error || 'the editor could not read the row';
+        result.error = 'the editor could not read the row';
         report.push({ label: label, result: result });
         return;
     }
     const out = L.toLegacy(loaded.doc);
-    result.differences = L.diffLegacy(stored, out).map(diff => ({
-        path: diff.path,
-        kind: diff.kind,
-        before: diff.kind === 'added' ? undefined : diff.before,
-        after: diff.kind === 'removed' ? undefined : diff.after,
-    }));
-    result.blocked = (loaded.report.unmapped || []).filter(u => u.blocking)
-        .map(u => ({ where: u.where, why: u.why }));
+    // Counts only: the report must never carry what a template says.
+    const counts = { removed: 0, changed: 0, added: 0 };
+    L.diffLegacy(stored, out).forEach(diff => {
+        counts[diff.kind === 'removed' || diff.kind === 'added' ? diff.kind : 'changed'] += 1;
+    });
+    result.differences = counts;
+    result.blocked = (loaded.report.unmapped || []).filter(u => u.blocking).length;
     result.kept = (loaded.report.kept || []).length;
-    result.ok = result.differences.length === 0 && result.blocked.length === 0;
+    result.ok = !counts.removed && !counts.changed && !counts.added && !result.blocked;
     report.push({ label: label, result: result });
 });
 
@@ -137,18 +130,9 @@ report.forEach(item => {
         return;
     }
     failed += 1;
-    console.log(item.label + '  DIFF  ' + r.shape);
-    r.differences.forEach(diff => {
-        if (diff.kind === 'removed') {
-            console.log('    - ' + diff.path + '  REMOVED  was ' + shorten(diff.before));
-        } else if (diff.kind === 'added') {
-            console.log('    + ' + diff.path + '  ADDED    ' + shorten(diff.after));
-        } else {
-            console.log('    ~ ' + diff.path + '  CHANGED  ' + shorten(diff.before) +
-                '  →  ' + shorten(diff.after));
-        }
-    });
-    r.blocked.forEach(item => console.log('    ! ' + item.where + '  ' + item.why));
+    const d = r.differences;
+    console.log(item.label + '  DIFF  ' + r.shape + '  (' + d.removed + ' removed, ' + d.changed +
+        ' changed, ' + d.added + ' added, ' + r.blocked + ' blocking)');
 });
 console.log('');
 console.log(report.length + ' row(s) checked, ' + (report.length - failed) + ' survive, ' + failed + ' would change');

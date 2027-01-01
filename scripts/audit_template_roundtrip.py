@@ -29,15 +29,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 NODE_HELPER = ROOT / "scripts" / "roundtrip_rows.js"
-DEFAULT_DB = os.getenv("DATABASE_PATH", "/app/data/nero.db")
 
 
 def parse_args(argv):
     parser = argparse.ArgumentParser(
         description="Check that every saved template survives the new editor's load → save round trip.",
     )
-    parser.add_argument("--db", default=DEFAULT_DB,
-                        help=f"database to inspect (default: {DEFAULT_DB}); it is never written to")
+    parser.add_argument("--db", required=True,
+                        help="a COPY of the database; it is never written to")
     parser.add_argument("--guild", default=None,
                         help="only check rows for this guild id")
     parser.add_argument("--name", default=None,
