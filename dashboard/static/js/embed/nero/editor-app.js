@@ -1386,12 +1386,24 @@
         });
     }
 
+    // Names for <@&role> and <#channel> in the preview, from the server's own
+    // lists (the same ones the pickers use). Unknown ids fall back to the id.
+    function mentionLookups() {
+        const guild = D.guildById(state.guildId) || {};
+        const roles = {};
+        const channels = {};
+        (guild.roles || []).forEach(role => { roles[role.id] = { name: role.name, color: role.color }; });
+        (guild.channels || []).forEach(channel => { channels[channel.id] = { name: channel.name }; });
+        return { roles: roles, channels: channels };
+    }
+
     function renderPreview() {
         const payload = D.toPayload(state.doc);
         state.payload = payload;
         P.render($('preview'), payload, {
             attachmentUrls: attachmentUrlMap(),
             revealed: state.revealed,
+            lookups: mentionLookups(),
         });
         hideSimCard();
         state.simClaimed = new Set();

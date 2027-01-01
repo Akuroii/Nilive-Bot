@@ -45,9 +45,33 @@
         return box;
     }
 
+    // Role and channel names for <@&id> and <#id>. Set by render() for the
+    // duration of one synchronous render, like the spoiler set below; an id that
+    // is not listed still shows as its id, exactly as before.
+    let currentLookups = {};
+
+    // The shared markdown module writes a role colour straight into a style
+    // attribute, so only a plain #rrggbb may get through; names stay text.
+    function cleanLookups(lookups) {
+        const clean = { roles: {}, channels: {} };
+        if (!lookups) return clean;
+        Object.keys(lookups.roles || {}).forEach(id => {
+            const role = lookups.roles[id] || {};
+            clean.roles[id] = {
+                name: String(role.name == null ? id : role.name),
+                color: /^#[0-9a-f]{6}$/i.test(role.color || '') ? role.color : null,
+            };
+        });
+        Object.keys(lookups.channels || {}).forEach(id => {
+            const channel = lookups.channels[id] || {};
+            clean.channels[id] = { name: String(channel.name == null ? id : channel.name) };
+        });
+        return clean;
+    }
+
     function renderMarkup(text, context) {
         if (!text) return '';
-        if (md) return md.render(text, { context: context }).html;
+        if (md) return md.render(text, { context: context, lookups: currentLookups }).html;
         return String(text).replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
     }
 
@@ -370,6 +394,7 @@
         // Revealed spoilers survive a re-render (an autosave re-renders the
         // preview; a spoiler the reader opened must stay open).
         revealedSpoilers = options.revealed instanceof Set ? options.revealed : new Set();
+        currentLookups = cleanLookups(options.lookups);
         mount.textContent = '';
         const message = h('div', 'dc-message');
 
