@@ -4,10 +4,13 @@
    Message editor — the new editor, at /embed-builder/preview (page shell only).
 
    The block-list editor, rendered inside the real dashboard shell. It sits
-   behind the same permission as /embed-builder, which stays the default until
-   the owner accepts this one. It sends nothing and writes no database row of
-   its own: drafts live in the browser's IndexedDB, per (guild, format), and
-   templates go through the existing /api/embedbuilder/template routes.
+   behind the same permission as /embed-builder (require_page("embedbuilder"),
+   see the route in dashboard/app.py), and /embed-builder stays the default
+   until the owner accepts this one. Drafts live in the browser's IndexedDB,
+   per (guild, format). Everything else goes through the existing routes:
+   /api/embedbuilder/* (templates, Action Sets, upload-limit and send, all
+   owner-level) and /api/guild/roles|channels|emojis. Classic messages can be
+   sent from here; Components V2 cannot be sent yet.
 
    What lives here and nowhere else:
      * the mount point + the page-module declaration
@@ -18,16 +21,12 @@
        css/nero-editor.css, so the editor's own tokens and element rules
        (`*`, `h1`, `.btn`, `.field`) cannot restyle the dashboard around it.
        A preview must not change the shell it is previewed in.
-     * the guild the draft namespace is keyed by, server-rendered: the real
-       session guild when signed in (the same value the two existing builder
-       routes use), otherwise a fixed preview guild, so nothing real is read.
+     * the guild the draft namespace is keyed by, server-rendered from the
+       session (the same value the two existing builder routes use).
 
-   Access: PUBLIC ON PURPOSE, and this is the only page in the app that is.
-   The route exists so the editor can be opened by URL and reviewed without a
-   Discord OAuth round-trip; it reads no database row without a session, sends
-   nothing and stores nothing. When the editor replaces /embed-builder, the
-   route must be moved behind require_page("embedbuilder") again — see the
-   route comment in dashboard/app.py and docs/nero-editor/README.md.
+   Access: the same as /embed-builder. The route is wrapped in
+   require_page("embedbuilder"), so a visitor without a session is redirected
+   to /login and never sees this page (tests/test_editor_route_guard.py).
    ═══════════════════════════════════════════════════════════════════════ #}
 
 {% block title %}Embed Builder{% endblock %}

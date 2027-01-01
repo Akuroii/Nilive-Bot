@@ -18,8 +18,11 @@
    restyle the dashboard it is being previewed in. Every query below goes
    through `root` (the shadow root), never `document`.
 
-   Nothing here sends, fetches or touches the database. Drafts live in
-   IndexedDB per (guild, format) through editor-draft.js.
+   Drafts live in IndexedDB per (guild, format) through editor-draft.js.
+   Everything else goes through the dashboard's own routes: roles/channels/
+   emojis, templates and Action Sets, upload-limit, and Send. Send posts a
+   Classic message to /api/embedbuilder/send; Components V2 is not sent yet
+   (sendBlocker() below says so).
    ═══════════════════════════════════════════════════════════════ */
 (function () {
     'use strict';

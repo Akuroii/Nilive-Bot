@@ -1460,9 +1460,10 @@ def embed_builder_v2():
 # It is a normal page: the same permission as /embed-builder, the same
 # session, the same server. It reads roles and channels from
 # /api/guild/roles and /api/guild/channels — the two endpoints the old page
-# already calls — so it holds no fixture data of its own. It has no send
-# route and writes no database rows: the draft lives in this browser, and
-# templates go through the existing /api/embedbuilder/template routes.
+# already calls — so it holds no fixture data of its own. It has no routes or
+# tables of its own: the draft lives in this browser, and templates, Action
+# Sets, uploads and Send all use the existing /api/embedbuilder routes (Send
+# posts Classic messages only; Components V2 is not sent yet).
 #
 # When the owner accepts it, this becomes /embed-builder and the old page
 # retires (see docs/nero-editor/README.md).
