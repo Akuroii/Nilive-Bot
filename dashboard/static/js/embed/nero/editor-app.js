@@ -4252,7 +4252,7 @@
         try {
             const [guild, app] = await Promise.all([
                 apiJson('/api/guild/emojis').catch(() => ({ results: [] })),
-                apiJson(API + '/app-emojis').catch(() => ({ results: [] })),
+                apiJson('/api/app-emojis').catch(() => ({ results: [] })),
             ]);
             state.customEmoji = []
                 .concat((guild.results || []).map(e => ({
