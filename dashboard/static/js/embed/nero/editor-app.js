@@ -4251,6 +4251,43 @@
         if (insertSnippet(text)) NP.close();
     }
 
+    const FREQUENT_KEY = 'nero_eb_freq_emoji'; // Classic's key, so its list carries over
+
+    function frequentEmoji() {
+        try {
+            const list = JSON.parse(localStorage.getItem(FREQUENT_KEY) || '[]');
+            return Array.isArray(list) ? list.filter(item => item && item.token) : [];
+        } catch (error) {
+            return [];
+        }
+    }
+
+    function bumpEmoji(button) {
+        const token = button.dataset.emoji;
+        const img = button.querySelector('img');
+        const list = frequentEmoji();
+        const found = list.find(item => item.token === token);
+        if (found) found.count += 1;
+        else list.push(img ? { token, img: img.getAttribute('src'), name: button.title, count: 1 }
+            : { token, char: token, name: '', count: 1 });
+        list.sort((a, b) => b.count - a.count);
+        try { localStorage.setItem(FREQUENT_KEY, JSON.stringify(list.slice(0, 16))); } catch (error) { /* full or blocked */ }
+    }
+
+    function showEmojiHover(button) {
+        const bar = $('emoji-hover');
+        bar.textContent = '';
+        if (!button) { bar.textContent = 'Pick an emoji…'; return; }
+        const img = button.querySelector('img');
+        if (img) {
+            const big = img.cloneNode();
+            big.className = 'emoji-hover-img';
+            bar.append(big, h('span', null, ':' + button.title.replace(/:/g, '') + ':'));
+        } else {
+            bar.appendChild(h('span', 'emoji-hover-char', button.dataset.emoji));
+        }
+    }
+
     function renderEmojiGrid(filter) {
         const grid = $('emoji-grid');
         grid.textContent = '';
@@ -4273,6 +4310,9 @@
             }
             grid.appendChild(button);
         };
+        if (!needle) {
+            frequentEmoji().forEach(item => add(item.name || item.token, item.token, 'frequently used', item.img));
+        }
         UNICODE_EMOJI.forEach(entry => add(entry[0], entry[0], entry[1]));
         (state.customEmoji || []).forEach(emoji => {
             const markdown = '<' + (emoji.animated ? 'a' : '') + ':' + emoji.name + ':' + emoji.id + '>';
@@ -4748,9 +4788,14 @@
         listen($('emoji-search'), 'input', event => renderEmojiGrid(event.target.value));
         listen($('emoji-grid'), 'click', event => {
             const button = event.target.closest('[data-emoji]');
-            if (button) insertSnippet(button.dataset.emoji);
+            if (button && insertSnippet(button.dataset.emoji)) bumpEmoji(button);
         });
         listen($('emoji-raw-import'), 'click', importEmoji);
+        listen($('emoji-grid'), 'mouseover', event => {
+            const button = event.target.closest('[data-emoji]');
+            if (button) showEmojiHover(button);
+        });
+        listen($('emoji-grid'), 'mouseleave', () => showEmojiHover(null));
         listen($('emoji-external'), 'click', showExternalEmoji);
         listen($('emoji-raw-insert'), 'click', () => {
             const value = ($('emoji-raw').value || '').trim();
