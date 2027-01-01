@@ -3544,6 +3544,58 @@
         await loadActionSets();
     }
 
+    // The Classic builder keeps its draft in its own database. Read only:
+    // nothing here writes to or removes it.
+    async function readClassicDraft() {
+        try {
+            if (indexedDB.databases &&
+                !(await indexedDB.databases()).some(db => db.name === 'nero_embedbuilder')) return null;
+            const db = await new Promise((resolve, reject) => {
+                const request = indexedDB.open('nero_embedbuilder');
+                request.onupgradeneeded = () => request.transaction.abort();
+                request.onsuccess = () => resolve(request.result);
+                request.onerror = () => reject(request.error);
+            });
+            try {
+                if (!db.objectStoreNames.contains('draft')) return null;
+                const draft = await new Promise((resolve, reject) => {
+                    const request = db.transaction('draft').objectStore('draft').get('composer');
+                    request.onsuccess = () => resolve(request.result);
+                    request.onerror = () => reject(request.error);
+                });
+                const filled = draft && (draft.content || ['buttons', 'selectMenus', 'actionSelectMenus', 'attachments']
+                    .some(key => (draft[key] || []).length) ||
+                    window.EmbedComposer.cleanEmbedsForPayload(draft.embeds || []).length);
+                return filled ? draft : null;
+            } finally {
+                db.close();
+            }
+        } catch (error) {
+            return null;
+        }
+    }
+
+    async function importClassicDraft() {
+        const draft = await readClassicDraft();
+        if (!draft) { toast('No Classic draft found in this browser.'); return; }
+        const legacy = {
+            content: draft.content || '',
+            embeds: window.EmbedComposer.cleanEmbedsForPayload(draft.embeds || []),
+            buttons: draft.buttons || [],
+            select_menus: draft.selectMenus || [],
+            action_select_menus: draft.actionSelectMenus || [],
+            action_sets: draft.portableActionSets || [],
+            panel_config: draft.panelConfig || {},
+        };
+        const doc = L.fromLegacy(legacy, { guildId: state.guildId }).doc;
+        const files = (draft.attachments || []).filter(a => a.blob)
+            .map(a => new File([a.blob], a.name, { type: a.type }));
+        const block = files.length ? D.makeBlock('attachments', {}) : null;
+        if (block) doc.blocks.push(block);
+        await adoptDocument(doc, 'Classic draft imported');
+        if (block) await addFiles(block.id, files);
+    }
+
     async function loadTemplate() {
         const name = $('template-select').value;
         if (!name) {
@@ -4602,6 +4654,9 @@
         listen($('actionsets-btn'), 'click', () => { closeMenus(); openActionSets(); });
         listen($('as-add-action'), 'click', addActionDraft);
         listen($('as-import'), 'click', importDraftActionSets);
+        listen($('portable-import'), 'click', importDraftActionSets);
+        listen($('classic-draft-btn'), 'click', importClassicDraft);
+        readClassicDraft().then(draft => { $('classic-draft-btn').hidden = !draft; });
         listen($('as-save'), 'click', saveActionSet);
         listen($('as-new'), 'click', () => { editActionSet(null); $('as-status').textContent = 'New Action Set'; $('as-name').focus(); });
 
