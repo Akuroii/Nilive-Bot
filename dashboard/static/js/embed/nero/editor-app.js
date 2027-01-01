@@ -514,6 +514,15 @@
         pick.appendChild(icon('file'));
         pick.appendChild(h('span', null, 'Choose files'));
         wrap.appendChild(pick);
+        wrap.appendChild(h('p', 'hint', 'or drop files here'));
+        wrap.addEventListener('dragover', event => {
+            if (Array.from(event.dataTransfer.types).indexOf('Files') !== -1) event.preventDefault();
+        });
+        wrap.addEventListener('drop', event => {
+            if (!event.dataTransfer.files.length) return;
+            event.preventDefault();
+            addFiles(block.id, event.dataTransfer.files);
+        });
 
         const usage = h('p', 'counter');
         usage.dataset.attachUsage = block.id;
