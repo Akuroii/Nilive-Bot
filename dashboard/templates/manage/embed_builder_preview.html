@@ -49,7 +49,7 @@
      data-page-module="nero-editor-preview"
      data-guild-id="{{ guild_id or '' }}"
      data-guild-name="{{ guild_name or '' }}"
-     data-page-script="{{ url_for('static', filename='js/embed/discord-markdown.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-doc.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-legacy.js', v='20270101') }} {{ url_for('static', filename='js/embed/nero/editor-starters.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-preview.js', v='20270102') }} {{ url_for('static', filename='js/embed/nero/editor-panel.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-draft.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-app.js', v='20270102') }}">
+     data-page-script="{{ url_for('static', filename='js/embed/discord-markdown.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-doc.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-legacy.js', v='20270101') }} {{ url_for('static', filename='js/embed/nero/editor-starters.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-preview.js', v='20270103') }} {{ url_for('static', filename='js/embed/nero/editor-panel.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-draft.js', v='20261228') }} {{ url_for('static', filename='js/embed/nero/editor-app.js', v='20270103') }}">
     <template id="nero-editor-shell">
         <link rel="stylesheet" href="{{ url_for('static', filename='css/nero-editor.css', v='20261228') }}">
 
@@ -339,11 +339,14 @@
             </div>
             <div class="panel-scroll">
                 <div class="emoji-grid" id="emoji-grid" role="listbox" aria-label="Emoji"></div>
+                <button type="button" class="btn ghost small" id="emoji-external">Show emojis from other servers</button>
                 <p class="dialog-status" id="emoji-status" role="status" aria-live="polite"></p>
                 <div class="panel-row">
                     <input id="emoji-raw" class="input" placeholder="<:name:123456789012345678>"
                            aria-label="Emoji ID or markdown">
                     <button type="button" class="btn secondary small" id="emoji-raw-insert">Insert</button>
+                    <button type="button" class="btn secondary small" id="emoji-raw-import"
+                            title="Copy this emoji into the bot's application emojis, then insert it">Import</button>
                 </div>
             </div>
         </section>
@@ -417,6 +420,7 @@
             <form method="dialog" class="dialog-card wide">
                 <h2 id="as-title">Action Sets</h2>
                 <p class="hint" id="as-note"></p>
+                <button type="button" class="btn secondary small" id="as-import" hidden></button>
                 <div id="as-list" class="as-list"></div>
                 <div class="as-form">
                     <label class="field">

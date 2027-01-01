@@ -71,7 +71,7 @@
 
     function renderMarkup(text, context) {
         if (!text) return '';
-        if (md) return md.render(text, { context: context, lookups: currentLookups }).html;
+        if (md) return renderTimes(md.render(text, { context: context, lookups: currentLookups }).html);
         return String(text).replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
     }
 
@@ -152,6 +152,34 @@
         });
         flush();
         return blocks.join('');
+    }
+
+    // <t:unix:style> as Discord shows it, in the viewer's locale. Left alone
+    // inside code, where Discord does not render it either.
+    const TIME_STYLES = {
+        t: { timeStyle: 'short' }, T: { timeStyle: 'medium' },
+        d: { dateStyle: 'short' }, D: { dateStyle: 'long' },
+        f: { dateStyle: 'long', timeStyle: 'short' }, F: { dateStyle: 'full', timeStyle: 'short' },
+    };
+    const UNITS = [['year', 31536000], ['month', 2592000], ['day', 86400], ['hour', 3600], ['minute', 60], ['second', 1]];
+
+    function formatTime(unix, style) {
+        const date = new Date(unix * 1000);
+        if (isNaN(date.getTime())) return null;
+        if (style === 'R') {
+            const delta = unix - Date.now() / 1000;
+            const unit = UNITS.find(u => Math.abs(delta) >= u[1]) || UNITS[5];
+            return new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' }).format(Math.round(delta / unit[1]), unit[0]);
+        }
+        return new Intl.DateTimeFormat(undefined, TIME_STYLES[style || 'f']).format(date);
+    }
+
+    function renderTimes(html) {
+        return html.split(/(<(?:code|pre)\b[\s\S]*?<\/(?:code|pre)>)/).map((part, i) => i % 2 ? part :
+            part.replace(/&lt;t:(-?\d{1,13})(?::([tTdDfFR]))?&gt;/g, (match, unix, style) => {
+                const text = formatTime(Number(unix), style);
+                return text === null ? match : '<span class="eb-mention">' + text.replace(/[<>&]/g, '') + '</span>';
+            })).join('');
     }
 
     // A timestamp is stored as ISO text; show it the way Discord does

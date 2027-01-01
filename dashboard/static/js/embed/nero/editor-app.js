@@ -33,6 +33,7 @@
     const P = window.NeroPreview;
 
     const SAVE_DELAY = 700;
+    const CONTEXT_TIMEOUT = 8000; // boot must not wait forever on Discord lookups
     const API = '/api/embedbuilder';
     const HISTORY_LIMIT = 60;
     const HISTORY_COALESCE_MS = 900;
@@ -1100,7 +1101,7 @@
         const map = {};
         D.attachmentsOf(state.doc).forEach(file => {
             const url = state.urls.get(file.assetId);
-            if (url) map[file.name] = url;
+            if (url) map['attachment://' + file.name] = url;
         });
         return map;
     }
@@ -1408,12 +1409,36 @@
             revealed: state.revealed,
             lookups: mentionLookups(),
         });
+        renderLooseFiles();
         hideSimCard();
         state.simClaimed = new Set();
         $('payload-json').textContent = JSON.stringify(payload, null, 2);
         $('payload-meta').textContent = payload.components
             ? D.v2Budget(payload).components + ' components · ' + D.v2Budget(payload).textChars + ' text characters'
             : (payload.embeds || []).length + ' embeds · ' + (payload.components || []).length + ' action rows';
+    }
+
+    // Files no embed points at are posted under the message, so preview them.
+    // V2 files appear only where a block places them.
+    function renderLooseFiles() {
+        if (state.doc.format === 'v2') return;
+        const used = JSON.stringify(state.payload);
+        const files = sendFiles().filter(file => used.indexOf('attachment://' + file.name) === -1);
+        if (!files.length) return;
+        const urls = attachmentUrlMap();
+        const strip = h('div', 'dc-files');
+        files.forEach(file => {
+            const url = urls['attachment://' + file.name];
+            if (url && /^image\//.test(file.mime)) {
+                const img = h('img', 'dc-image');
+                img.src = url;
+                img.alt = file.name;
+                strip.appendChild(img);
+            } else {
+                strip.appendChild(h('div', 'dc-embed', '\uD83D\uDCCE ' + file.name + ' \u00B7 ' + formatBytes(file.size)));
+            }
+        });
+        $('preview').appendChild(strip);
     }
 
     function renderBudget() {
@@ -2558,6 +2583,9 @@
     }
 
     function renderActionSetsList() {
+        const unsaved = unsavedActionSets().length;
+        $('as-import').hidden = !unsaved;
+        $('as-import').textContent = 'Save ' + unsaved + ' from this draft to the server';
         const list = $('as-list');
         if (!list) return;
         list.textContent = '';
@@ -3053,8 +3081,8 @@
         let problem = null;
         try {
             const [rolesResponse, channelsResponse] = await Promise.all([
-                fetch('/api/guild/roles', { credentials: 'same-origin', headers: { Accept: 'application/json' } }),
-                fetch('/api/guild/channels?threads=1', { credentials: 'same-origin', headers: { Accept: 'application/json' } }),
+                fetch('/api/guild/roles', { credentials: 'same-origin', headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(CONTEXT_TIMEOUT) }),
+                fetch('/api/guild/channels?threads=1', { credentials: 'same-origin', headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(CONTEXT_TIMEOUT) }),
             ]);
             if (rolesResponse.ok) roles = (await rolesResponse.json()).results || [];
             if (channelsResponse.ok) channels = (await channelsResponse.json()).results || [];
@@ -3471,6 +3499,51 @@
         templateStatus('Put back the kept copy of “' + name + '”.', 'ok');
     }
 
+    // Action Sets that came with a template or JSON but do not exist on this
+    // server. /send refuses a menu that points at one.
+    function unsavedActionSets() {
+        const known = new Set(state.actionSets.map(set => set.id));
+        return (state.doc.actionSets || []).filter(set => !known.has(set.id));
+    }
+
+    async function importDraftActionSets() {
+        const button = $('as-import');
+        button.disabled = true;
+        const remap = new Map();
+        try {
+            for (const set of unsavedActionSets()) {
+                const data = await apiJson(API + '/action-sets', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        name: set.name,
+                        actions: (set.actions || []).map(a => ({
+                            type: 'send_message', message: a.message || '',
+                            public: a.public === true, allow_role_mentions: a.allowRoleMentions === true,
+                        })),
+                    }),
+                });
+                remap.set(set.id, data.action_set.id);
+            }
+        } catch (error) {
+            toast('Could not save an Action Set: ' + apiErrorText(error));
+        } finally {
+            button.disabled = false;
+        }
+        if (remap.size) {
+            pushHistory('import-sets');
+            state.doc.actionSets.forEach(set => { if (remap.has(set.id)) set.id = remap.get(set.id); });
+            walkBlocks(state.doc.blocks, block => {
+                (block.options || []).concat(block.buttons || []).forEach(item => {
+                    if (remap.has(item.actionSetId)) item.actionSetId = remap.get(item.actionSetId);
+                });
+            });
+            renderBlocks();
+            commit();
+        }
+        await loadActionSets();
+    }
+
     async function loadTemplate() {
         const name = $('template-select').value;
         if (!name) {
@@ -3562,6 +3635,11 @@
         commit();
         await saveNow();
         if (label) toast(label);
+        if (state.doc.actionSets.length) {
+            await loadActionSets();
+            const count = unsavedActionSets().length;
+            if (count) toast(count + ' Action Set(s) are not saved on this server yet: open Action Sets to save them.');
+        }
     }
 
     // ── JSON bridge ──────────────────────────────────────────────
@@ -4115,6 +4193,47 @@
         });
     }
 
+    async function importEmoji() {
+        const raw = $('emoji-raw').value.trim();
+        if (!raw) { $('emoji-status').textContent = 'Paste an emoji ID or <:name:id> first.'; return; }
+        const button = $('emoji-raw-import');
+        button.disabled = true;
+        try {
+            const data = await apiJson('/api/app-emojis/import', {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ raw: raw }),
+            });
+            state.customEmoji = null; // reload on next open so it is listed
+            insertSnippet('<' + (data.animated ? 'a' : '') + ':' + data.name + ':' + data.id + '>');
+            $('emoji-raw').value = '';
+            $('emoji-status').textContent = 'Imported and inserted.';
+        } catch (error) {
+            $('emoji-status').textContent = 'Not imported: ' + apiErrorText(error);
+        } finally {
+            button.disabled = false;
+        }
+    }
+
+    async function showExternalEmoji() {
+        const button = $('emoji-external');
+        button.disabled = true;
+        try {
+            const data = await apiJson('/api/guild/emojis/external');
+            const extra = [];
+            (data.servers || []).forEach(server => (server.emojis || []).forEach(e => extra.push({
+                id: e.id, name: e.name, animated: !!e.animated, source: server.guild_name,
+            })));
+            const have = new Set((state.customEmoji || []).map(e => e.id));
+            state.customEmoji = (state.customEmoji || []).concat(extra.filter(e => e.id && e.name && !have.has(e.id)));
+            renderEmojiGrid($('emoji-search').value);
+            $('emoji-status').textContent = extra.length ? '' : 'No emoji from other servers.';
+        } catch (error) {
+            $('emoji-status').textContent = 'Could not load: ' + apiErrorText(error);
+        } finally {
+            button.disabled = false;
+        }
+    }
+
     async function openEmoji() {
         if (panelOpen('emoji-panel')) { NP.close(); return; }
         const panel = openPanel('emoji-panel', 'insert-emoji');
@@ -4482,6 +4601,7 @@
         listen($('copy-v2'), 'click', () => { closeMenus(); openLossDialog(); });
         listen($('actionsets-btn'), 'click', () => { closeMenus(); openActionSets(); });
         listen($('as-add-action'), 'click', addActionDraft);
+        listen($('as-import'), 'click', importDraftActionSets);
         listen($('as-save'), 'click', saveActionSet);
         listen($('as-new'), 'click', () => { editActionSet(null); $('as-status').textContent = 'New Action Set'; $('as-name').focus(); });
 
@@ -4538,6 +4658,8 @@
             const button = event.target.closest('[data-emoji]');
             if (button) insertSnippet(button.dataset.emoji);
         });
+        listen($('emoji-raw-import'), 'click', importEmoji);
+        listen($('emoji-external'), 'click', showExternalEmoji);
         listen($('emoji-raw-insert'), 'click', () => {
             const value = ($('emoji-raw').value || '').trim();
             if (!value) {
