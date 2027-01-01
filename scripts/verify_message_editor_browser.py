@@ -16,6 +16,8 @@ asyncio.run(reset_database())
 os.environ["DISCORD_TOKEN"] = "fake-token"
 ROLE, CHANNEL, BOT, BOTROLE = "300000000000000003", "555555555555555555", "111111111111111111", "222222222222222222"
 SENT = []
+FAIL_SEND = [False]
+PNG = bytes.fromhex("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c6360000000020001e221bc330000000049454e44ae426082")
 
 
 class Resp:
@@ -33,6 +35,8 @@ def fake(method, url, **kw):
              {"id": ROLE, "name": "Gamer", "position": 1, "permissions": "0", "color": 0x3366ff},
              {"id": BOTROLE, "name": "Nero", "position": 10, "permissions": str(1 << 28), "managed": True}]
     if method == "POST" and path.endswith("/messages"):
+        if FAIL_SEND[0]:
+            return Resp(403, {"message": "Missing Permissions", "code": 50013})
         SENT.append(kw.get("json") or {"multipart": True})
         return Resp(200, {"id": str(900000000000000000 + len(SENT)), "channel_id": CHANNEL})
     if method in ("PATCH", "DELETE"):
@@ -97,7 +101,9 @@ def stubs(page, hang=False):
             return route.fulfill(json={"results": [{"id": CHANNEL, "name": "announcements", "text": "announcements", "type": 0}]})
         if url.endswith("/api/guild/emojis/external"):
             return route.fulfill(json={"servers": [{"guild_name": "Other", "emojis": [{"id": "777777777777777777", "name": "far", "animated": False}]}]})
-        if "/api/guild/emojis" in url or url.endswith("/api/app-emojis"):
+        if url == BASE + "/api/app-emojis":  # exact: a wrong prefix must reach the server and 404
+            return route.fulfill(json={"results": [{"id": "666666666666666666", "name": "appmoji", "animated": False}]})
+        if "/api/guild/emojis" in url:
             return route.fulfill(json={"results": []})
         if url.endswith("/api/app-emojis/import"):
             return route.fulfill(json={"success": True, "id": "888888888888888888", "name": "copied", "animated": False})
@@ -158,6 +164,8 @@ def section(name):
 
 
 def run(browser):
+    if os.environ.get("ONLY") == "shared":
+        return shared_pages(browser)
     with section('editor boot with hanging lookups'):
         ctx, page = fresh(browser, hang=True)
         editor(page)
@@ -258,6 +266,10 @@ def run(browser):
 
     with section('parity controls, second set'):
         parity_more(browser)
+    with section('stage 1'):
+        stage1(browser)
+    with section('shared pages'):
+        shared_pages(browser)
     with section('Classic editor'):
         # Classic: draws without waiting, and refuses junk JSON.
         ctx, page = fresh(browser, hang=True)
@@ -518,6 +530,214 @@ def parity_more(browser):
     step("P:a sixth action row is reported, not silently dropped", six_rows)
     close_dialogs(page)
     check("P:no page errors (second set)", not page.errors, page.errors)
+    ctx.close()
+
+
+def stage1(browser):
+    ctx, page = fresh(browser)
+    STEP_PAGE[0] = page
+    page.set_default_timeout(6000)
+
+    # Made with the real Classic page, so the draft and storage formats are Classic's own.
+    def classic_work():
+        page.goto(BASE + "/embed-builder", wait_until="domcontentloaded")
+        page.wait_for_selector("#eb-embeds-list > *")
+        page.wait_for_timeout(800)
+        page.fill("#eb-content", "from classic")
+        page.click("#eb-toggle-btn-form")
+        page.fill("#eb-btn-label", "OldButton")
+        page.select_option("#eb-btn-role", ROLE)
+        page.click("#eb-add-btn")
+        page.set_input_files("#eb-file-input", {"name": "old.png", "mimeType": "image/png", "buffer": PNG})
+        page.click("#eb-emoji-btn")
+        page.click("#eb-emoji-scroll .eb-emoji-cell >> nth=3")
+        page.wait_for_timeout(1500)
+        return page.evaluate("JSON.parse(localStorage.getItem('nero_eb_freq_emoji'))[0].token")
+    token = []
+    step("S1 setup: Classic draft and frequent emoji saved", lambda: token.append(classic_work()) or True)
+    editor(page)
+
+    def classic_draft():
+        more(page, "#classic-draft-btn")
+        page.wait_for_timeout(1500)
+        shown = page.inner_text("#preview")
+        kept = page.evaluate("new Promise(r => { const q = indexedDB.open('nero_embedbuilder'); q.onsuccess = () => { const g = q.result.transaction('draft').objectStore('draft').get('composer'); g.onsuccess = () => r(g.result.content); }; })")
+        return all(x in shown for x in ("from classic", "OldButton")) and "old.png" in page.inner_text("#blocks") and "from classic" in kept
+    step("S1 Classic draft is imported with text, button and file, and left in place", classic_draft)
+    # The checks below build their own message: they must not depend on the import above.
+    close_dialogs(page)
+    json_import(page, '{"content":"own message"}')
+    add(page, "role_buttons")
+    if not page.locator("#blocks [data-path*='roleId']").count():
+        page.click("#blocks .add-btn:visible >> nth=0")
+    page.locator("select[data-path*='roleId']:visible").first.select_option(ROLE)
+    add(page, "attachments")
+    page.locator("input[data-file-input-for]").set_input_files({"name": "own.png", "mimeType": "image/png", "buffer": PNG})
+    page.wait_for_timeout(700)
+    step("S1 phone tab badge counts components", lambda: "1b / 0r / 0a" in page.locator("#tab-preview").text_content())
+    step("S1 budget shows action rows and embeds", lambda: all(x in " ".join(page.inner_text("#budget").split()) for x in ("1 / 5 rows", "/ 10 embeds")))
+    step("S1 attachment usage counter", lambda: "1 / 10" in page.locator("#blocks [data-attach-usage]").first.text_content().replace("1 of 10", "1 / 10"))
+
+    def browse():
+        with page.expect_file_chooser() as chooser:
+            page.click("#blocks [data-action='pick-files']")
+        chooser.value.set_files({"name": "picked.png", "mimeType": "image/png", "buffer": PNG})
+        page.wait_for_timeout(600)
+        return "picked.png" in page.inner_text("#blocks")
+    step("S1 Choose files adds a file", browse)
+
+    def drop():
+        page.locator("#blocks [data-action='pick-files']").evaluate("""(node) => {
+            const data = new DataTransfer();
+            data.items.add(new File(['x'], 'dropped.txt', { type: 'text/plain' }));
+            node.parentElement.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: data }));
+        }""")
+        page.wait_for_timeout(600)
+        return "dropped.txt" in page.inner_text("#blocks")
+    step("S1 dropping a file adds it", drop)
+
+    def frequent():
+        open_text(page)
+        page.locator("#blocks textarea:visible").first.click()
+        page.click("#insert-emoji")
+        page.wait_for_timeout(600)
+        return page.locator("#emoji-grid button").first.get_attribute("data-emoji") == token[0]
+    step("S1 Classic's frequently used emoji comes first", frequent)
+    step("S1 hovering an emoji shows it enlarged", lambda: (page.hover("#emoji-grid button >> nth=0"),
+                                                          page.locator("#emoji-hover .emoji-hover-char, #emoji-hover img").count() == 1)[-1])
+    step("S1 application emojis are listed", lambda: page.locator("#emoji-grid [data-emoji='<:appmoji:666666666666666666>']").count() == 1)
+    close_dialogs(page)
+
+    def mention_cancel():
+        open_text(page)
+        box = page.locator("#blocks textarea:visible").first
+        box.click()
+        before = box.input_value()
+        page.click("#insert-mention")
+        page.click("#mention-close")
+        return not page.is_visible("#mention-panel") and box.input_value() == before
+    step("S1 closing the mention panel inserts nothing", mention_cancel)
+
+    def json_status():
+        more(page, "#json-btn")
+        page.click("#json-tab-import")
+        page.fill("#json-input", '{"content":"a","embeds":[{"title":"t"}]}')
+        ready = page.inner_text("#json-status")
+        page.fill("#json-input", '{"foo":1}')
+        bad = page.inner_text("#json-status")
+        return ready.startswith("Ready") and "1 embed" in ready and bad.startswith("Cannot import")
+    step("S1 JSON status and summary before Import", json_status)
+
+    def json_desc():
+        page.click("#json-tab-discord")
+        discord = page.inner_text("#json-mode-desc")
+        page.click("#json-tab-import")
+        return "Discord API" in discord and "Replace" in page.inner_text("#json-mode-desc")
+    step("S1 JSON tab descriptions", json_desc)
+    close_dialogs(page)
+
+    def discord_download():
+        more(page, "#json-btn")
+        page.click("#json-tab-discord")
+        with page.expect_download() as got:
+            page.click("#json-discord-download")
+        page.click("#json-tab-import")
+        return got.value.suggested_filename.endswith(".json")
+    step("S1 JSON Discord download", discord_download)
+    step("S1 JSON dialog title", lambda: page.inner_text("#json-title") == "JSON")
+
+    def json_warnings():
+        page.fill("#json-input", '{"content":"a","buttons":[],"bogus_key":1}')
+        page.click("#json-import-btn")
+        page.wait_for_timeout(700)
+        return "bogus_key" in page.inner_text("#json-report")
+    step("S1 JSON import lists what it could not map", json_warnings)
+    step("S1 JSON Close button", lambda: (page.click("#json-dialog button[value='close']"), not page.is_visible("#json-input"))[-1])
+
+    def toasts():
+        json_import(page, '{"content":"status"}')
+        send(page)
+        good = page.locator("#toast").text_content()
+        json_import(page, '{"content":"status two"}')
+        page.wait_for_timeout(3000)  # let the first toast go
+        FAIL_SEND[0] = True
+        send(page)
+        FAIL_SEND[0] = False
+        bad = page.locator("#toast").text_content()
+        return "sent" in good.lower() and bad and "sent to Discord" not in bad
+    step("S1 send success and failure are both reported", toasts)
+
+    def two_actions():
+        more(page, "#actionsets-btn")
+        page.click("#as-new")
+        page.fill("#as-name", "Two")
+        if not page.locator("#as-actions textarea").count():
+            page.click("#as-add-action")
+        page.click("#as-add-action")
+        page.locator("#as-actions textarea").nth(0).fill("first")
+        page.locator("#as-actions textarea").nth(1).fill("second")
+        page.click("#as-save")
+        page.wait_for_timeout(900)
+        saved = execute_rows("SELECT value FROM guild_settings_kv WHERE key LIKE 'action_set:%' AND value LIKE '%Two%'")
+        return saved and "first" in saved[0][0] and "second" in saved[0][0]
+    step("S1 a second action can be added to a set", two_actions)
+    step("S1 Action Sets Close button", lambda: (page.click("#actionsets-dialog button[value='close']"), not page.is_visible("#as-name"))[-1])
+    check("S1 no page errors", not page.errors, page.errors)
+    ctx.close()
+
+    doc = {"content": "menu", "action_select_menus": [{"id": "m1", "placeholder": "Pick", "options": [
+        {"id": "o1", "label": "R", "value": "r", "action_set_id": "as_other"}]}],
+        "action_sets": [{"id": "as_other", "name": "Banner", "actions": [{"type": "send_message", "message": "m"}]}]}
+    execute("INSERT OR REPLACE INTO embed_templates (guild_id,name,data) VALUES (?,?,?)", (str(GUILD), "banner", json.dumps(doc)))
+    ctx, page = fresh(browser)
+    STEP_PAGE[0] = page
+    page.set_default_timeout(6000)
+    editor(page)
+
+    def banner():
+        more(page, "#templates-btn")
+        page.wait_for_selector("#template-select option[value='banner']", state="attached")
+        page.select_option("#template-select", "banner")
+        page.click("#template-load")
+        page.wait_for_timeout(4000)  # outlives a toast
+        if not page.is_visible("#portable-banner"):
+            return False
+        page.click("#portable-import")
+        page.wait_for_timeout(1200)
+        return not page.is_visible("#portable-banner")
+    step("S1 carried Action Sets show a banner that stays until saved", banner)
+    ctx.close()
+
+
+def shared_pages(browser):
+    """Minigames and Shop Designer share code with Classic: exercise both."""
+    ctx, page = fresh(browser)
+    STEP_PAGE[0] = page
+    page.set_default_timeout(6000)
+
+    def minigames():
+        page.goto(BASE + "/minigames/builder", wait_until="domcontentloaded")
+        page.wait_for_selector("#mb-embed-editor input, #mb-embed-editor textarea", state="attached")
+        field = page.locator("#mb-embed-editor input[type=text]:visible, #mb-embed-editor textarea:visible").first
+        field.fill("SharedCheck")
+        page.wait_for_timeout(700)
+        return "SharedCheck" in page.inner_text("#mb-preview")
+    step("shared: Minigames embed editor updates its preview", minigames)
+
+    def shop():
+        page.goto(BASE + "/shop-designer", wait_until="domcontentloaded")
+        rows = page.locator("#sd-embed-rail [data-rail-row]")
+        rows.first.wait_for(state="attached")
+        page.evaluate("document.querySelectorAll('#content-area details').forEach(d => d.open = true)")
+        before = rows.count()
+        page.click("#sd-embed-rail [data-rail-action='addEmbed'] >> nth=0")
+        page.wait_for_timeout(600)
+        page.locator("#sd-embed-inspector input[type=text]:visible, #sd-embed-inspector textarea:visible").first.fill("ShopCheck")
+        page.wait_for_timeout(900)
+        return rows.count() > before
+
+    step("shared: Shop Designer adds an embed and accepts input (preview needs products: not covered)", shop)
+    check("shared: no page errors", not page.errors, page.errors)
     ctx.close()
 
 
