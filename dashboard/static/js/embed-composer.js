@@ -960,7 +960,9 @@ window.EmbedComposer = (function () {
             };
         }
 
-        const parsedResult = parseJsonWithLocation(rawText.trim());
+        // Accept a pasted Markdown code block around the JSON.
+        const body = rawText.trim().replace(/^```[\w-]*[ \t]*\r?\n([\s\S]*?)\r?\n?```$/, '$1');
+        const parsedResult = parseJsonWithLocation(body);
         if (!parsedResult.ok) {
             return {
                 valid: false,
@@ -1452,6 +1454,22 @@ window.EmbedComposer = (function () {
                 path: "components",
                 message: `Imported components use ${totalImportedRows} Action Rows; Discord allows at most 5 combined rows.`
             });
+        }
+
+        // Nothing recognised: applying this would replace the draft with a blank one.
+        if (!String(content).trim() && !importedButtons.length && !importedSelects.length && !importedActionSelects.length &&
+                !normalizedEmbeds.some(e => embedHasContent(e) || e.title || e.url || e.timestamp)) {
+            const isV2 = raw && (Number(raw.flags) & 32768);
+            return {
+                valid: false,
+                error: isV2 ? "Components V2 messages cannot be imported here."
+                    : "Nothing importable found: expected content, embeds, buttons or menus. Your draft was not changed.",
+                line: null, col: null,
+                sourceFormat: "Unrecognised",
+                summary: { contentLength: 0, embedCount: 0, fieldCount: 0, buttonCount: 0, totalCharacters: 0 },
+                warnings: warnings,
+                state: null
+            };
         }
 
         return {

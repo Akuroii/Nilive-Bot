@@ -1256,7 +1256,7 @@ const userResolving = new Set();
 
 async function loadBotIdentity() {
     try {
-        const res = await fetch('/api/botprofile/config');
+        const res = await fetch('/api/botprofile/config', { signal: AbortSignal.timeout(8000) });
         const data = await res.json();
         const live = data.live || {};
         const stored = data.stored || {};
@@ -1270,7 +1270,7 @@ async function loadBotIdentity() {
 async function loadMentionLookups() {
     try {
         const [rolesRes, channelsRes] = await Promise.all([
-            fetch('/api/guild/roles'), fetch('/api/guild/channels'),
+            fetch('/api/guild/roles', { signal: AbortSignal.timeout(8000) }), fetch('/api/guild/channels', { signal: AbortSignal.timeout(8000) }),
         ]);
         const roles = (await rolesRes.json()).results || [];
         const channels = (await channelsRes.json()).results || [];
@@ -3092,6 +3092,7 @@ function renderAll() {
     // in, so the preview never flashes stale/placeholder data.
     const identityLoad = Promise.all([loadBotIdentity(), loadMentionLookups(), loadActionSets()]);
     await restoreDraft();
+    renderAll(); // show the draft now; a slow lookup must not leave the page blank
     await identityLoad;
     renderAll();
     history = [snapshotForHistory()];
