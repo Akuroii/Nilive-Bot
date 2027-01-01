@@ -1441,10 +1441,19 @@
         $('preview').appendChild(strip);
     }
 
+    // Classic's phone badge: how many buttons, role selects and action menus.
+    function renderTabBadge() {
+        const legacy = state.format === 'classic' ? L.toSendPayload(state.doc) : {};
+        const counts = ['buttons', 'select_menus', 'action_select_menus'].map(key => (legacy[key] || []).length);
+        $('tab-preview').textContent = counts.some(Boolean)
+            ? 'Preview · ' + counts[0] + 'b / ' + counts[1] + 'r / ' + counts[2] + 'a' : 'Preview';
+    }
+
     function renderBudget() {
         const budget = $('budget');
         if (!state.doc) return;
         updatePortableBanner();
+        renderTabBadge();
         const payload = state.payload || D.toPayload(state.doc);
         if (state.format === 'v2') {
             const b = D.v2Budget(payload);
