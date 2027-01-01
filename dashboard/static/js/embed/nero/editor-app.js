@@ -3725,6 +3725,11 @@
 
     function setJsonTab(tab) {
         state.jsonTab = tab;
+        $('json-mode-desc').textContent = {
+            import: 'Replace this draft with pasted JSON. Nothing changes until you press Import.',
+            studio: 'The whole message as this dashboard stores it.',
+            discord: 'The message as the Discord API receives it.',
+        }[tab];
         ['import', 'studio', 'discord'].forEach(name => {
             const button = $('json-tab-' + name);
             const pane = $('json-pane-' + name);
@@ -3739,6 +3744,22 @@
     function openJson() {
         openDialog('json-dialog');
         setJsonTab(state.jsonTab || 'import');
+    }
+
+    function checkJsonInput() {
+        const line = $('json-status');
+        const text = $('json-input').value.trim();
+        const result = text ? L.importText(text, { guildId: state.guildId }) : null;
+        line.className = 'dialog-status' + (result ? (result.ok ? ' ok' : ' error') : '');
+        if (!result) { line.textContent = ''; return; }
+        if (!result.ok) { line.textContent = 'Cannot import: ' + result.error; return; }
+        const count = type => result.doc.blocks.filter(b => b.type === type).length;
+        const parts = [['text', 'text'], ['embed', 'embed'], ['role_buttons', 'button block'],
+            ['role_select', 'role select'], ['action_menu', 'action menu']]
+            .filter(p => count(p[0])).map(p => count(p[0]) + ' ' + p[1]);
+        const warnings = (result.warnings || []).length;
+        line.textContent = 'Ready · ' + result.label + (parts.length ? ' · ' + parts.join(', ') : '') +
+            (warnings ? ' · ' + warnings + ' warning(s)' : '');
     }
 
     function renderJsonReport(report, heading, warnings) {
@@ -4694,6 +4715,7 @@
         });
         listen($('json-import-btn'), 'click', () => importJsonText($('json-input').value));
         listen($('json-format-btn'), 'click', formatJsonBox);
+        listen($('json-input'), 'input', checkJsonInput);
         listen($('json-upload'), 'click', () => $('json-file').click());
         listen($('json-file'), 'change', event => {
             if (event.target.files && event.target.files[0]) jsonUploadFile(event.target.files[0]);

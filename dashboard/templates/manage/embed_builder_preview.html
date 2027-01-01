@@ -245,12 +245,15 @@
                     <button type="button" role="tab" id="json-tab-discord" data-json-tab="discord" aria-selected="false" aria-controls="json-pane-discord">Discord payload</button>
                 </div>
 
+                <p class="dialog-status" id="json-mode-desc"></p>
+
                 <div class="json-pane" id="json-pane-import" data-pane="import" role="tabpanel" aria-labelledby="json-tab-import">
                     <label class="field">
                         <span class="field-label">Paste a template, studio JSON or Discord message JSON</span>
                         <textarea id="json-input" class="input code" rows="8" spellcheck="false"
                                   placeholder='{"content": "…", "embeds": []}'></textarea>
                     </label>
+                    <p class="dialog-status" id="json-status" role="status"></p>
                     <input type="file" id="json-file" accept=".json,application/json" class="visually-hidden">
                     <div class="json-actions">
                         <button type="button" class="btn ghost small" id="json-upload">Upload file…</button>
