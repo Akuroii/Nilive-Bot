@@ -1444,6 +1444,7 @@
     function renderBudget() {
         const budget = $('budget');
         if (!state.doc) return;
+        updatePortableBanner();
         const payload = state.payload || D.toPayload(state.doc);
         if (state.format === 'v2') {
             const b = D.v2Budget(payload);
@@ -2633,7 +2634,9 @@
             const data = await apiJson(API + '/action-sets');
             state.actionSets = Array.isArray(data.action_sets) ? data.action_sets : [];
             state.asError = null;
+            state.setsKnown = true;
             renderActionSetsList();
+            updatePortableBanner();
             return true;
         } catch (error) {
             // Keep whatever rows the dialog already had, and keep the form
@@ -3506,8 +3509,16 @@
         return (state.doc.actionSets || []).filter(set => !known.has(set.id));
     }
 
-    async function importDraftActionSets() {
-        const button = $('as-import');
+    function updatePortableBanner() {
+        const sets = (state.doc && state.doc.actionSets) || [];
+        if (sets.length && !state.setsAsked) { state.setsAsked = true; loadActionSets(); }
+        const count = state.setsKnown ? unsavedActionSets().length : 0;
+        $('portable-banner').hidden = !count;
+        $('portable-text').textContent = count + ' Action Set(s) in this message are not saved on this server.';
+    }
+
+    async function importDraftActionSets(event) {
+        const button = event.currentTarget;
         button.disabled = true;
         const remap = new Map();
         try {
@@ -3687,11 +3698,6 @@
         commit();
         await saveNow();
         if (label) toast(label);
-        if (state.doc.actionSets.length) {
-            await loadActionSets();
-            const count = unsavedActionSets().length;
-            if (count) toast(count + ' Action Set(s) are not saved on this server yet: open Action Sets to save them.');
-        }
     }
 
     // ── JSON bridge ──────────────────────────────────────────────

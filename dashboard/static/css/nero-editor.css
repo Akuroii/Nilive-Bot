@@ -1752,3 +1752,6 @@ button.dc-select { font: inherit; text-align: left; color: #949ba4; }
     .block-head { flex-wrap: wrap; }
     .block-actions { margin-inline-start: auto; }
 }
+
+.portable-banner { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 8px 0; padding: 8px 12px; border: 1px solid var(--accent, #5865f2); border-radius: 8px; font-size: 13px; }
+.portable-banner[hidden] { display: none; }
