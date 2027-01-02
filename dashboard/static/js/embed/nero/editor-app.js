@@ -2264,7 +2264,6 @@
             const current = D.cloneDoc(state.doc);
             pushHistory('restore');
             state.doc = normalizeDoc(stored.doc);
-            state.assets = new Map();
             state.open = new Set();
             rebuildUrls();
             renderBlocks();
@@ -3637,7 +3636,12 @@
         if (block) doc.blocks.push(block);
         if (!confirmReplace()) return;
         await adoptDocument(doc, 'Classic draft imported');
-        if (block) await addFiles(block.id, files);
+        if (block) {
+            const depth = state.history.past.length;
+            await addFiles(block.id, files);
+            state.history.past.length = depth; // one Undo reverts the whole import
+            renderHistoryButtons();
+        }
     }
 
     async function loadTemplate() {
@@ -3722,7 +3726,8 @@
             markModeButtons();
         }
         state.doc = normalizeDoc(doc);
-        state.assets = new Map();
+        // The old files stay in memory so Undo can bring them back: the next
+        // save drops unreferenced bytes from storage, and stores them again.
         state.open = new Set();
         rebuildUrls();
         renderBlocks();
@@ -4448,7 +4453,6 @@
         keepRestorable('before Reset').catch(() => {});
         pushHistory('reset');
         state.doc = D.newDocument(state.guildId, state.format);
-        state.assets = new Map();
         state.open = new Set();
         rebuildUrls();
         renderBlocks();

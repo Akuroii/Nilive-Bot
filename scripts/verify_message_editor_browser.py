@@ -728,6 +728,44 @@ def stage1(browser):
         return not page.asked and "fresh" in page.inner_text("#preview")
     step("S1 import into an empty draft does not ask", empty_not_asked)
     more(page, "#json-btn")  # the Close button check below needs it open
+    def undo_keeps_files():
+        close_dialogs(page)
+        json_import(page, '{"content":"with file"}')
+        add(page, "attachments")
+        page.locator("input[data-file-input-for]").set_input_files({"name": "keep.png", "mimeType": "image/png", "buffer": PNG})
+        page.wait_for_timeout(900)
+        json_import(page, '{"content":"other"}')
+        page.wait_for_timeout(900)
+        page.click("#undo-btn")
+        page.wait_for_timeout(900)
+        restored = page.locator("#preview img[src^='blob:']").count() == 1
+        before = len(SENT)
+        got = send(page)
+        return restored and len(SENT) > before and got == {"multipart": True}
+    step("S1 undo after an import brings the attached file back and it still sends", undo_keeps_files)
+    def draft_one_undo():
+        close_dialogs(page)
+        json_import(page, '{"content":"before draft"}')
+        more(page, "#classic-draft-btn")
+        page.wait_for_timeout(2000)
+        page.click("#undo-btn")
+        page.wait_for_timeout(900)
+        return "before draft" in page.inner_text("#preview")
+    step("S1 one undo reverts a Classic draft import that had a file", draft_one_undo)
+    def reset_undo_keeps_files():
+        close_dialogs(page)
+        json_import(page, '{"content":"reset me"}')
+        add(page, "attachments")
+        page.locator("input[data-file-input-for]").set_input_files({"name": "r.png", "mimeType": "image/png", "buffer": PNG})
+        page.wait_for_timeout(900)
+        more(page, "#reset-draft")
+        more(page, "#reset-draft")
+        page.wait_for_timeout(900)
+        page.click("#undo-btn")
+        page.wait_for_timeout(900)
+        return page.locator("#preview img[src^='blob:']").count() == 1
+    step("S1 undo after Reset brings the attached file back", reset_undo_keeps_files)
+    more(page, "#json-btn")
     step("S1 JSON Close button", lambda: (page.click("#json-dialog button[value='close']"), not page.is_visible("#json-input"))[-1])
 
     def toasts():
