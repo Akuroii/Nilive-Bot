@@ -76,6 +76,21 @@
         ['🛡️', 'shield mod'], ['🔒', 'lock private'], ['🔓', 'unlock'], ['⏰', 'clock time'],
         ['📅', 'calendar date'], ['💬', 'chat message'], ['📣', 'announce'], ['🧠', 'brain'],
     ];
+    // Classic's standard emoji table, searchable by its category names.
+    [
+        ['frequently used', ''],
+        ['smileys', '😀 😁 😂 🤣 😊 😇 🙂 🙃 😉 😌 😍 🥰 😘 😗 😋 😛 😜 🤪 🤑 🤗 🤔 🤨 😐 😑 😶 🙄 😏 😣 😥 😮 🤐 😯 😪 😫 🥱 😴 🤤 😒 😓 😔 😕 🫠 🥲 😢 😭 😤 😠 😡 🤬 🤯 😳 🥵 🥶 😱 😨 😰'],
+        ['people', '👋 🤚 🖐️ ✋ 🖖 👌 🤌 🤏 ✌️ 🤞 🫰 🤟 🤘 🤙 👈 👉 👆 👇 ☝️ 👍 👎 ✊ 👊 🤛 🤜 👏 🙌 🫶 👐 🤲 🙏 💪 🦾 🫵 🧠 👀 👁️ 👶 🧒 👦 👧 🧑 👨 👩 🧓 👴 👵'],
+        ['animals', '🐶 🐱 🐭 🐹 🐰 🦊 🐻 🐼 🐨 🐯 🦁 🐮 🐷 🐸 🐵 🙈 🙉 🙊 🐔 🐧 🐦 🐤 🦆 🦅 🦉 🦇 🦺 🐺 🐗 🐴 🦄 🐝 🐛 🦋 🐌 🐞 🐢 🐍 🦎 🦖 🐙 🐳 🐬 🐟 🐠'],
+        ['food', '🍏 🍎 🍐 🍊 🍋 🍌 🍉 🍇 🍓 🫐 🍈 🍒 🍑 🥭 🍍 🥥 🥝 🍅 🍆 🥑 🥦 🌽 🥕 🥐 🍞 🥖 🧀 🍗 🍔 🍟 🍕 🌭 🥪 🌮 🌯 🍜 🍣 🍱 🍰 🎂 🍩 🍪 🍫 🍿 🍵 ☕'],
+        ['objects', '⌚ 📱 💻 ⌨️ 🖥️ 🖨️ 📷 🎥 📞 📺 🎮 🕹️ 💡 🔦 📔 📚 📝 ✏️ 🖊️ 📌 📎 ✂️ 🔒 🔑 🔨 🧰 ⚙️ 🧲 🎁 🎈 🎉 🎊 🏆 🥇 🎖️'],
+        ['symbols', '❤️ 🧡 💛 💚 💙 💜 🖤 🤍 🤎 💔 ❣️ 💕 💞 💓 💗 💖 💘 ✨ ⭐ 🌟 💫 ⚡ 🔥 💥 💯 ✅ ❌ ❗ ❓ 💤 🔔 🔕 🚫 ⚠️ ♻️ 🆗 🆕 🆒 🔞'],
+        ['flags', '🏁 🚩 🎌 🏴 🏳️ 🏳️‍🌈'],
+    ].forEach(([category, list]) => list.split(' ').forEach(emoji => {
+        const known = UNICODE_EMOJI.find(entry => entry[0] === emoji);
+        if (known) known[1] += ' ' + category;
+        else UNICODE_EMOJI.push([emoji, category]);
+    }));
 
     let host = null;               // light-DOM element carrying data-page-module
     let root = null;               // shadow root that contains the editor
