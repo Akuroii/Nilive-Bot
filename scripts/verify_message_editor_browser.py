@@ -164,6 +164,8 @@ def section(name):
 
 
 def run(browser):
+    if os.environ.get("ONLY") == "observe":
+        return observe_classic(browser)
     if os.environ.get("ONLY") == "shared":
         return shared_pages(browser)
     with section('editor boot with hanging lookups'):
@@ -605,6 +607,28 @@ def stage1(browser):
     step("S1 Classic's frequently used emoji comes first", frequent)
     step("S1 hovering an emoji shows it enlarged", lambda: (page.hover("#emoji-grid button >> nth=0"),
                                                           page.locator("#emoji-hover .emoji-hover-char, #emoji-hover img").count() == 1)[-1])
+    def every_classic_emoji():
+        have = set(page.eval_on_selector_all("#emoji-grid [data-emoji]", "n => n.map(b => b.dataset.emoji)"))
+        other = ctx.new_page()
+        stubs(other)
+        other.goto(BASE + "/embed-builder", wait_until="domcontentloaded")
+        other.wait_for_selector("#eb-embeds-list > *")
+        other.click("#eb-emoji-btn")
+        other.wait_for_selector("#eb-emoji-scroll .eb-emoji-cell")
+        classic = set(other.eval_on_selector_all("#eb-emoji-scroll .eb-emoji-cell", "n => n.map(b => b.dataset.token)"))
+        other.close()
+        unicode_only = {t for t in classic if not t.startswith("<")}
+        print("EMOJI classic", len(unicode_only), "missing", len(unicode_only - have), flush=True)
+        return len(unicode_only) > 200 and not unicode_only - have
+    step("S1 every standard emoji Classic offers is offered", every_classic_emoji)
+    def by_category():
+        page.fill("#emoji-search", "animals")
+        page.wait_for_timeout(300)
+        found = page.locator("#emoji-grid [data-emoji]").count()
+        page.fill("#emoji-search", "")
+        page.wait_for_timeout(300)
+        return found >= 45  # Classic shows 45 for this search
+    step("S1 emoji search by Classic's category name", by_category)
     step("S1 application emojis are listed", lambda: page.locator("#emoji-grid [data-emoji='<:appmoji:666666666666666666>']").count() == 1)
     close_dialogs(page)
 
@@ -625,7 +649,10 @@ def stage1(browser):
         ready = page.inner_text("#json-status")
         page.fill("#json-input", '{"foo":1}')
         bad = page.inner_text("#json-status")
-        return ready.startswith("Ready") and "1 embed" in ready and bad.startswith("Cannot import")
+        page.fill("#json-input", json.dumps({"content": "x" * 2100}))
+        long = page.inner_text("#json-status")
+        return (ready.startswith("Ready") and "Embeds: 1" in ready and "Fields: 0" in ready and "Buttons: 0" in ready
+                and bad.startswith("Cannot import") and "2100" in long)
     step("S1 JSON status and summary before Import", json_status)
 
     def json_desc():
@@ -738,6 +765,98 @@ def shared_pages(browser):
 
     step("shared: Shop Designer adds an embed and accepts input (preview needs products: not covered)", shop)
     check("shared: no page errors", not page.errors, page.errors)
+    ctx.close()
+
+
+def observe_classic(browser):
+    ctx, page = fresh(browser)
+    page.set_default_timeout(6000)
+    text = lambda sel: " ".join((page.locator(sel).text_content() or "").split())
+    shown = lambda sel: page.is_visible(sel)
+    see = lambda row, what: print(f"OBS {row}: {what}", flush=True)
+    page.goto(BASE + "/embed-builder", wait_until="domcontentloaded")
+    page.wait_for_selector("#eb-embeds-list > *")
+    page.wait_for_timeout(1200)
+    see("eb-action-rows-status (empty)", text("#eb-action-rows-status"))
+    see("eb-embed-counter", text("#eb-embed-counter"))
+    see("eb-attach-counter (empty)", text("#eb-attach-counter"))
+    see("eb-mobile-preview-badge (empty, visible)", shown("#eb-mobile-preview-badge"))
+    see("eb-dropzone", text("#eb-dropzone"))
+    with page.expect_file_chooser() as chooser:
+        page.click("#eb-file-browse")
+    chooser.value.set_files({"name": "a.png", "mimeType": "image/png", "buffer": PNG})
+    page.wait_for_timeout(600)
+    see("eb-file-browse", "opens the file chooser; counter then: " + text("#eb-attach-counter"))
+    page.locator("#eb-dropzone").evaluate("""n => { const d = new DataTransfer(); d.items.add(new File(['x'], 'b.txt'));
+        n.dispatchEvent(new DragEvent('drop', {bubbles: true, cancelable: true, dataTransfer: d})); }""")
+    page.wait_for_timeout(600)
+    see("eb-dropzone drop", "counter then: " + text("#eb-attach-counter"))
+    page.click("#eb-toggle-btn-form")
+    page.select_option("#eb-btn-role", ROLE)
+    page.fill("#eb-btn-label", "B")
+    page.click("#eb-add-btn")
+    page.wait_for_timeout(600)
+    see("eb-action-rows-status (one button)", text("#eb-action-rows-status"))
+    see("eb-mobile-preview-badge (one button)", text("#eb-mobile-preview-badge"))
+    page.click("#eb-emoji-btn")
+    page.wait_for_selector("#eb-emoji-scroll .eb-emoji-cell")
+    see("eb-emoji-hover-bar (idle)", text("#eb-emoji-hover-bar"))
+    page.hover("#eb-emoji-scroll .eb-emoji-cell >> nth=0")
+    see("eb-emoji-hover-bar (hover)", page.inner_html("#eb-emoji-hover-bar")[:120])
+    page.fill("#eb-emoji-search", "animals")
+    page.wait_for_timeout(300)
+    see("eb-emoji-search by category 'animals'", page.locator("#eb-emoji-scroll .eb-emoji-cell").count())
+    page.keyboard.press("Escape")
+    page.mouse.click(5, 5)
+    page.fill("#eb-content", "hi")
+    page.click("#eb-mention-btn")
+    page.click("#eb-mention-cancel")
+    see("eb-mention-cancel", f"modal visible={shown('#eb-mention-modal')}, content={page.input_value('#eb-content')!r}")
+    page.click("#eb-json-bridge-btn")
+    see("eb-json-modal-title", text("#eb-json-modal-title"))
+    see("eb-json-mode-desc (import)", text("#eb-json-mode-desc"))
+    page.fill("#eb-json-input", "")
+    page.locator("#eb-json-input").dispatch_event("input")
+    page.wait_for_timeout(600)
+    see("eb-json-status-badge (empty box)", text("#eb-json-status-badge"))
+    page.fill("#eb-json-input", '{"content":"a","embeds":[{"title":"t"}]}')
+    page.wait_for_timeout(700)
+    see("eb-json-status-badge (valid)", text("#eb-json-status-badge"))
+    see("eb-json-format-badge (valid)", text("#eb-json-format-badge"))
+    see("eb-json-summary-text", text("#eb-json-summary-text"))
+    page.fill("#eb-json-input", '{"content":"' + "x" * 2100 + '"}')
+    page.wait_for_timeout(700)
+    see("eb-json-warning-box (2100 chars)", f"visible={shown('#eb-json-warning-box')}: " + text("#eb-json-warning-list")[:160])
+    see("eb-json-apply-btn with a warning, disabled", page.is_disabled("#eb-json-apply-btn"))
+    for tab in page.locator(".eb-json-tab").all()[1:]:
+        tab.click()
+        see("eb-json-mode-desc (" + " ".join(tab.text_content().split()) + ")", text("#eb-json-mode-desc"))
+    page.click("#eb-json-modal-close")
+    # The channel picker is a CDN widget (blocked here): put the option in by hand.
+    page.eval_on_selector("#eb-send-channel", "(n, id) => { n.add(new Option('c', id)); n.value = id; }", CHANNEL)
+    before = len(SENT)
+    page.click("#eb-send-btn")
+    see("eb-send-btn confirmation", text("#confirm-message"))
+    page.click("#confirm-ok")
+    page.wait_for_timeout(2500)
+    see("eb-status after send", f"{text('#eb-status')!r}, messages posted {len(SENT) - before}, page says: " +
+        " | ".join(page.locator(".toast").all_text_contents())[:160])
+    page.click("#eb-new-action-set-btn")
+    before = page.locator("#eb-as-actions-list > *").count()
+    page.click("#eb-as-add-action-btn")
+    see("eb-as-add-action-btn", f"action rows {before} -> {page.locator('#eb-as-actions-list > *').count()}")
+    page.click("#eb-as-cancel-btn")
+    doc = {"content": "m", "action_select_menus": [{"id": "m", "placeholder": "p", "options": [
+        {"id": "o", "label": "l", "value": "v", "action_set_id": "as_obs"}]}],
+        "action_sets": [{"id": "as_obs", "name": "Obs", "actions": [{"type": "send_message", "message": "m"}]}]}
+    execute("INSERT OR REPLACE INTO embed_templates (guild_id,name,data) VALUES (?,?,?)", (str(GUILD), "obs", json.dumps(doc)))
+    page.reload()
+    page.wait_for_selector("#eb-embeds-list > *")
+    page.wait_for_timeout(1200)
+    page.select_option("#eb-template-select", "obs")
+    page.click("#eb-load-template-btn")
+    page.wait_for_timeout(4000)
+    see("eb-portable-sets-banner (4 s after load)", f"visible={shown('#eb-portable-sets-banner')}: " + text("#eb-portable-sets-text"))
     ctx.close()
 
 
