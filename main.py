@@ -351,6 +351,45 @@ async def load_cogs():
 
 _command_sync_lock = asyncio.Lock()
 
+# The startup tree sync is a single Discord call made from on_ready. A transient
+# failure there (5xx, a network blip, a rate-limit burst) left the deployment
+# with the slash commands this process loaded but never published, because the
+# old code logged the error and moved on: the next attempt was only the next
+# whole-bot restart (and nothing re-ran the sync after a reconnect, since
+# ``_startup_commands_synced`` was still False but on_ready caught and swallowed
+# the error instead of retrying).
+#
+# Bounded on purpose: retries stop after the attempts below, and a permanent
+# failure still surfaces (on_ready logs it). Fast backoff keeps the whole
+# sequence inside the first few seconds of startup.
+COMMAND_SYNC_ATTEMPTS = 3
+COMMAND_SYNC_RETRY_DELAYS = (1.0, 3.0)
+
+
+async def sync_startup_commands_with_retry(*, force: bool = False, attempts: int = None,
+                                           delays=None):
+    """``sync_startup_commands`` with a small bounded retry for transient errors.
+
+    Returns the synced command list, or ``None`` when the tree was already
+    published by an earlier call (same contract as ``sync_startup_commands``).
+    Raises the last error once the attempts are exhausted.
+    """
+    attempts = COMMAND_SYNC_ATTEMPTS if attempts is None else max(1, int(attempts))
+    delays = COMMAND_SYNC_RETRY_DELAYS if delays is None else tuple(delays)
+    last_error = None
+    for attempt in range(1, attempts + 1):
+        try:
+            return await sync_startup_commands(force=force)
+        except Exception as exc:
+            last_error = exc
+            if attempt >= attempts:
+                break
+            delay = delays[min(attempt - 1, len(delays) - 1)] if delays else 0
+            print(f"[sync] attempt {attempt}/{attempts} failed "
+                  f"({type(exc).__name__}: {exc}); retrying in {delay:g}s")
+            await asyncio.sleep(delay)
+    raise last_error
+
 
 async def sync_startup_commands(*, force: bool = False):
     """Sync deployed definitions once; explicit developer calls can force it."""
@@ -382,7 +421,7 @@ async def on_ready():
     # leave the developer !sync command as the explicit force-refresh path.
     sync_started = time.perf_counter()
     try:
-        synced = await sync_startup_commands()
+        synced = await sync_startup_commands_with_retry()
         if synced is not None:
             print(f"Synced {len(synced)} slash commands "
                   f"in {(time.perf_counter() - sync_started) * 1000:.0f} ms")

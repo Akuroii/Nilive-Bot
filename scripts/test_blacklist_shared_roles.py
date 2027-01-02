@@ -158,12 +158,20 @@ class TestBlacklistSharedRoles(unittest.IsolatedAsyncioTestCase):
             async with slot_lock(GUILD, USER):
                 entered.set()
                 await release.wait()
-                execute(
+                # These scratch writes are synchronous sqlite3 calls. Running
+                # them inline blocked the event loop, which froze the competing
+                # aiosqlite `BEGIN IMMEDIATE` transaction that blacklist_member
+                # had already started -- a self-deadlock that always ended in
+                # "database is locked" exactly 5 s later. Off the loop the two
+                # writers serialise the way the production code does.
+                await asyncio.to_thread(
+                    execute,
                     "INSERT INTO inventory_items (guild_id, user_id, item_name, item_type, quantity, metadata, source) "
                     "VALUES (?, ?, 'Concurrent VIP', 'role', 1, ?, 'shop')",
                     (GUILD, USER, json.dumps({"role_id": ROLE})),
                 )
-                execute(
+                await asyncio.to_thread(
+                    execute,
                     "INSERT INTO equipped_roles (guild_id, user_id, item_name, role_id, entry_key) "
                     "VALUES (?, ?, 'Concurrent VIP', ?, NULL)",
                     (GUILD, USER, ROLE),
@@ -190,7 +198,8 @@ class TestBlacklistSharedRoles(unittest.IsolatedAsyncioTestCase):
             async with slot_lock(GUILD, USER):
                 entered2.set()
                 await release2.wait()
-                execute(
+                await asyncio.to_thread(
+                    execute,
                     "INSERT INTO inventory_items (guild_id, user_id, item_name, item_type, quantity, metadata, source) "
                     "VALUES (?, ?, 'Retry VIP', 'role', 1, ?, 'shop')",
                     (GUILD, USER, json.dumps({"role_id": ROLE})),

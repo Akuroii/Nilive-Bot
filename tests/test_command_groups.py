@@ -548,8 +548,18 @@ class GroupAccessTests(base._BasePhase2TestCase):
         print(result.stdout.strip())
 
     def test_rendered_dom_editor_reduction(self):
+        """The shared editor must be one inert template, not one panel per row.
+
+        The baseline is the pre-shared-editor template, kept as a fixture under
+        tests/fixtures/ instead of being read out of git history: this clone is
+        squashed to a single commit, so ``git show <old-sha>:<path>`` cannot
+        resolve the old template and the test failed with a git error rather
+        than measuring anything. The fixture is the real historical file.
+        """
         from html.parser import HTMLParser
-        import subprocess
+        import re
+
+        from flask import render_template_string
 
         class Count(HTMLParser):
             def __init__(self):
@@ -570,18 +580,16 @@ class GroupAccessTests(base._BasePhase2TestCase):
                 if tag == "template":
                     self.inert -= 1
 
-        baseline = subprocess.check_output(
-            [
-                "git",
-                "show",
-                "d8402387c68dc70101b0ff5581d0e476ea65b8a3:dashboard/templates/manage/commands.html",
-            ],
-            text=True,
+        baseline_path = (
+            Path(__file__).resolve().parent
+            / "fixtures"
+            / "commands_html_pre_shared_editor.html"
         )
+        self.assertTrue(baseline_path.is_file(),
+                        f"missing baseline fixture: {baseline_path}")
+        baseline = baseline_path.read_text(encoding="utf-8")
 
         def render_baseline(_name, **ctx):
-            from flask import render_template_string
-
             return render_template_string(baseline, **ctx)
 
         with patch.object(base.dash_app, "render", side_effect=render_baseline):
@@ -590,7 +598,16 @@ class GroupAccessTests(base._BasePhase2TestCase):
         a, b = Count(), Count()
         a.feed(old.decode())
         b.feed(new.decode())
-        self.assertEqual(a.editors, 97)  # same corrected 96-slash + AFK workload
+
+        # Derived from the LIVE page rather than hard-coded: every command row
+        # must have had exactly one mounted editor in the old template, and
+        # none in the new one.
+        rows = len(re.findall(r'class="cmd-row[ "]', new.decode()))
+        self.assertGreater(rows, 0, "the commands page rendered no command rows")
+        self.assertEqual(
+            a.editors, rows,
+            "the baseline template did not render one editor per command row",
+        )
         self.assertEqual(
             b.editors, 0
         )  # one inert template, no mounted editor until requested

@@ -1376,30 +1376,19 @@ def _placeholder_avatar(size) -> Image.Image:
 # MAIN ENTRY POINT
 # ─────────────────────────────────────────────────────────────────────────
 
-async def render_rank_card(data: dict) -> io.BytesIO:
+def _render_rank_card_sync(data, avatar_im, ring_im, coin_icon_im, diamond_icon_im,
+                           item_icons, mailbox_im, active_crystal_im, inactive_crystal_im,
+                           potion_im) -> io.BytesIO:
+    """All the blocking Pillow work of one rank card (background, every drawer,
+    PNG encode), moved verbatim out of render_rank_card so it can run in a
+    worker thread via asyncio.to_thread. It takes only already-fetched images
+    and the payload -- no awaiting, no network -- and returns the PNG buffer.
+    """
     img = _draw_background()
     draw = ImageDraw.Draw(img)
 
     line_icons_30 = _build_line_icons(68)
     line_icons_16 = _build_line_icons(68)
-
-    grid = data.get("inventory_grid") or []
-
-    async with aiohttp.ClientSession() as session:
-        avatar_im, coin_icon_im, diamond_icon_im = await asyncio.gather(
-            _fetch_avatar(session, data.get("avatar_url")),
-            _resolve_currency_icon(session, data["currency"]["coins"]["emoji"],
-                                   _STAT_ICON_DISPLAY_SIZE),
-            _resolve_currency_icon(session, data["currency"]["diamonds"]["emoji"],
-                                   _STAT_ICON_DISPLAY_SIZE),
-        )
-        item_icons = list(await asyncio.gather(*[
-            _fetch_item_icon(session, it) for it in grid
-        ]))
-    mailbox_im = await _load_mailbox()
-    ring_im = await _load_avatar_ring()
-    active_crystal_im, inactive_crystal_im = await _load_prestige_crystals()
-    potion_im = await _load_potion_icon()
 
     _draw_name_block(img, draw, data, line_icons_16)
     _draw_rank_prestige_panel(img, draw, data, line_icons_16,
@@ -1420,6 +1409,33 @@ async def render_rank_card(data: dict) -> io.BytesIO:
     img.convert("RGB").save(buf, format="PNG")
     buf.seek(0)
     return buf
+
+
+async def render_rank_card(data: dict) -> io.BytesIO:
+    grid = data.get("inventory_grid") or []
+
+    async with aiohttp.ClientSession() as session:
+        avatar_im, coin_icon_im, diamond_icon_im = await asyncio.gather(
+            _fetch_avatar(session, data.get("avatar_url")),
+            _resolve_currency_icon(session, data["currency"]["coins"]["emoji"],
+                                   _STAT_ICON_DISPLAY_SIZE),
+            _resolve_currency_icon(session, data["currency"]["diamonds"]["emoji"],
+                                   _STAT_ICON_DISPLAY_SIZE),
+        )
+        item_icons = list(await asyncio.gather(*[
+            _fetch_item_icon(session, it) for it in grid
+        ]))
+    mailbox_im = await _load_mailbox()
+    ring_im = await _load_avatar_ring()
+    active_crystal_im, inactive_crystal_im = await _load_prestige_crystals()
+    potion_im = await _load_potion_icon()
+
+    # Network fetching above stays on the event loop; only the blocking Pillow
+    # drawing + PNG encode runs in a worker thread so /rank no longer stalls
+    # the bot (heartbeats, other commands) while a card is being rendered.
+    return await asyncio.to_thread(
+        _render_rank_card_sync, data, avatar_im, ring_im, coin_icon_im, diamond_icon_im,
+        item_icons, mailbox_im, active_crystal_im, inactive_crystal_im, potion_im)
 
 
 async def _fetch_avatar(session, avatar_url) -> Image.Image:

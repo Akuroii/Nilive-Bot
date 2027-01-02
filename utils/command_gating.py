@@ -28,6 +28,36 @@ _COOLDOWN_MAX_AGE_SECONDS = 24 * 60 * 60
 MAX_POLICY_ROLES = 99
 VALID_POLICY_MODES = ("everyone", "administrators", "roles")
 
+# A gate read that cannot be verified must NEVER let the command run. Before
+# these guards, a sqlite3 error (lock, I/O, closed/corrupt DB) propagated out of
+# ``check_command_toggles`` into ``NeroCommandTree.interaction_check``, which
+# discord.py treats as a failed check -> the HTTP interaction went unanswered
+# and the member saw Discord's "This interaction failed" with no explanation.
+#
+# The gate therefore fails CLOSED with a user-visible reason: the sentinel row
+# below classifies as "not allowed" in ``evaluate_toggle_row`` (lookup by an
+# impossible command name can never match a policy or toggle), so authorization
+# is never granted on a DB error. It is a tuple, not ``None``, precisely because
+# ``None`` would mean "no row -> fall through to default access", which could
+# allow a command whose real row says ``enabled=0``.
+GATE_DB_ERROR_MESSAGE = (
+    "Couldn't verify your permissions for this command right now — nothing was "
+    "run. Please try again in a moment."
+)
+
+# Sentinel returned by the gate loaders when the DB read itself failed. The
+# leading ``__db_error__`` access_mode is not a valid policy mode, so
+# ``_evaluate_access_policy_gate`` rejects it (fail-closed).
+GATE_DB_ERROR_ROW = ("__db_error__", "[]")
+
+# The gate is read BEFORE any command runs, on a path where Discord gives the
+# bot only ~3 seconds to acknowledge the interaction. The general-purpose
+# 5000 ms busy timeout is longer than that whole window, so a locked database
+# produced a 5 s silence and Discord's "This interaction failed" even once the
+# read failed cleanly. The gate read is therefore bounded below the ack window
+# (fail closed and answer in time) instead of waiting longer than it can reply.
+GATE_READ_BUSY_TIMEOUT_MS = 1500
+
 _CACHED_PUBLIC_SLASH_COMMANDS: Optional[FrozenSet[str]] = None
 
 
@@ -404,6 +434,12 @@ def _evaluate_access_policy_gate(
     else:
         return False, "You don't have permission to use this command."
 
+    # The DB read itself failed (see load_command_gate_rows). Say so instead of
+    # borrowing the permission-denied wording, so a transient outage is not
+    # reported to the member as "you are not allowed to use this".
+    if mode == GATE_DB_ERROR_ROW[0]:
+        return False, GATE_DB_ERROR_MESSAGE
+
     if not isinstance(mode, str) or mode not in VALID_POLICY_MODES:
         return False, "You don't have permission to use this command."
 
@@ -441,7 +477,7 @@ def _evaluate_access_policy_gate(
 
 async def load_toggle_row(guild_id: int, command_name: str):
     async with aiosqlite.connect(_resolve_db_path()) as db:
-        await db.execute("PRAGMA busy_timeout=5000")
+        await db.execute(f"PRAGMA busy_timeout={GATE_READ_BUSY_TIMEOUT_MS}")
         cursor = await db.execute(TOGGLE_SELECT, (guild_id, command_name))
         return await cursor.fetchone()
 
@@ -454,39 +490,55 @@ async def load_access_policy_row(guild_id: int, command_name: str):
     """
     try:
         async with aiosqlite.connect(_resolve_db_path()) as db:
-            await db.execute("PRAGMA busy_timeout=5000")
+            await db.execute(f"PRAGMA busy_timeout={GATE_READ_BUSY_TIMEOUT_MS}")
             cursor = await db.execute(POLICY_SELECT, (guild_id, command_name))
             return await cursor.fetchone()
     except sqlite3.OperationalError as exc:
         if "no such table: command_access_policies" in str(exc).lower():
             return None
-        return ("__db_error__", "[]")
+        return GATE_DB_ERROR_ROW
     except Exception:
-        return ("__db_error__", "[]")
+        return GATE_DB_ERROR_ROW
 
 
 async def load_command_gate_rows(guild_id: int, command_name: str):
+    """Read the toggle + access-policy rows the gate evaluates.
+
+    Never raises: an unreadable gate is reported as ``GATE_DB_ERROR_ROW`` for
+    ``access_policy``, which ``evaluate_toggle_row`` rejects (fail-closed), so a
+    transient DB error cannot silently pass a disabled or restricted command.
+    """
     if (
         load_toggle_row is _DEFAULT_LOAD_TOGGLE_ROW
         and load_access_policy_row is _DEFAULT_LOAD_ACCESS_POLICY_ROW
     ):
-        async with aiosqlite.connect(_resolve_db_path()) as db:
-            await db.execute("PRAGMA busy_timeout=5000")
-            cur_toggle = await db.execute(TOGGLE_SELECT, (guild_id, command_name))
-            toggle_row = await cur_toggle.fetchone()
-            try:
-                cur_pol = await db.execute(POLICY_SELECT, (guild_id, command_name))
-                policy_row = await cur_pol.fetchone()
-            except sqlite3.OperationalError as exc:
-                if "no such table: command_access_policies" in str(exc).lower():
-                    policy_row = None
-                else:
-                    policy_row = ("__db_error__", "[]")
-            except Exception:
-                policy_row = ("__db_error__", "[]")
-        return toggle_row, policy_row
+        try:
+            async with aiosqlite.connect(_resolve_db_path()) as db:
+                await db.execute(f"PRAGMA busy_timeout={GATE_READ_BUSY_TIMEOUT_MS}")
+                cur_toggle = await db.execute(TOGGLE_SELECT, (guild_id, command_name))
+                toggle_row = await cur_toggle.fetchone()
+                try:
+                    cur_pol = await db.execute(POLICY_SELECT, (guild_id, command_name))
+                    policy_row = await cur_pol.fetchone()
+                except sqlite3.OperationalError as exc:
+                    if "no such table: command_access_policies" in str(exc).lower():
+                        policy_row = None
+                    else:
+                        policy_row = GATE_DB_ERROR_ROW
+                except Exception:
+                    policy_row = GATE_DB_ERROR_ROW
+            return toggle_row, policy_row
+        except Exception as exc:
+            print(f"[command_gating] gate read failed for guild={guild_id} "
+                  f"command={command_name}: {type(exc).__name__}: {exc}")
+            return None, GATE_DB_ERROR_ROW
 
-    toggle_row = await load_toggle_row(guild_id, command_name)
+    try:
+        toggle_row = await load_toggle_row(guild_id, command_name)
+    except Exception as exc:
+        print(f"[command_gating] toggle read failed for guild={guild_id} "
+              f"command={command_name}: {type(exc).__name__}: {exc}")
+        return None, GATE_DB_ERROR_ROW
     policy_row = await load_access_policy_row(guild_id, command_name)
     return toggle_row, policy_row
 
@@ -687,34 +739,46 @@ async def check_command_toggles(
     allow_context_menu: bool = False,
     default_access=None,
 ) -> Tuple[bool, Optional[str]]:
-    """Read the guild's toggle + access-policy rows for ``command_name`` and evaluate them."""
-    row, access_policy = await load_command_gate_rows(guild_id, command_name)
-    if guild is None:
-        guild = getattr(member, "guild", None)
-    if guild_owner_id is None and guild is not None:
-        guild_owner_id = getattr(guild, "owner_id", None)
-    if default_access is None:
-        default_access = resolve_command_default_access(
+    """Read the guild's toggle + access-policy rows for ``command_name`` and evaluate them.
+
+    Never raises: any failure to read or evaluate the gate denies the command
+    with a user-visible reason (fail-closed). Raising here would instead escape
+    into ``interaction_check`` and leave the interaction unanswered.
+    """
+    try:
+        row, access_policy = await load_command_gate_rows(guild_id, command_name)
+        if guild is None:
+            guild = getattr(member, "guild", None)
+        if guild_owner_id is None and guild is not None:
+            guild_owner_id = getattr(guild, "owner_id", None)
+        if default_access is None:
+            default_access = resolve_command_default_access(
+                command_name,
+                tree=tree,
+                command_obj=command_obj,
+                allow_context_menu=allow_context_menu,
+            )
+        if now is None:
+            now = time.time()
+        return evaluate_toggle_row(
+            row,
+            guild_id,
             command_name,
-            tree=tree,
-            command_obj=command_obj,
-            allow_context_menu=allow_context_menu,
+            member,
+            channel_id,
+            guild_owner_id,
+            cooldowns,
+            now,
+            access_policy=access_policy,
+            default_access=default_access,
+            guild=guild,
         )
-    if now is None:
-        now = time.time()
-    return evaluate_toggle_row(
-        row,
-        guild_id,
-        command_name,
-        member,
-        channel_id,
-        guild_owner_id,
-        cooldowns,
-        now,
-        access_policy=access_policy,
-        default_access=default_access,
-        guild=guild,
-    )
+    except Exception as exc:
+        import traceback
+        print(f"[command_gating] gate evaluation failed for guild={guild_id} "
+              f"command={command_name}: {type(exc).__name__}: {exc}")
+        traceback.print_exc()
+        return False, GATE_DB_ERROR_MESSAGE
 
 
 __all__ = (
@@ -726,4 +790,7 @@ __all__ = (
     "load_toggle_row",
     "load_access_policy_row",
     "load_command_gate_rows",
+    "GATE_DB_ERROR_MESSAGE",
+    "GATE_DB_ERROR_ROW",
+    "GATE_READ_BUSY_TIMEOUT_MS",
 )

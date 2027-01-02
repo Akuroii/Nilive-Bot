@@ -48,10 +48,15 @@ EXPECTED_PUBLIC_SLASH_COMMANDS = frozenset({
     "trade",
 })
 
-EXPECTED_SLASH_COUNT = 96
-EXPECTED_RESTRICTED_SLASH_COUNT = 85
+# 97 slash commands + 1 context menu. /boost_warnchannel was registered in
+# cogs/boost.py but never added to the classification matrix or the dashboard
+# catalog, so it was invisible to the dashboard and refused by the access API.
+# tests/test_command_inventory_sources_agree.py is the real guard (set-based);
+# these totals are kept as a coarse tripwire only.
+EXPECTED_SLASH_COUNT = 97
+EXPECTED_RESTRICTED_SLASH_COUNT = 86
 EXPECTED_CONTEXT_MENU_COUNT = 1
-EXPECTED_TOTAL_APP_COMMANDS = 97
+EXPECTED_TOTAL_APP_COMMANDS = 98
 EXPECTED_COG_COUNT = 35
 
 _RESULT_MARKER = "__SLASH_PERMS_PROBE_JSON__:"
