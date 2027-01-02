@@ -239,13 +239,22 @@ function fillValid(page, over = {}) {
         const sb = {
             document, console, parseInt, Number, String, Promise, JSON,
             PRESTIGE_TIER_NAMES: { 1: 'I', 2: 'II', 3: 'III', 4: 'IV', 5: 'V', 6: 'VI' },
-            currencyName: k => ({ coins: 'Coins', diamonds: 'Diamonds' }[k]),
+            // currencyName()/currencyNameText() are page helpers, not stubs:
+            // savePrestigeConfig() reports failures with currencyNameText(), so
+            // a hard-coded stand-in here would let the real helper rot unnoticed.
+            window: { __CURRENCY__: {
+                coins: { name: 'Coins' }, diamonds: { name: 'Diamonds' },
+            } },
             checkIconHtml: () => '✓', showToast() {}, loadPrestigeConfig() { calls.push('reload'); },
             setTimeout: () => 0,
             fetch: async (u, o) => { calls.push(JSON.parse(o.body)); return fetchImpl ? fetchImpl() : { json: async () => ({ success: true }) }; },
         };
-        vm.runInNewContext(sliceFrom('async function savePrestigeConfig()', 'async function loadPrestigeRoles()') +
-                           '\nthis.savePrestigeConfig = savePrestigeConfig;', sb);
+        vm.runInNewContext(
+            sliceFrom('function currencyNameText', 'function renderPrestigeMultipliers') +
+            sliceFrom('async function savePrestigeConfig()', 'async function loadPrestigeRoles()') +
+            '\nthis.savePrestigeConfig = savePrestigeConfig;' +
+            '\nthis.currencyNameText = currencyNameText;' +
+            '\nthis.currencyName = currencyName;', sb);
         byId.get('prestige-enabled').checked = true;
         return { sb, calls, status: byId.get('prestige-config-status') };
     }

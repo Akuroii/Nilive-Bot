@@ -408,9 +408,13 @@ PERMISSION_METADATA: dict[str, dict[str, Any]] = {
     },
 }
 
-# ── Revalidated 96-Slash-Command Eligibility Matrix ──────────────────────────
+# ── Revalidated 97-Slash-Command Eligibility Matrix ──────────────────────────
 # Verified directly against cogs/*.py and main.py:
-#   Category A (3) + Category B (43) + Category C (30) + Category D (5) + Category E (15) = 96.
+#   Category A (3) + Category B (44) + Category C (30) + Category D (5) + Category E (15) = 97.
+# (/boost_warnchannel was registered in cogs/boost.py but missing from every
+#  classification set, so it was reported as unclassified/locked to the
+#  dashboard and refused by the access API. It enforces Administrator, so it
+#  belongs in Category B.)
 
 CATEGORY_A_EXCLUDED: frozenset[str] = frozenset({
     "backup_list",
@@ -422,6 +426,7 @@ CATEGORY_B_ADMIN_LOCKED: frozenset[str] = frozenset({
     "addcoins",
     "adddiamonds",
     "boost_setup",
+    "boost_warnchannel",
     "boostcolor_add",
     "boostcolor_remove",
     "botprofile_view",
@@ -585,7 +590,7 @@ NON_SLASH_OR_RETIRED_COMMANDS: dict[str, str] = {
     "Report Message": "context_menu",
 }
 
-# Import-time matrix integrity check (3 + 43 + 30 + 5 + 15 == 96, pairwise disjoint).
+# Import-time matrix integrity check (3 + 44 + 30 + 5 + 15 == 97, pairwise disjoint).
 _MATRIX_SETS = (
     CATEGORY_A_EXCLUDED,
     CATEGORY_B_ADMIN_LOCKED,
@@ -593,8 +598,8 @@ _MATRIX_SETS = (
     frozenset(CATEGORY_D_CAVEATS.keys()),
     CATEGORY_E_DELEGABLE,
 )
-assert [len(s) for s in _MATRIX_SETS] == [3, 43, 30, 5, 15], "Command matrix count mismatch"
-assert len(set().union(*_MATRIX_SETS)) == 96, "Command matrix sets must be pairwise disjoint"
+assert [len(s) for s in _MATRIX_SETS] == [3, 44, 30, 5, 15], "Command matrix count mismatch"
+assert len(set().union(*_MATRIX_SETS)) == 97, "Command matrix sets must be pairwise disjoint"
 
 
 class CommandAccessValidationError(Exception):

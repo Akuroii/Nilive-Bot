@@ -96,6 +96,18 @@ def run_one(rel, timeout, isolate=True):
         scratch = tempfile.mkdtemp(prefix="nilive_runner_")
         env["DATABASE_PATH"] = os.path.join(scratch, "nero.db")
         env["STAGING_DATABASE_PATH"] = os.path.join(scratch, "nero_staging.db")
+        # Give every file its own temp directory too. Several modules keep a
+        # process-wide guard in tempfile.gettempdir() — the Embed Builder upload
+        # lock (dashboard/api/embedbuilder.py) is an flock on a fixed filename —
+        # so under -j > 1 two unrelated files collide and one answers 429
+        # instead of its real status. That is a harness artifact, not a
+        # product failure, and it made scripts/test_dashboard_stabilization_audit.py
+        # fail intermittently in parallel runs while passing 6/6 serially.
+        tdir = os.path.join(scratch, "tmp")
+        os.makedirs(tdir, exist_ok=True)
+        env["TMPDIR"] = tdir
+        env["TEMP"] = tdir
+        env["TMP"] = tdir
     kind = style(rel)
     if kind == "pytest":
         env.setdefault("OWNER_ID", "999999999")

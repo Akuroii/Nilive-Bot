@@ -2363,6 +2363,7 @@ COMMAND_METADATA = {
     "backup_now": {"desc": "Trigger an immediate DB backup (owner only)", "params": []},
     "backup_list": {"desc": "List recent DB backups (owner only)", "params": []},
     "boost_setup": {"desc": "Configure boost roles and announcements", "params": ["boost1_role", "boost2_role", "announce_channel"]},
+    "boost_warnchannel": {"desc": "Set the channel for Booster role tampering warnings", "params": ["channel"]},
     "boosters": {"desc": "List current server boosters", "params": []},
     "boostcolor_add": {"desc": "Add a self-pickable color role for boosters", "params": ["role", "requires_boost_level"]},
     "boostcolor_remove": {"desc": "Remove a color role from the boost picker", "params": ["role"]},

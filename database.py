@@ -9,6 +9,17 @@ import sys
 
 from utils.db_config import DB_PATH, NERO_ENVIRONMENT
 
+# aiosqlite 0.19's worker thread is a non-daemon threading.Thread. A task
+# cancelled mid-``aiosqlite.connect()`` (asyncio.run() ending, a tasks.loop
+# cancelled on cog unload, shutdown) leaves that worker alive because
+# CancelledError is a BaseException, not the Exception its cleanup catches --
+# and a non-daemon thread keeps the interpreter from exiting. Marking the
+# worker daemon at start removes that hang without changing any query
+# behaviour. Installed here because every process (bot, dashboard, tests)
+# imports this module before opening a connection.
+from utils.aiosqlite_threads import install_daemon_worker_threads
+install_daemon_worker_threads()
+
 # SECURITY FIX: OWNER_DISCORD_ID previously had a hardcoded fallback —
 # anyone deploying from this source without setting OWNER_ID got a
 # working bot that silently granted dashboard owner access to whatever

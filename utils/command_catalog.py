@@ -95,6 +95,7 @@ GROUPS = {
     ],
     "Server Config": [
         "boost_setup",
+        "boost_warnchannel",
         "boosters",
         "boostcolor_add",
         "boostcolor_remove",

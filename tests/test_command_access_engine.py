@@ -397,9 +397,9 @@ class _BasePhase2TestCase(unittest.TestCase):
 
 
 class EligibilityMatrixAuditTests(unittest.TestCase):
-    """Verify the 96-command matrix matches live AST/decorator declarations across the repo."""
+    """Verify the classification matrix matches live AST/decorator declarations across the repo."""
 
-    def test_matrix_matches_all_96_live_slash_commands_in_repo(self) -> None:
+    def test_matrix_matches_all_live_slash_commands_in_repo(self) -> None:
         repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         files = [os.path.join(repo_root, "main.py")]
         cogs_dir = os.path.join(repo_root, "cogs")
@@ -450,7 +450,9 @@ class EligibilityMatrixAuditTests(unittest.TestCase):
                 if is_slash:
                     live_slash[cmd_name] = {"perms": has_perms, "file": os.path.basename(fp)}
 
-        self.assertEqual(len(live_slash), 96)
+        # Set equality below is the real assertion; the count is only a
+        # tripwire. 97 = the audited matrix after /boost_warnchannel was added.
+        self.assertEqual(len(live_slash), 97)
         self.assertIn("Report Message", context_menus)
         self.assertTrue({"afk", "sync", "reload"}.issubset(prefix_cmds))
 
@@ -468,7 +470,7 @@ class EligibilityMatrixAuditTests(unittest.TestCase):
         # Every live command with @has_permissions(administrator=True) must be in Category B.
         live_admin = {k for k, v in live_slash.items() if v["perms"].get("administrator")}
         self.assertEqual(live_admin, set(dcp.CATEGORY_B_ADMIN_LOCKED))
-        self.assertEqual(len(live_admin), 43)
+        self.assertEqual(len(live_admin), 44)
 
         # Every live command with non-admin @has_permissions(...) must be in Category C with exact flags.
         for cname, info in live_slash.items():

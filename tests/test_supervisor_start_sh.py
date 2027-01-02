@@ -121,6 +121,14 @@ class SupervisorTests(unittest.TestCase):
         env = dict(os.environ, APP_DIR=str(self.app), STUB_DIR=str(self.stub), DATABASE_PATH=self.db,
                    OWNER_ID="1", PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(self.app))
         env.pop("NERO_ENVIRONMENT", None)
+        # start.sh invokes `python3`, so which interpreter (and therefore which
+        # site-packages) reaches the barrier, main.py and dashboard/app.py is
+        # decided by PATH. Prepend the directory of the interpreter running THIS
+        # test, so the venv the suite was launched from is the one start.sh
+        # uses. Without this the test passes or fails purely on whether the
+        # invoking shell happened to export VIRTUAL_ENV.
+        py_dir = str(Path(sys.executable).parent)
+        env["PATH"] = py_dir + os.pathsep + env.get("PATH", "")
         env.update(extra_env)
         self.log = open(self.tmp / "start.log", "w")
         self.proc = subprocess.Popen(["bash", str(START_SH)], cwd=str(self.tmp), env=env,

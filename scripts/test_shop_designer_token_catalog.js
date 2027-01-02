@@ -6,7 +6,26 @@ const { createDom, parseTemplate, findById, materialize } = require('./support/d
 let pass = 0, fail = 0;
 function assert(c, label, d) { if (c) { pass++; console.log('  PASS', label); } else { fail++; console.log('  FAIL', label, d || ''); } }
 const rootDir = path.join(__dirname, '..');
-const payload = JSON.parse(execFileSync('python3', ['-c',
+// This harness imports the real Python service, so it needs an interpreter
+// that can actually import its dependencies. Bare `python3` means whichever
+// system interpreter PATH happens to resolve first, which on a dev box or CI
+// image without the project's dependencies installed fails with
+// ModuleNotFoundError and looks like a product failure. Prefer the project
+// virtualenv, then VIRTUAL_ENV, then whatever `python3` is on PATH.
+function resolvePython() {
+    const candidates = [
+        process.env.NERO_TEST_PYTHON,
+        path.join(rootDir, '.venv', 'bin', 'python'),
+        path.join(rootDir, 'venv', 'bin', 'python'),
+        process.env.VIRTUAL_ENV ? path.join(process.env.VIRTUAL_ENV, 'bin', 'python') : null,
+    ].filter(Boolean);
+    for (const candidate of candidates) {
+        if (fs.existsSync(candidate)) return candidate;
+    }
+    return 'python3';
+}
+const PYTHON = resolvePython();
+const payload = JSON.parse(execFileSync(PYTHON, ['-c',
     'import sys,json; sys.path.insert(0,"."); import utils.shop_publisher as SP; print(json.dumps(SP.token_catalog_payload(), ensure_ascii=False))'],
     {cwd: rootDir, encoding: 'utf8', env: Object.assign({}, process.env, {PYTHONPATH: rootDir})}));
 const templateSrc = fs.readFileSync(path.join(rootDir, 'dashboard/templates/manage/shopdesigner.html'), 'utf8');
