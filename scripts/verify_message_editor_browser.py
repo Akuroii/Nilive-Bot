@@ -652,7 +652,7 @@ def stage1(browser):
         bad = page.inner_text("#json-status")
         page.fill("#json-input", json.dumps({"content": "x" * 2100}))
         long = page.inner_text("#json-status")
-        return (ready.startswith("Ready") and "Embeds: 1" in ready and "Fields: 0" in ready and "Buttons: 0" in ready
+        return (len(ready.split(" · ")) > 2 and ready.split(" · ")[1] == "message" and ready.startswith("Ready") and "Embeds: 1" in ready and "Fields: 0" in ready and "Buttons: 0" in ready
                 and bad.startswith("Cannot import") and "2100" in long)
     step("S1 JSON status and summary before Import", json_status)
 
@@ -680,6 +680,16 @@ def stage1(browser):
         page.wait_for_timeout(700)
         return "bogus_key" in page.inner_text("#json-report")
     step("S1 JSON import lists what it could not map", json_warnings)
+    def import_undo():
+        close_dialogs(page)
+        json_import(page, '{"content":"keep-me"}')
+        json_import(page, '{"content":"replacement"}')
+        page.click("#undo-btn")
+        page.wait_for_timeout(500)
+        shown = page.inner_text("#preview")
+        more(page, "#json-btn")
+        return "keep-me" in shown and "replacement" not in shown
+    step("S1 an import can be undone", import_undo)
     step("S1 JSON Close button", lambda: (page.click("#json-dialog button[value='close']"), not page.is_visible("#json-input"))[-1])
 
     def toasts():

@@ -3714,7 +3714,7 @@
         await flushSave();
         // One restorable copy of what was on screen before the replace.
         await keepRestorable('before ' + (label || 'import'));
-        pushHistory('adopt');
+        pushHistory(); // no key: every replace is its own undo step
         if (doc.format !== state.format) {
             state.format = doc.format === 'v2' ? 'v2' : 'classic';
             writePref('format', state.format);
