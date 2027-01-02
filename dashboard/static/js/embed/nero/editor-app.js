@@ -3777,13 +3777,20 @@
         line.className = 'dialog-status' + (result ? (result.ok ? ' ok' : ' error') : '');
         if (!result) { line.textContent = ''; return; }
         if (!result.ok) { line.textContent = 'Cannot import: ' + result.error; return; }
-        const count = type => result.doc.blocks.filter(b => b.type === type).length;
-        const parts = [['text', 'text'], ['embed', 'embed'], ['role_buttons', 'button block'],
-            ['role_select', 'role select'], ['action_menu', 'action menu']]
-            .filter(p => count(p[0])).map(p => count(p[0]) + ' ' + p[1]);
-        const warnings = (result.warnings || []).length;
-        line.textContent = 'Ready · ' + result.label + (parts.length ? ' · ' + parts.join(', ') : '') +
-            (warnings ? ' · ' + warnings + ' warning(s)' : '');
+        // The same figures Classic's summary gives, plus what would block Send.
+        const payload = D.toPayload(result.doc);
+        const legacy = result.doc.format === 'v2' ? {} : L.toSendPayload(result.doc);
+        const embeds = payload.embeds || [];
+        const size = key => (legacy[key] || []).length;
+        const problems = D.validate(result.doc).filter(issue => issue.severity === 'error');
+        line.textContent = ['Ready · ' + result.label,
+            'Embeds: ' + embeds.length,
+            'Fields: ' + embeds.reduce((sum, e) => sum + (e.fields || []).length, 0),
+            'Buttons: ' + size('buttons'),
+            'Role menus: ' + size('select_menus'),
+            'Action menus: ' + size('action_select_menus'),
+            problems.length ? problems.length + ' problem(s): ' + problems[0].message : '',
+        ].filter(Boolean).join(' · ');
     }
 
     function renderJsonReport(report, heading, warnings) {
