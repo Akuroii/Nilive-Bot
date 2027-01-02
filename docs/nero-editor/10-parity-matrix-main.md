@@ -2,7 +2,7 @@
 
 Evidence: `scripts/verify_message_editor_browser.py` on real Flask routes with a temp database; Discord and some lookups are faked; desktop Chromium (one phone-width check). Each check named below passed in the last run.
 
-Controls: 103. verified 99, exception 4 (waiting for the owner’s written yes), partial 0, unverified 0, not ported 0.
+Controls: 103. verified 100, approved exception 3, partial 0, unverified 0, not ported 0.
 
 | Control | Classic behaviour | Status | Evidence |
 | --- | --- | --- | --- |
@@ -10,7 +10,7 @@ Controls: 103. verified 99, exception 4 (waiting for the owner’s written yes),
 | `eb-content-counter` | Character count under the textarea | verified | `content-counter` |
 | `eb-comp-counter` | Component counter (buttons + selects + action menus) | verified | `component budget counts` |
 | `eb-action-rows-status` | Action-row warning line | verified | `budget shows action rows and embeds` |
-| `eb-status` | Status line under the editor | exception | `send success and failure are both reported` — Classic keeps a status line ("✅ Sent!"); the editor shows a short toast |
+| `eb-status` | Status line under the editor | exception (approved) | `send success and failure are both reported` — Classic keeps a status line ("✅ Sent!"); the editor shows a short toast. Approved by the owner |
 | `eb-undo-btn` | Undo | verified | `undo and redo` |
 | `eb-redo-btn` | Redo | verified | `undo and redo` |
 | `eb-clear-btn` | Clear the whole message | verified | `reset draft clears` |
@@ -95,7 +95,7 @@ Controls: 103. verified 99, exception 4 (waiting for the owner’s written yes),
 | `eb-json-format-btn` | Re-format the JSON in the box | verified | `JSON format button` |
 | `eb-json-format-badge` | The detected format badge | verified | `JSON status and summary` — one status line instead of two badges and a summary |
 | `eb-json-input` | The JSON text box | verified | `unrecognised import leaves the draft` |
-| `eb-json-apply-btn` | Apply the pasted JSON | exception | `an import can be undone` — Classic asks before replacing a draft; the editor replaces it and offers Undo |
+| `eb-json-apply-btn` | Apply the pasted JSON | verified | `import asks before replacing a draft`; `an import can be undone`; `Classic draft import asks too`; `import into an empty draft does not ask` — asks like Classic, and also offers Undo |
 | `eb-json-cancel-btn` | Cancel the import | verified | `JSON Close button` |
 | `eb-json-copy-clipboard-btn` | Copy the export | verified | `JSON studio export copy`; `JSON discord export copy` |
 | `eb-json-download-btn` | Download the export as a file | verified | `JSON studio download`; `JSON Discord download` |
@@ -103,8 +103,8 @@ Controls: 103. verified 99, exception 4 (waiting for the owner’s written yes),
 | `eb-json-status-badge` | Valid / invalid badge | verified | `JSON status and summary` — one status line instead of two badges and a summary |
 | `eb-json-summary-text` | What the import would change | verified | `JSON status and summary` — one status line instead of two badges and a summary |
 | `eb-json-error-box` | Parse errors | verified | `invalid JSON reports an error` |
-| `eb-json-warning-box` | Parse warnings | exception | `JSON status and summary`; `lists what it could not map` — Classic truncates content over 2000 characters and warns; the editor keeps all of it, says so, and blocks Send |
-| `eb-json-warning-list` | The warning entries | exception | `JSON status and summary`; `lists what it could not map` — Classic truncates content over 2000 characters and warns; the editor keeps all of it, says so, and blocks Send |
+| `eb-json-warning-box` | Parse warnings | exception (approved) | `JSON status and summary`; `lists what it could not map` — Classic truncates content over 2000 characters and warns in a box; the editor keeps all of it, says so on the status line, lists unmapped items, and blocks Send. Approved by the owner |
+| `eb-json-warning-list` | The warning entries | exception (approved) | `JSON status and summary`; `lists what it could not map` — Classic truncates content over 2000 characters and warns in a box; the editor keeps all of it, says so on the status line, lists unmapped items, and blocks Send. Approved by the owner |
 | `eb-send-channel` | Pick the destination channel or thread | verified | `send: text reaches Discord` — Discord mocked |
 | `eb-send-btn` | Send the message to Discord | verified | `send: text reaches Discord` — Discord mocked |
 | `eb-mobile-tabs` | Edit / Preview tabs on a phone | verified | `phone tabs switch panes` |
