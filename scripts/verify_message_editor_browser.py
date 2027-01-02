@@ -114,7 +114,7 @@ def stubs(page, hang=False):
 
 
 def fresh(browser, hang=False):
-    ctx = browser.new_context(viewport={"width": 1440, "height": 900}, bypass_csp=True)
+    ctx = browser.new_context(viewport={"width": 1440, "height": 900})
     page = ctx.new_page()
     page.errors = []
     page.on("pageerror", lambda e: page.errors.append(str(e)))
@@ -130,7 +130,7 @@ def fresh(browser, hang=False):
 
 def editor(page):
     page.goto(BASE + "/embed-builder/preview", wait_until="domcontentloaded")
-    page.wait_for_function("window.NeroProto && document.querySelector('[data-page-module]').shadowRoot.querySelector('#save-status').textContent.length > 0", timeout=20000)
+    page.wait_for_function("() => window.NeroProto && document.querySelector('[data-page-module]').shadowRoot.querySelector('#save-status').textContent.length > 0", timeout=20000)
     page.wait_for_timeout(500)
 
 
