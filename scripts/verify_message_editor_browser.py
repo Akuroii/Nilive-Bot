@@ -118,7 +118,12 @@ def fresh(browser, hang=False):
     page = ctx.new_page()
     page.errors = []
     page.on("pageerror", lambda e: page.errors.append(str(e)))
-    page.on("dialog", lambda d: d.accept())
+    page.asked, page.decline = [], False
+
+    def answer(dialog):
+        page.asked.append(dialog.message)
+        dialog.dismiss() if page.decline else dialog.accept()
+    page.on("dialog", answer)
     stubs(page, hang)
     return ctx, page
 
@@ -566,6 +571,18 @@ def stage1(browser):
         kept = page.evaluate("new Promise(r => { const q = indexedDB.open('nero_embedbuilder'); q.onsuccess = () => { const g = q.result.transaction('draft').objectStore('draft').get('composer'); g.onsuccess = () => r(g.result.content); }; })")
         return all(x in shown for x in ("from classic", "OldButton")) and "old.png" in page.inner_text("#blocks") and "from classic" in kept
     step("S1 Classic draft is imported with text, button and file, and left in place", classic_draft)
+    def classic_draft_asks():
+        close_dialogs(page)
+        json_import(page, '{"content":"current work"}')
+        page.asked.clear()
+        page.decline = True
+        try:
+            more(page, "#classic-draft-btn")
+            page.wait_for_timeout(1200)
+        finally:
+            page.decline = False
+        return len(page.asked) == 1 and "current work" in page.inner_text("#preview")
+    step("S1 Classic draft import asks too, and No keeps the draft", classic_draft_asks)
     # The checks below build their own message: they must not depend on the import above.
     close_dialogs(page)
     json_import(page, '{"content":"own message"}')
@@ -690,6 +707,27 @@ def stage1(browser):
         more(page, "#json-btn")
         return "keep-me" in shown and "replacement" not in shown
     step("S1 an import can be undone", import_undo)
+    def asks_before_replacing():
+        close_dialogs(page)  # the previous step leaves the JSON dialog open
+        json_import(page, '{"content":"mine"}')
+        page.asked.clear()
+        page.decline = True
+        try:
+            json_import(page, '{"content":"theirs"}')
+        finally:
+            page.decline = False
+        shown = page.inner_text("#preview")
+        return len(page.asked) == 1 and "Replace" in page.asked[0] and "mine" in shown and "theirs" not in shown
+    step("S1 import asks before replacing a draft, and No keeps it", asks_before_replacing)
+    def empty_not_asked():
+        more(page, "#reset-draft")
+        more(page, "#reset-draft")
+        page.wait_for_timeout(500)
+        page.asked.clear()
+        json_import(page, '{"content":"fresh"}')
+        return not page.asked and "fresh" in page.inner_text("#preview")
+    step("S1 import into an empty draft does not ask", empty_not_asked)
+    more(page, "#json-btn")  # the Close button check below needs it open
     step("S1 JSON Close button", lambda: (page.click("#json-dialog button[value='close']"), not page.is_visible("#json-input"))[-1])
 
     def toasts():

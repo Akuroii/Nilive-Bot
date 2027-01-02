@@ -3635,6 +3635,7 @@
             .map(a => new File([a.blob], a.name, { type: a.type }));
         const block = files.length ? D.makeBlock('attachments', {}) : null;
         if (block) doc.blocks.push(block);
+        if (!confirmReplace()) return;
         await adoptDocument(doc, 'Classic draft imported');
         if (block) await addFiles(block.id, files);
     }
@@ -3831,6 +3832,13 @@
 
     // A rejected import leaves the draft, the open dialog and the pasted text
     // exactly as they were, and says why. Only a document with content is adopted.
+    // An import replaces the whole draft. Anything but blank text blocks is work
+    // worth asking about, including blocks that are still half filled.
+    function confirmReplace() {
+        const empty = state.doc.blocks.every(b => b.type === 'text' && !String(b.text || '').trim());
+        return empty || window.confirm('Replace the current draft with this import? You can undo it.');
+    }
+
     async function importJsonText(text) {
         const result = L.importText(text, { guildId: state.guildId });
         if (!result.ok) {
@@ -3846,6 +3854,7 @@
             box.appendChild(h('p', null, 'Your draft was not changed.'));
             return;
         }
+        if (!confirmReplace()) return;
         const count = result.doc.blocks.length;
         await adoptDocument(result.doc, 'Imported ' + result.label + ' (' + count + ' block' + (count === 1 ? '' : 's') + ')');
         renderJsonReport(result.report, 'Import: ' + result.label, result.warnings);
