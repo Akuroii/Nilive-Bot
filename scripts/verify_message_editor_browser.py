@@ -629,6 +629,7 @@ def stage1(browser):
         page.wait_for_timeout(300)
         return found >= 45  # Classic shows 45 for this search
     step("S1 emoji search by Classic's category name", by_category)
+    step("S1 no blank emoji button", lambda: page.locator("#emoji-grid [data-emoji='']").count() == 0)
     step("S1 application emojis are listed", lambda: page.locator("#emoji-grid [data-emoji='<:appmoji:666666666666666666>']").count() == 1)
     close_dialogs(page)
 
